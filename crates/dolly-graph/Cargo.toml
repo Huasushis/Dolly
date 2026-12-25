@@ -1,0 +1,18 @@
+[package]
+name = "dolly-graph"
+description = "Static check and comparison of the port connections between Dolly modules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+dolly-json.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

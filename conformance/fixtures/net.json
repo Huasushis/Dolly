@@ -1,0 +1,14 @@
+{
+  "rev": 1,
+  "ports": {
+    "A": {"in": [], "out": ["x","y"]},
+    "B": {"in": [], "out": ["x"]},
+    "C": {"in": ["p","q"], "out": []},
+    "D": {"in": ["p"], "out": []}
+  },
+  "hubs": {
+    "H": {"from": ["A.x","B.x"], "to": ["C.p","D.p"], "capacity": 2},
+    "J": {"from": ["A.y"], "to": ["C.q"], "capacity": 2}
+  },
+  "feedback": []
+}
