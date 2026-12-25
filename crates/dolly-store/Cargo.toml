@@ -1,0 +1,32 @@
+[package]
+name = "dolly-store"
+description = "Durable state and message delivery of one Dolly instance, in one SQLite file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Lets tests stop a transaction before or after any single write.
+fault-injection = []
+
+[dependencies]
+dolly-graph.workspace = true
+dolly-json.workspace = true
+dolly-wire.workspace = true
+getrandom = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+
+[[test]]
+name = "faults"
+required-features = ["fault-injection"]
+
+[[example]]
+name = "replay"
+
+[lints]
+workspace = true

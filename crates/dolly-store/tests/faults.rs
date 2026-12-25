@@ -1,0 +1,177 @@
+//! Failure at every single step of every kind of transaction, once as an
+//! error and once as the sudden end of the process.
+
+mod common;
+use common::*;
+use dolly_store::{Change, Commit, Fault, Limits, Operation, Store, StoreError};
+use serde_json::json;
+use std::path::Path;
+use std::process::Command;
+
+/// One transaction of each kind. Returns the module data that must be equal
+/// before and after a failure.
+const ACTIONS: [&str; 6] = ["commit", "publish", "receive", "consume", "pause", "reconnect"];
+
+/// Brings a new store to the moment before `action`.
+fn prepare(dir: &Scratch, action: &str) -> Store {
+    let mut s = create(dir, &branching(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    if action != "publish" {
+        assert_eq!(step(&mut s, "A"), "T/A.x");
+    }
+    if action == "consume" || action == "reconnect" {
+        settle(&mut s);
+        consume(&mut s, "D", "p");
+        consume(&mut s, "C", "q");
+    }
+    if action == "reconnect" {
+        consume(&mut s, "C", "p");
+    }
+    s
+}
+
+fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
+    match action {
+        "commit" => offer(s, "A", "x", 2).map(drop),
+        "publish" => s.exchange("A", 1).map(drop),
+        "receive" => s.exchange("C", 1).map(drop),
+        // The last reader: removes the delivery and the message, and answers.
+        "consume" => {
+            let token = s.head("C", "p")?.unwrap().token.clone();
+            let send = None;
+            let c = Commit { take: Some(token), send, ..next(s, "C") };
+            s.commit("C", &c).map(drop)
+        }
+        "pause" => {
+            let op = Operation { id: "op".into(), request: json!({"pause": "all"}) };
+            let modules = vec!["A".into(), "B".into()];
+            s.control(Some(&op), &Change::Pause { modules, paused: true }, json!({})).map(drop)
+        }
+        "reconnect" => {
+            let mut g = serde_json::to_value(s.graph()).unwrap();
+            g["rev"] = json!(2);
+            g["ports"].as_object_mut().unwrap().remove("D");
+            g["ports"]["E"] = json!({"in": ["p"], "out": []});
+            g["hubs"]["H"]["to"] = json!(["C.p", "E.p"]);
+            g["hubs"].as_object_mut().unwrap().remove("K");
+            let g = graph(g);
+            let change = Change::Reconnect {
+                base: 1,
+                configuration: json!(2),
+                limits: Limits::default(),
+                identities: identities(&g),
+                graph: Box::new(g),
+            };
+            s.control(None, &change, json!({})).map(drop)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Everything observable, read from the file.
+fn contents(path: &Path) -> String {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut all = String::new();
+    for table in [
+        "meta",
+        "module",
+        "message",
+        "outbox",
+        "hub",
+        "delivery",
+        "subscription",
+        "last_source",
+        "loop",
+        "operation",
+    ] {
+        let mut statement = db.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for c in 0..columns {
+                all += &format!("{table}|{:?};", row.get::<_, rusqlite::types::Value>(c).unwrap());
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn an_error_at_any_step_changes_nothing() {
+    for action in ACTIONS {
+        let dir = Scratch::new();
+        let mut s = prepare(&dir, action);
+        let before = contents(&dir.file());
+        let mut step = 0;
+        loop {
+            s.inject(Some(Fault { step, abort: false }));
+            match perform(&mut s, action) {
+                Err(StoreError::Injected) => {
+                    assert_eq!(contents(&dir.file()), before, "{action} step {step}");
+                    s.audit().unwrap_or_else(|e| panic!("{action} step {step}: {e}"));
+                }
+                Ok(()) => break,
+                Err(e) => panic!("{action} step {step}: {e}"),
+            }
+            step += 1;
+        }
+        // Every write was interrupted before and after, and so was the commit.
+        assert_eq!(step, s.last_steps(), "{action}");
+        assert!(step >= 3, "{action}");
+        s.inject(None);
+        assert_ne!(contents(&dir.file()), before, "{action}");
+        s.audit().unwrap();
+    }
+}
+
+#[test]
+fn a_process_that_dies_at_any_step_leaves_one_of_two_states() {
+    let exe = std::env::current_exe().unwrap();
+    for action in ACTIONS {
+        // Reference outcomes without a failure.
+        let dir = Scratch::new();
+        let mut s = prepare(&dir, action);
+        perform(&mut s, action).unwrap();
+        let steps = s.last_steps();
+        drop(s);
+
+        // Children run side by side, one per step.
+        let children: Vec<_> = (0..steps)
+            .map(|step| {
+                let dir = Scratch::new();
+                drop(prepare(&dir, action));
+                let before = contents(&dir.file());
+                let child = Command::new(&exe)
+                    .args(["--exact", "child_process", "--nocapture"])
+                    .env("DOLLY_FAULT", format!("{action} {step}"))
+                    .env("DOLLY_FAULT_FILE", dir.file())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                (step, dir, before, child)
+            })
+            .collect();
+        for (step, dir, before, mut child) in children {
+            use std::os::unix::process::ExitStatusExt;
+            let status = child.wait().unwrap();
+            assert_eq!(status.signal(), Some(6), "{action} step {step}: {status}");
+            let mut s = Store::open(&dir.file()).unwrap();
+            s.audit().unwrap();
+            assert_eq!(contents(&dir.file()), before, "{action} step {step}");
+            perform(&mut s, action).unwrap_or_else(|e| panic!("{action} step {step}: {e}"));
+            s.audit().unwrap();
+        }
+    }
+}
+
+/// Body of the child processes above. Does nothing in a normal test run.
+#[test]
+fn child_process() {
+    let Ok(fault) = std::env::var("DOLLY_FAULT") else { return };
+    let (action, step) = fault.split_once(' ').unwrap();
+    let file = std::env::var("DOLLY_FAULT_FILE").unwrap();
+    let mut s = Store::open(Path::new(&file)).unwrap();
+    s.inject(Some(Fault { step: step.parse().unwrap(), abort: true }));
+    perform(&mut s, action).unwrap();
+}

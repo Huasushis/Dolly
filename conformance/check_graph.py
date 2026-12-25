@@ -1,7 +1,7 @@
 """Random and exhaustive graphs: the Rust check against the reference model."""
 import json
 import random
-from common import run_example
+from common import random_graph, run_example
 import graph as model
 
 
@@ -17,32 +17,6 @@ def every_assignment():
             if bits:
                 hubs[hub] = {"from": pick(outs, bits & 7), "to": pick(ins, bits >> 3), "capacity": 2}
         yield {"rev": 1, "ports": ports, "hubs": hubs, "feedback": []}
-
-
-def random_graph(rng):
-    names = [f"I{k}" for k in range(rng.randint(1, 7))]
-    ports = {i: {"in": ["p", "q"][:rng.randint(0, 2)], "out": ["x", "y"][:rng.randint(0, 2)]}
-             for i in names}
-    outs = [f"{i}.{p}" for i in names for p in ports[i]["out"]]
-    ins = [f"{i}.{p}" for i in names for p in ports[i]["in"]]
-    hubs = {}
-    if outs and ins:
-        for h in range(rng.randint(0, 6)):
-            hubs[f"H{h}"] = {"from": rng.sample(outs, rng.randint(1, min(3, len(outs)))),
-                             "to": rng.sample(ins, rng.randint(1, min(3, len(ins)))),
-                             "capacity": rng.randint(1, 4)}
-    g = {"rev": 1, "ports": ports, "hubs": hubs, "feedback": []}
-    edges = {i: set() for i in names}
-    for h in hubs.values():
-        for u in h["from"]:
-            edges[u.split(".")[0]].update(v.split(".")[0] for v in h["to"])
-    g["feedback"] = [{"members": list(c), "budget": rng.randint(1, 9)}
-                     for c in model.components(edges)]
-    if rng.random() < .15 and g["feedback"]:
-        g["feedback"].pop()
-    if rng.random() < .1:
-        g["feedback"].append({"members": rng.sample(names, 1), "budget": 1})
-    return g
 
 
 def main():
