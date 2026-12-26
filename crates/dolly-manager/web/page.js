@@ -29,8 +29,26 @@ export const h = (tag, attributes, ...children) =>
 export const svg = (tag, attributes, ...children) =>
   build(document.createElementNS(SVG, tag), attributes, children);
 
-export const button = (label, action, attributes) =>
-  h("button", { type: "button", on: { click: action }, ...attributes }, label);
+const icons = {
+  add: "M12 4v16M4 12h16",
+  start: "M6 4v16l13-8z",
+  pause: "M8 5v14M16 5v14",
+  restart: "M3 5v6h6M3 11a9 9 0 1 1 3 8",
+  stop: "M5 5h14v14H5z",
+  exit: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
+  undo: "M9 4 3 10l6 6M3 10h11a6 6 0 0 1 6 6v3",
+  arrange: "M3 8h6v8H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3m3-6h-3v12h3",
+  fit: "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
+  remove: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+  compare: "M3 7h17l-4-4m5 14H4l4 4",
+};
+export const icon = (name) => svg("svg", {
+  class: "icon", "aria-hidden": "true", width: 16, height: 16, viewBox: "0 0 24 24",
+  fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round",
+}, svg("path", { d: icons[name] }));
+
+export const button = (label, action, { symbol, ...attributes } = {}) =>
+  h("button", { type: "button", on: { click: action }, ...attributes }, symbol && icon(symbol), label);
 
 /** Changes a text only if it differs, so that a selection survives. */
 export function setText(element, text) {
@@ -51,6 +69,29 @@ export function state(kind, label) {
 }
 
 // ----- requests -----
+
+// JSON.parse keeps only the last occurrence of a field. Once a form is
+// submitted the manager cannot see the other values, so check the source.
+export function parseDocument(source) {
+  const value = JSON.parse(source);
+  const objects = [];
+  for (const [token] of source.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (token.endsWith(":")) {
+      const key = JSON.parse(token.slice(0, -1));
+      const fields = objects.at(-1);
+      if (fields.has(key)) throw new Error(t("Duplicate field {0}.", key));
+      fields.add(key);
+    } else if (!token.startsWith('"')) {
+      const number = Number(token);
+      if (!Number.isFinite(number) || (Number.isInteger(number) && !Number.isSafeInteger(number))) {
+        throw new Error(t("Number out of range."));
+      }
+    }
+  }
+  return value;
+}
 
 export class Refused extends Error {
   constructor({ code, message }) {
@@ -100,15 +141,21 @@ export const look = (operation, about = {}, signal) => post(`/api/${operation}`,
  *  learns "failed" about something that happened. */
 export async function change(operation, about = {}) {
   const op = `web-${crypto.randomUUID()}`;
+  let receipt;
   try {
-    return await post(`/api/${operation}`, { ...about, op });
+    receipt = await post(`/api/${operation}`, { ...about, op });
   } catch (error) {
     if (error instanceof Refused && error.code !== "UNKNOWN") throw error;
     await new Promise((done) => setTimeout(done, 1000));
-    const known = await look("operation", { args: { id: op } });
-    if (known.state === "applied" || known.state === "applying") return known;
-    throw new Refused({ code: "UNKNOWN", message: t("Nobody knows whether this happened. Operation: {0}", op) });
+    receipt = await look("operation", { args: { id: op } });
   }
+  if (receipt.state === "applied" || receipt.state === "applying") return receipt;
+  if (receipt.state === "blocked") {
+    throw new Error(t("Operation {0} is blocked. {1}", op, receipt.result?.reason ?? ""));
+  }
+  if (receipt.state === "superseded") throw new Error(t("A later command replaced operation {0}.", op));
+  if (receipt.state === "rejected" && receipt.result?.message) throw new Refused(receipt.result);
+  throw new Refused({ code: "UNKNOWN", message: t("Nobody knows whether this happened. Operation: {0}", op) });
 }
 
 let codes = {};
@@ -224,7 +271,10 @@ export function table(columns, { caption, empty } = {}) {
         rows.set(id, entry);
       }
       entry.cells.forEach(({ made, td }, i) => {
-        if (columns[i].text) setText(td, columns[i].text(row) ?? "");
+        if (columns[i].text) {
+          const text = columns[i].text(row);
+          setText(td, text == null || text === "" ? "–" : text);
+        }
         else made?.update?.(row);
       });
       if (entry.tr === place) place = place.nextSibling;
@@ -243,9 +293,9 @@ export function table(columns, { caption, empty } = {}) {
 export function meters(caption) {
   const bar = (row) => {
     const width = 160;
-    const fill = svg("rect", { height: 8, rx: 4, class: "fill" });
-    const element = svg("svg", { class: "meter", width, height: 8, "aria-hidden": "true" },
-      svg("rect", { width, height: 8, rx: 4, class: "track" }), fill);
+    const fill = svg("rect", { height: 6, rx: 1, class: "fill" });
+    const element = svg("svg", { class: "meter", width, height: 6, "aria-hidden": "true" },
+      svg("rect", { width, height: 6, rx: 1, class: "track" }), fill);
     element.update = ({ used, limit }) => {
       const share = Math.min(1, used / limit);
       fill.setAttribute("width", used === 0 ? 0 : Math.max(8, share * width));
@@ -308,7 +358,7 @@ export function operationControl(field) {
   const json = (value) => {
     if (value.trim() === "") return undefined;
     try {
-      return JSON.parse(value);
+      return parseDocument(value);
     } catch (error) {
       throw new Refused({ code: "BAD_FIELDS", message: `${name}: ${error.message}` });
     }

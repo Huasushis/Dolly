@@ -96,6 +96,10 @@ impl Connection {
     }
 
     /// Sends a request and waits for its answer.
+    ///
+    /// For a message reference from `apply`, the `status` field returned by
+    /// `request("status", json!({"ref": reference}))?` is `queued`, `published`,
+    /// `expired` or `unknown`. An expired receipt says nothing about delivery.
     pub fn request(&self, op: &str, parameters: Value) -> Result<Value> {
         self.submit(op, parameters)?.wait()
     }

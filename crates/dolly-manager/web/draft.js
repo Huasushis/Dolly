@@ -73,6 +73,17 @@ export class Draft {
       const release = this.manifest(entry, name)?.release;
       if (release) entry.release ??= release;
     }
+    for (const [component, definition] of Object.entries(pinned.components ?? {})) {
+      const copies = Object.entries(pinned.copies ?? {}).filter(([, c]) => c.component === component);
+      for (const [name, entry] of Object.entries(definition.modules ?? {})) {
+        const releases = new Set(copies.map(([copy]) => this.manifest(entry, copy + "-" + name)?.release));
+        // A single component definition cannot express different releases per copy.
+        if (releases.size === 1) {
+          const [release] = releases;
+          if (release) entry.release ??= release;
+        }
+      }
+    }
     return pinned;
   }
 
@@ -134,6 +145,7 @@ export class Draft {
 
   /** Removes a module or copy with its connections. */
   remove(name) {
+    const removed = new Set(this.boxes().find((b) => b.name === name)?.members);
     this.change((t) => {
       delete t.modules?.[name];
       delete t.copies?.[name];
@@ -141,8 +153,7 @@ export class Draft {
         for (const side of ["from", "to"]) hub[side] = hub[side].filter((a) => splitAddress(a)[0] !== name);
       }
       dropUseless(t);
-      const gone = (member) => member === name || member.startsWith(`${name}-`);
-      if (t.feedback) t.feedback = t.feedback.filter((f) => !f.members.some(gone));
+      if (t.feedback) t.feedback = t.feedback.filter((f) => !f.members.some((m) => removed.has(m)));
     });
   }
 
@@ -257,18 +268,19 @@ function dropUseless(t) {
 
 // ----- places -----
 
-export const BOX = { width: 184, head: 46, port: 22 };
-export const HUB = { width: 112, height: 40 };
+export const BOX = { width: 192, head: 52, port: 32 };
+export const HUB = { width: 112, height: 44 };
 export const GRID = 8;
 const GAP = { x: 72, y: 32 };
 
-export const boxHeight = (box) => BOX.head + Math.max(box.in.length, box.out.length, 1) * BOX.port + 8;
+export const boxHeight = (box) => BOX.head + Math.max(box.in.length, box.out.length, 1) * BOX.port + 4;
 
 /** A place for everything, in columns from the first sender to the last
  *  reader. What somebody has moved stays where it is. */
 export function arrange(draft, places = {}) {
   const nodes = new Map();
-  for (const box of draft.boxes()) nodes.set(box.name, { height: boxHeight(box), next: [] });
+  const boxes = draft.boxes();
+  for (const box of boxes) nodes.set(box.name, { height: boxHeight(box), next: [] });
   const hubs = Object.entries(draft.section("hubs"));
   for (const [name, hub] of hubs) {
     const next = hub.to.map((a) => splitAddress(a)[0]).filter((n) => nodes.has(n));
@@ -297,7 +309,16 @@ export function arrange(draft, places = {}) {
     for (const n of nodes.get(id).next) column.set(n, Math.max(column.get(n), column.get(id) + 1));
   }
 
-  const widths = [];
+  // Leave room for the first hub before a connection is drawn.
+  const sends = boxes.some((box) => box.out.length && !box.in.length);
+  if (sends) {
+    for (const box of boxes) {
+      if (box.in.length && !nodes.get(box.name).next.length && !reached.has(box.name)) {
+        column.set(box.name, 2);
+      }
+    }
+  }
+  const widths = [BOX.width, HUB.width];
   for (const [id, c] of column) widths[c] = Math.max(widths[c] ?? 0, id.startsWith("hub:") ? HUB.width : BOX.width);
   const isPlace = (p) => Array.isArray(p) && p.length === 2 && p.every((n) => Number.isFinite(n) && n >= 0 && n < 20000);
   const result = {};
@@ -308,10 +329,25 @@ export function arrange(draft, places = {}) {
   };
   for (const id of nodes.keys()) if (isPlace(places[id])) put(id, ...places[id]);
   for (const id of nodes.keys()) {
-    if (result[id]) continue;
+    if (Object.hasOwn(result, id)) continue;
     const c = column.get(id);
     const x = Math.round((GAP.y + widths.slice(0, c).reduce((sum, w) => sum + w + GAP.x, 0)) / GRID) * GRID;
     let y = GAP.y;
+    if (id.startsWith("hub:")) {
+      // Place the hub between its ports, including those moved by hand.
+      const hub = draft.section("hubs")[id.slice(4)];
+      const centers = [[hub.from, "out"], [hub.to, "in"]].flatMap(([addresses, side]) =>
+        addresses.flatMap((address) => {
+          const [name, port] = splitAddress(address);
+          const box = boxes.find((b) => b.name === name);
+          if (!box) return [];
+          return [result[name][1] + BOX.head + (box[side].indexOf(port) + 0.5) * BOX.port];
+        }));
+      if (centers.length) {
+        const middle = (Math.min(...centers) + Math.max(...centers)) / 2;
+        y = Math.round((middle - HUB.height / 2) / GRID) * GRID;
+      }
+    }
     // Below whatever is there already.
     for (;;) {
       const { height } = nodes.get(id);

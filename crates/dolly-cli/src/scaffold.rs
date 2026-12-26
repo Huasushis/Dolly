@@ -29,6 +29,11 @@ const RUST: Files = &[
     (".gitignore", "/target\n"),
     ("build.sh", include_str!("../templates/rust/build.sh")),
     ("src/main.rs", include_str!("../templates/rust/main.rs.txt")),
+    // Building a new module should use the same client that was tested with this host.
+    ("sdk/Cargo.toml", include_str!("../../../sdk/rust/Cargo.toml")),
+    ("sdk/LICENSE", include_str!("../../../LICENSE")),
+    ("sdk/src/lib.rs", include_str!("../../../sdk/rust/src/lib.rs")),
+    ("sdk/src/connection.rs", include_str!("../../../sdk/rust/src/connection.rs")),
     ("package/dolly-package.json", include_str!("../templates/rust/dolly-package.json")),
     ("package/tests/multiplies.json", include_str!("../templates/tests/multiplies.json")),
     (

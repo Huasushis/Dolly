@@ -9,6 +9,7 @@ packages.
 - [In a browser](#in-a-browser)
 - [Watching](#watching)
 - [Changing a template](#changing-a-template)
+- [Pausing exchanges](#pausing-exchanges)
 - [When a module fails](#when-a-module-fails)
 - [Copying, moving, backing up](#copying-moving-backing-up)
 - [What survives what](#what-survives-what)
@@ -120,9 +121,17 @@ enough to switch it on.
 
 Every changing command has an identifier. If the answer gets lost, it is printed,
 and `dolly instance operation ID` shows what happened. For scripts, choose it
-yourself: `dolly instance start one --op nightly-17` acts once, however often it
-is called. `--seq` refuses the command if somebody else has changed the instance
-in the meantime.
+yourself. Repeating `dolly instance start one --op nightly-17` returns the result
+on file while the manager retains it. This period defaults to 30 days and is
+configured by `keep.operationDays`. After it expires an old identifier can be
+treated as a new command. A worker keeps the latest 1,000 local operation
+records. Use `--seq` to reject a command if the control version has changed.
+
+If the result of applying a configuration together with a deployment is
+unknown, check both `dolly instance configuration one` and
+`dolly instance status one` before trying again. An interruption between
+the two database writes can leave the new configuration in effect while
+the next start still uses the previous deployment.
 
 ## In a browser
 
@@ -142,10 +151,18 @@ minutes. It works once and begins a session of twelve hours.
 The console does what the commands do, for the same instances. You can create an
 instance by drawing it, see where messages wait, read logs, send
 [actions](files.md#actions), go back to an earlier configuration and change what
-modules may use. Nothing happens while you draw: a change is first shown with all its
-consequences, and carried out when you agree. It is in English and Chinese, and works
-with the keyboard: `Enter` on an output and then on an input connects them, the arrow
-keys move a box, and `Delete` removes a connection.
+modules may use. The console is available in English and Chinese.
+
+On **Connections**, drag a solid output on the right of a module to an open
+input on the left of another. Dolly puts a [hub](files.md#hubs) between them.
+To share it, drag another port to the hub. You can also click the two ends,
+or press `Enter` on each in turn. Press `Escape` to cancel. Double-click a line
+or focus it and press `Delete` to remove it. **Undo** reverses the last edit.
+**Fit** brings the whole drawing into view.
+
+Drag a box or use the arrow keys to move it. The layout is saved separately.
+Connections stay in the draft until you review and apply the change. A new
+instance starts with the layout you chose before clicking **Create**.
 
 | Command | |
 |---|---|
@@ -215,6 +232,9 @@ dolly instance apply one p-1f0c…
 `plan` shows the difference and changes nothing. A plan is valid for 15 minutes
 and only as long as the instance is not changed otherwise. With `--deploy FILE` it
 also changes what the modules may use, with or without a new template.
+If another command changes the deployment, make a fresh plan. On first start,
+the manager upgrades its registry to record which version a plan refers to.
+Plans saved by the previous version must be made again.
 
 `dolly instance history one` lists the latest configurations, and `dolly instance
 configuration one --version 3` prints one of them. To go back, plan it again:
@@ -239,13 +259,42 @@ change is given up, and the remaining messages are named. `--within SECONDS` all
 more time. If the receiver will never consume them, `--discard` loses them on
 purpose. The result says how many there were.
 
+Before a reader joins an existing hub, Dolly pauses new sends to the hub
+and publishes the old outbox messages for the original readers. The new
+reader starts after them. If the outbox cannot drain, the change is
+refused. When the output keeps the same hubs and an original reader
+remains, even `--discard` cannot give old messages to the new reader
+or take them away from that original reader. If all readers are replaced,
+explicit discard removes the old messages and counts each lost delivery.
+If the output's set of hubs changes, explicit discard can remove the entire
+unpublished message, including delivery to any other hub on that output.
+
+If you remove one sender from a shared hub, readers staying on the hub
+must first consume that sender's messages. Even `--discard` preserves those
+readers' messages. New limits on message counts and bytes must fit the messages that stay.
+An empty queue or hub can still accept one message larger than its byte limit.
+
 A module you remove loses its state. Its files stay in the directory.
 
 Without the manager, stop the instance and use `dolly apply DIRECTORY TEMPLATE --base N`, where `N` is
 the version `cfg` shown by `inspect`.
 
-`dolly instance pause` stops the exchange of messages, for the whole instance or
-for some modules. The programs continue to run, and nothing is lost.
+## Pausing exchanges
+
+Pause message exchanges for the whole instance with `dolly instance pause one`
+or select modules with `--module U`. Repeat the option to select more modules.
+Resume the same way with `dolly instance resume one`. Messages stay queued.
+
+Both commands save the last completed exchange number in `lastExchange`. It
+counts successful publishes and receives in this run of the worker, identified by
+`epoch`. It starts at zero for each run. A publish counts once even if it goes to
+several hubs. Private steps and attempts that moved no message do not count.
+
+The receipt lists the selected modules in `modules` and tells whether the
+command paused them in `paused`. The complete list of modules allowed to publish
+and receive after the change is `exchangeAllowed`. They may still have to wait
+for messages or space. Every module can continue saving private steps, shown
+by `privateAllowed` being true.
 
 ## When a module fails
 
@@ -256,6 +305,21 @@ wait. Look at its log, solve the cause, and run
 ```sh
 dolly instance restart-module one U
 ```
+
+For a specific process, pass its current generation with `--gen N`. A restart
+receipt gives the old number in `previousGen`, the observed replacement's number
+in `gen` and its phase at that moment in `phase`. A process that is still
+`starting` has yet to introduce itself. An on-demand module waiting for work
+can stay `asleep`. If no replacement starts, the result is `blocked`, with
+`reason` and no new generation. When you quarantine a module, its receipt
+identifies the generation that ended and gives the reason for isolation.
+
+If confirmation takes more than five seconds, check the operation by its
+identifier. The worker continues to watch for the result. Until confirmed, the
+outcome is `unknown`. A receipt with `pending` set to true proves only acceptance.
+An older receipt without `previousGen` may give the old generation in `gen`.
+Use `status` for the current state. Retrying an operation returns its recorded
+result even when a later command has replaced the process again.
 
 If the whole instance ends unexpectedly three times within a minute, the manager
 gives up, and the instance is shown as `blocked`. `dolly instance start` tries

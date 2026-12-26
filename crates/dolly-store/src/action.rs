@@ -37,6 +37,12 @@ pub struct PendingAction {
     pub requested: Requested,
 }
 
+impl PendingAction {
+    pub fn can_expire(&self) -> bool {
+        self.requested.expires.is_some()
+    }
+}
+
 /// What became of a request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActionRecord {
@@ -53,11 +59,27 @@ pub struct ActionRecord {
     pub version: Option<u64>,
 }
 
+fn since_epoch() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
 /// Seconds since 1970, for people. Nothing depends on this clock being right,
 /// except when a request expires.
 pub(crate) fn wall_clock() -> u64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.unwrap_or_default().as_secs()
+    since_epoch().as_secs()
+}
+
+/// The database stores whole seconds. Round a positive deadline up so a
+/// request made just before the next second gets its entire waiting time.
+pub(crate) fn expiry(within: u64) -> Result<u64> {
+    let now = since_epoch();
+    let start = now.as_secs() + u64::from(within > 0 && now.subsec_nanos() != 0);
+    if within > i64::MAX as u64 - start {
+        return Err(StoreError::Refused(
+            "the expiry time of the action is too far in the future".into(),
+        ));
+    }
+    Ok(start + within)
 }
 
 impl Store {
@@ -103,6 +125,13 @@ impl Store {
         hex(&self.keyed(&[b"action", identity.as_bytes(), &number.to_be_bytes()]))
     }
 
+    /// The module, name and values of each action a new release must still accept.
+    pub fn waiting_actions(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
+        self.mirror.actions.iter().flat_map(|(module, requests)| {
+            requests.iter().map(move |r| (module.as_str(), r.name.as_str(), &r.values))
+        })
+    }
+
     /// The request that a module should carry out next.
     pub fn action(&self, module: &str) -> Option<Arc<PendingAction>> {
         let requested = self.mirror.actions.get(module)?.front()?.clone();
@@ -115,10 +144,26 @@ impl Store {
         (self.action_token(module, first.number) == token).then_some(first.number)
     }
 
+    /// Before giving a process an action, make sure it cannot expire even if
+    /// the worker restarts. A stale token must not affect the next request.
+    pub fn acknowledge_action(&mut self, module: &str, token: &str) -> Result<bool> {
+        let Some(number) = self.is_action_token(module, token) else { return Ok(false) };
+        if self.mirror.actions[module][0].expires.is_some() {
+            self.transact(Flush::Now, |w, _| {
+                w.one(
+                    "UPDATE action SET expires = NULL WHERE number = ?1 AND state = 'waiting'",
+                    [number as i64],
+                )
+            })?;
+            self.mirror.actions.get_mut(module).expect("checked above")[0].expires = None;
+        }
+        Ok(true)
+    }
+
     /// Time until the next request expires; zero if one is late already.
     pub fn next_expiry(&self) -> Option<Duration> {
         let next = self.mirror.actions.values().flatten().filter_map(|r| r.expires).min()?;
-        Some(Duration::from_secs(next.saturating_sub(wall_clock())))
+        Some(Duration::from_secs(next).saturating_sub(since_epoch()))
     }
 
     /// Gives up requests whose time has passed. Returns the modules concerned.

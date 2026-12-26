@@ -36,6 +36,7 @@ fn main() -> Result<()> {
     let mut module = Module::new(
         &[
             ("echo", j),
+            ("echoed", j),
             ("hold", j),
             ("release", j),
             ("slow", j),
@@ -69,13 +70,15 @@ fn main() -> Result<()> {
         state.stops += 1;
         step.write_state(&state)
     });
-    module.on_message("echo", Some("echoed"), |step| {
-        let mut state: State = step.read_state()?;
-        state.echoes += 1;
-        let answer = json!({"v": step.message().data["v"], "n": state.echoes});
-        step.write_state(&state)?;
-        step.send("echoed", answer)
-    });
+    for input in ["echo", "echoed"] {
+        module.on_message(input, Some("echoed"), |step| {
+            let mut state: State = step.read_state()?;
+            state.echoes += 1;
+            let answer = json!({"v": step.message().data["v"], "n": state.echoes});
+            step.write_state(&state)?;
+            step.send("echoed", answer)
+        });
+    }
     module.on_message("hold", Some("held"), |step| {
         let mut state: State = step.read_state()?;
         if state.released == 0 {

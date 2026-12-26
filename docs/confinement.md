@@ -124,5 +124,6 @@ instance share it. The image in this repository sets the option.
   they believe it.
 - **Use of the machine** beyond the limits you set.
 
-What was tried in order to break out is listed under
-[what was checked](evidence.md#confinement).
+The [confinement checks](evidence.md#confinement) describe which rules are
+tested with local files and servers, which are checked through process and
+mount information, and which are evaluated in memory.

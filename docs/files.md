@@ -22,7 +22,7 @@ contains no addresses, and a package no assumptions about its neighbours.
 {
   "format": 1,
   "name": "tally",
-  "release": "1.0.0",
+  "release": "1.0.1",
   "summary": "Adds up received numbers, multiplied by a factor",
   "stateFormat": 1,
   "run": {"runtime": "node", "entry": "main.mjs"},

@@ -7,7 +7,7 @@
 use crate::activity::Formats;
 use crate::engine::{Activity, Handle, Seat, View};
 use dolly_graph::Ports;
-use dolly_store::{Commit, MessageStatus, Store, StoreError};
+use dolly_store::{Arrival, Commit, Store, StoreError};
 use dolly_wire::frame::{self, Decoder};
 use dolly_wire::protocol::{
     self, ACTIONS, Apply, BYTES, EVENTS, Envelope, FEATURES, Hello, MAX_IN_FLIGHT, Request, Wait,
@@ -67,8 +67,8 @@ struct Session {
     has_actions: bool,
     agreed: Option<Agreement>,
     out: mpsc::Sender<Vec<u8>>,
-    /// Ids of unanswered requests.
-    open: BTreeSet<u64>,
+    /// Unanswered requests and, for each wait, the clock it was called with.
+    open: BTreeMap<u64, Option<u64>>,
     applying: bool,
     answers: JoinSet<Answer>,
     alarms: u64,
@@ -116,36 +116,51 @@ pub async fn serve(
         has_actions,
         agreed: None,
         out,
-        open: BTreeSet::new(),
+        open: BTreeMap::new(),
         applying: false,
         answers: JoinSet::new(),
         alarms: seat.view.borrow().alarm,
         leaving: None,
         hurry: watch::channel(false).0,
     };
+    // A single large answer can fill the pipe. Notice the timeout even if
+    // there is never another request that would try to send an answer.
+    let out = session.out.clone();
     let end = tokio::select! {
         end = session.run(reader, greeted) => end,
         _ = stop.wait_for(|s| *s) => End::Stopped,
+        _ = out.closed() => End::Closed,
     };
+    drop(out);
     session.answers.shutdown().await;
     *seat.activity.lock().expect("no panic while held") = Activity::default();
     seat.view.send_modify(|v| v.due = None);
     drop(session);
     // Deliver what is already queued, such as the answer to `bye`.
-    let _ = timeout(WRITE_TIMEOUT, writing).await;
-    end
+    // A process that exits can close its answer pipe first. Only the writer
+    // knows whether the pipe closed or the module actually stopped reading.
+    match (end, timeout(WRITE_TIMEOUT, writing).await) {
+        (End::Closed, Ok(Ok(reason))) => reason,
+        (end, _) => end,
+    }
 }
 
-async fn write_frames(mut writer: impl AsyncWrite + Unpin, mut frames: mpsc::Receiver<Vec<u8>>) {
+async fn write_frames(
+    mut writer: impl AsyncWrite + Unpin,
+    mut frames: mpsc::Receiver<Vec<u8>>,
+) -> End {
     while let Some(bytes) = frames.recv().await {
         let write = async {
             writer.write_all(&bytes).await?;
             writer.flush().await
         };
-        if !matches!(timeout(WRITE_TIMEOUT, write).await, Ok(Ok(()))) {
-            return;
+        match timeout(WRITE_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => return stalled(),
         }
     }
+    End::Closed
 }
 
 impl Session {
@@ -207,14 +222,14 @@ impl Session {
                     if stopping && !told_to_stop {
                         told_to_stop = true;
                         if self.send(&json!({"event": "stopping", "p": {}})).await.is_err() {
-                            return stalled();
+                            return End::Closed;
                         }
                     } else if self.out.capacity() == self.out.max_capacity()
                         && self.send(&json!({"event": "ready", "p": {}})).await.is_err()
                     {
                         // A notice is only sent while no other frame waits, so
                         // many changes become one notice.
-                        return stalled();
+                        return End::Closed;
                     }
                 }
             }
@@ -237,6 +252,10 @@ impl Session {
         let mut activity = self.seat.activity.lock().expect("no panic while held");
         change(&mut activity);
         activity.in_flight = self.open.len();
+        activity.waiting_since = match self.open.len() {
+            1 => self.open.values().next().copied().flatten(),
+            _ => None,
+        };
         drop(activity);
         self.engine.progress.notify_waiters();
     }
@@ -248,11 +267,12 @@ impl Session {
         }
         let has_saved = answer.was_apply && answer.outcome.is_ok();
         self.note_activity(|a| {
-            a.waiting_since = None;
-            a.fruitless = if has_saved { 0 } else { a.fruitless };
+            if has_saved {
+                a.fruitless = 0;
+            }
         });
         let value = response(answer.id, answer.outcome, answer.clock);
-        self.send(&value).await.map_err(|()| stalled())
+        self.send(&value).await.map_err(|()| End::Closed)
     }
 
     /// Handles one frame. An error ends the connection.
@@ -262,7 +282,7 @@ impl Session {
             Err(Some((id, rejection))) => (id, Err(rejection)),
             Ok(envelope) => (envelope.id, Request::parse(&envelope.op, envelope.parameters)),
         };
-        if self.open.contains(&id) {
+        if self.open.contains_key(&id) {
             return Err(End::Failed(format!("request id {id} is still in use")));
         }
         let request = match outcome {
@@ -287,14 +307,34 @@ impl Session {
             Request::Hello(_) => unreachable!("handled above"),
             Request::Get => {
                 self.note_activity(|a| a.fruitless = a.fruitless.saturating_add(1));
-                let view = self.seat.read();
+                let mut view = self.seat.read();
+                if self.agreed.as_ref().is_some_and(|a| a.actions)
+                    && view.action.as_ref().is_some_and(|a| a.can_expire())
+                {
+                    let (module, generation) = (self.seat.name.clone(), self.generation);
+                    match self.engine.call(move |e| e.give_action(&module, generation)).await {
+                        Ok(Ok(current)) => view = current,
+                        Ok(Err(r)) => return self.answer(id, Err(r)).await,
+                        Err(_) => return Err(End::Stopped),
+                    }
+                }
                 let fields = self.get(&view);
                 self.reply(id, Ok(fields), view.clock).await
             }
             Request::Peek(p) => {
-                let view = self.seat.view.borrow().clone();
-                let outcome = self.peek(&view, &p.input);
-                self.reply(id, outcome, view.clock).await
+                let (head, clock) = if let Some(answer) = self.seat.peek(&p.input) {
+                    answer
+                } else {
+                    let (module, generation) = (self.seat.name.clone(), self.generation);
+                    let input = p.input.clone();
+                    match self.engine.call(move |e| e.peek(&module, generation, &input)).await {
+                        Ok(Ok(answer)) => answer,
+                        Ok(Err(r)) => return self.answer(id, Err(r)).await,
+                        Err(_) => return Err(End::Stopped),
+                    }
+                };
+                let outcome = self.peek(head.as_deref(), &p.input);
+                self.reply(id, outcome, clock).await
             }
             Request::Notify => {
                 self.engine.notify(&self.seat.name);
@@ -304,7 +344,7 @@ impl Session {
                 self.alarms += 1;
                 let now = self.engine.origin.elapsed().as_millis() as u64;
                 let due = w.after_ms.map(|ms| (self.alarms, now + ms));
-                self.seat.view.send_modify(|v| v.due = due);
+                self.seat.update(|v| v.due = due);
                 self.answer(id, Ok(fields(json!({"alarm": self.alarms})))).await
             }
             Request::Status(s) => {
@@ -373,7 +413,7 @@ impl Session {
     }
 
     async fn reply(&self, id: u64, outcome: Outcome, clock: u64) -> Result<(), End> {
-        self.send(&response(id, outcome, clock)).await.map_err(|()| stalled())
+        self.send(&response(id, outcome, clock)).await.map_err(|()| End::Closed)
     }
 
     #[allow(clippy::unnecessary_min_or_max, reason = "stays right when MINOR is no longer 0")]
@@ -449,13 +489,13 @@ impl Session {
         fields
     }
 
-    fn peek(&self, view: &View, input: &str) -> Outcome {
+    fn peek(&self, head: Option<&Arrival>, input: &str) -> Outcome {
         let agreed = self.agreed.as_ref().expect("checked by the caller");
         let Some(formats) = agreed.inputs.get(input) else {
             let text = format!("{input:?} is not an input of this module");
             return Err(Rejection::new(ErrorCode::Denied, text));
         };
-        let Some(head) = view.heads.get(input) else {
+        let Some(head) = head else {
             return Ok(fields(json!({"empty": true})));
         };
         let mut fields = head.message.view(formats).to_fields();
@@ -509,10 +549,9 @@ impl Session {
     }
 
     fn begin(&mut self, id: u64, waiting_since: Option<u64>) {
-        self.open.insert(id);
+        self.open.insert(id, waiting_since);
         let has_to_wait = waiting_since == Some(self.seat.view.borrow().clock);
         self.note_activity(|a| {
-            a.waiting_since = waiting_since;
             a.fruitless = if has_to_wait { 0 } else { a.fruitless.saturating_add(1) };
         });
     }
@@ -556,11 +595,7 @@ impl Session {
         self.answers.spawn(async move {
             let name = seat.name.clone();
             let outcome = match engine.call(move |e| e.status(&name, &reference)).await {
-                Ok(Ok(status)) => Ok(fields(json!({"status": match status {
-                    MessageStatus::Queued => "queued",
-                    MessageStatus::Published => "published",
-                    MessageStatus::Unknown => "unknown",
-                }}))),
+                Ok(Ok(status)) => Ok(fields(json!({"status": status}))),
                 _ => Err(Rejection::new(ErrorCode::Busy, "the host is stopping")),
             };
             let clock = seat.view.borrow().clock;

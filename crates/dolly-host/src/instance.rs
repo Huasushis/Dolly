@@ -75,11 +75,37 @@ pub struct Instance {
     _lock: DirectoryLock,
 }
 
+/// Which installed files were used to prepare a plan, by module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageVersion {
+    pub package: String,
+    pub release: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Comparison<T> {
+    pub before: T,
+    pub after: T,
+}
+
+impl<T: PartialEq> Comparison<T> {
+    fn changed(before: T, after: T) -> Option<Self> {
+        (before != after).then_some(Self { before, after })
+    }
+}
+
 /// The difference between the current and a proposed configuration.
 #[derive(Debug, Clone, Serialize)]
 pub struct Proposal {
     /// Configuration version the comparison is based on.
     pub base: u64,
+    pub packages: BTreeMap<String, PackageVersion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Comparison<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Comparison<Limits>>,
     /// Modules whose parameters, release or label change.
     pub modules: Vec<String>,
     /// Those of them that change to another package release.
@@ -123,7 +149,9 @@ pub fn changed_grants(before: &Bindings, after: &Bindings) -> BTreeMap<String, G
 
 impl Proposal {
     pub fn is_empty(&self) -> bool {
-        self.modules.is_empty()
+        self.label.is_none()
+            && self.limits.is_none()
+            && self.modules.is_empty()
             && self.added.is_empty()
             && self.removed.is_empty()
             && self.connections.is_none()
@@ -224,9 +252,15 @@ pub fn data_directory(root: &Path, mid: &str) -> PathBuf {
     root.join("state/modules").join(mid).join("data")
 }
 
+pub(crate) fn prepare_cache(root: &Path, mid: &str) -> Result<()> {
+    let path = root.join("state/cache").join(mid);
+    io(&path, fs::DirBuilder::new().recursive(true).mode(0o700).create(&path))
+}
+
 fn add_member(root: &Path) -> Result<Member> {
     let mid = new_id("m");
     let directory = data_directory(root, &mid);
+    prepare_cache(root, &mid)?;
     let parent = directory.parent().expect("has a parent").to_path_buf();
     make_directory(&parent)?;
     make_directory(&directory)?;
@@ -453,16 +487,35 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
     // if the connections really differ.
     let mut plan = template.compile(library, old.rev + 1, &current.modules)?;
     plan.check_continuity(&current.modules)?;
+    // Actions are saved with their completed arguments. An upgrade must
+    // neither strand the first request nor reinterpret its saved values.
+    for (name, action, values) in store.waiting_actions() {
+        let Some(module) = plan.modules.get(name) else { continue };
+        let package = library.find(&module.package, Some(&module.release))?;
+        let compatible = package.manifest.actions.get(action).is_some_and(|declared| {
+            let Some(fields) = values.as_object() else { return false };
+            declared.fields.len() == fields.len()
+                && declared
+                    .fields
+                    .iter()
+                    .all(|(k, field)| fields.get(k).is_some_and(|v| field.check(v).is_ok()))
+        });
+        if !compatible {
+            return fail(format!(
+                "module {name} still has a waiting action {action} incompatible with the selected release"
+            ));
+        }
+    }
     let difference =
         dolly_graph::compare(old, &plan.graph).map_err(|e| HostError(e.to_string()))?;
     let connections = (!difference.is_empty()).then_some(difference);
-    let (mut obstacles, mut closed) = (Vec::new(), Vec::new());
+    let mut closed = Vec::new();
     if connections.is_none() {
         plan.graph = old.clone();
     } else {
-        obstacles = store.obstacles(&plan.graph)?;
         closed.extend(store.changed_outputs(&plan.graph)?);
     }
+    let obstacles = store.obstacles_with_limits(&plan.graph, &plan.limits)?;
     let replaced = |name: &&String| {
         current.modules.get(*name).is_some_and(|module| {
             *module != plan.modules[*name] || connected(old, name) != connected(&plan.graph, name)
@@ -482,6 +535,22 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
     };
     Ok(Proposal {
         base: store.cfg(),
+        label: Comparison::changed(current.template.label, template.label.clone()),
+        limits: Comparison::changed(current.template.limits, plan.limits.clone()),
+        packages: plan
+            .modules
+            .iter()
+            .map(|(name, m)| {
+                (
+                    name.clone(),
+                    PackageVersion {
+                        package: m.package.clone(),
+                        release: m.release.clone(),
+                        digest: m.digest.clone(),
+                    },
+                )
+            })
+            .collect(),
         releases: plan.modules.keys().filter(released).cloned().collect(),
         modules: plan.modules.keys().filter(changed).cloned().collect(),
         added: names(&plan.modules, &current.modules),

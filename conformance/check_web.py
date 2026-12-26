@@ -197,6 +197,133 @@ def logic(site):
     return done.stdout.strip()
 
 
+def editing(site):
+    """The ends of a connection must stay under the pointer throughout a drag."""
+    with tempfile.TemporaryDirectory(prefix="dolly-browser-") as directory:
+        b = Browser(directory, width=760, height=720)
+        try:
+            b.open(site.web("open")["url"])
+            b.click("a", "New instance")
+            b.fill("main input", "narrow")
+            for package in ("meter", "tally"):
+                b.fill(".tools select", package)
+            output = '[data-key="out Meter.v"]'
+            target = '[data-key="in Tally.x"]'
+            wires = "document.querySelectorAll('.wire').length"
+            # The hint used to wrap the toolbar, moving both ends as we pressed.
+            start = b.place(output)
+            top = "document.querySelector('.canvas').getBoundingClientRect().top"
+            before = b.run(top)
+            b.pointer(start, "pointerDown")
+            assert b.run(top) == before, "pressing a port moved the canvas"
+            b.press("\ue00c")  # Escape while still holding the button
+            b.pointer(b.place(target), "pointerUp")
+            assert b.run(wires) == 0 and not b.run("!!document.querySelector('.connecting')")
+            b.click(output)
+            b.click(target)
+            assert b.run(wires) == 2
+            b.click("button", "Undo")
+            assert b.run(wires) == 0
+            b.click(output)
+            b.click(output)
+            assert not b.run("!!document.querySelector('.connecting')")
+            b.pointer(b.place(output), "pointerDown")
+            b.run("window.dispatchEvent(new PointerEvent('pointercancel', {pointerId: 0}))")
+            b.pointer("pointerUp")
+            assert not b.run("!!document.querySelector('.connecting')")
+            start = b.place(output)
+            end = b.place(target)
+            b.drag(start, end)
+            assert b.run(wires) == 2
+            b.command("browsingContext.setViewport", context=b.context,
+                      viewport={"width": 360, "height": 740})
+            b.click("button", "Fit")
+            assert b.run("document.documentElement.scrollWidth === innerWidth")
+            assert b.run("document.querySelector('.canvas').scrollWidth <= document.querySelector('.canvas').clientWidth + 1")
+            b.click("button", "Undo")
+            b.click(output)
+            b.click(target)
+            assert b.run(wires) == 2
+            b.run("""document.querySelector('[data-box="Meter"]').focus()""")
+            b.press("\ue015")  # Down
+            position = """document.querySelector('[data-box="Meter"]').getAttribute("transform")"""
+            moved = b.run(position)
+            b.reload()
+            b.until("document.querySelector('main input')?.value === 'narrow'")
+            assert b.run(position) == moved
+            b.click("button", "Create")
+            b.click(".tabs a", "Connections")
+            b.until("!!document.querySelector('.graph')")
+            assert b.run(position) == moved, "creating lost the layout"
+            assert b.run(wires) == 2
+            # Malformed input must leave the drawing and its saved draft intact.
+            b.click(".source summary")
+            for value, error in [
+                (r'{"label":"one","\u006cabel":"two"}', "Duplicate field label"),
+                ('{"count":9007199254740993}', "Number out of range"),
+                ('{"format":1,"label":"Test","feedback":{}}', "This is not a template"),
+            ]:
+                b.fill(".source textarea", value)
+                b.click(".source button")
+                b.until("document.querySelector('.notes').innerText.includes(args[0])", error)
+                b.click(".note:last-child button")
+                b.until("!document.querySelector('.notes').innerText.includes(args[0])", error)
+                assert b.run(wires) == 2
+            b.click(".source summary")
+            b.fill(".side input", "Changed label")
+            b.click("button", "Show what this changes")
+            b.until("document.querySelector('.plan').innerText.includes('Changed label')")
+            b.click("button", "Discard the draft")
+            b.until("document.querySelector('.side input').value !== 'Changed label'")
+            # A late preview of an earlier draft must not offer to apply it.
+            b.run("""(() => {
+                const send = window.fetch;
+                window.fetch = async (url, options) => {
+                    const response = await send(url, options);
+                    if (String(url).endsWith('/api/plan')) await new Promise((go) => { window.release = go; });
+                    return response;
+                };
+            })()""")
+            b.click("button", "Show what this changes")
+            b.until("!!window.release")
+            b.fill(".tools select", "tally")
+            b.run("window.release()")
+            b.until("!!document.querySelector('button.primary:not(:disabled)')")
+            assert not b.run("!!document.querySelector('.plan button')")
+            # Reading the live configuration must not load the operator's draft.
+            b.click(".source summary")
+            b.fill(".source textarea", '{"label":"First","label":"Second"}')
+            b.click(".source button")
+            b.until("document.querySelector('.notes').innerText.includes('Duplicate field label')")
+            b.open(site.web("open", "--read-only")["url"])
+            b.until("document.body.innerText.includes('This session can look')")
+            assert not b.run("document.querySelector('.notes').innerText.includes('Duplicate field label')")
+            # On a narrow screen the first status adds a line to the title.
+            # A tab shown before that shift could move under the pointer.
+            b.run("""(() => {
+                const send = window.fetch;
+                window.fetch = async (url, options) => {
+                    const response = await send(url, options);
+                    if (String(url).endsWith('/api/status') && !window.showStatus) {
+                        await new Promise((go) => { window.showStatus = go; });
+                    }
+                    return response;
+                };
+            })()""")
+            b.click("main table a", "narrow")
+            b.until("!!window.showStatus")
+            assert not b.run("document.querySelector('.tabs a')?.getClientRects().length")
+            b.run("window.showStatus()")
+            b.click(".tabs a", "Connections")
+            b.until("!!document.querySelector('.graph')")
+            assert b.run("document.querySelectorAll('[data-box]').length") == 2
+            assert not b.run("!!document.querySelector('.verdict, .port[role], .tools select')")
+            assert not b.complaints, b.complaints
+        finally:
+            b.kill()
+    return "clicking, dragging, cancelling and fitting connections on narrow screens"
+
+
 def console(site, pictures):
     """Creates, starts, changes and stops an instance, all with the browser."""
     sdk = (ROOT / "sdk/python/dolly_module.py").read_text()
@@ -279,6 +406,15 @@ def use(site, b, pictures):
     b.until("document.querySelectorAll('.chart .line').length === 2", within=30)
     b.until("[...document.querySelectorAll('.tile strong')].every((e) => e.textContent !== '–')")
     picture("overview")
+
+    b.click("header.title button", "Pause")
+    b.until("document.querySelector('.notes').innerText.includes('Modules allowed to exchange messages: none.')")
+    b.click("header.title button", "Continue")
+    b.until("!!document.querySelector('header.title button:not([hidden])') && "
+            "document.querySelector('header.title').innerText.includes('Pause')")
+    b.click("tbody button", "New process")
+    b.until("document.querySelector('.notes').innerText.includes('Bell started process 2.')")
+    assert site.ask("status", "drawn")["worker"]["modules"]["Bell"]["gen"] == 2
 
     # Changing it while it runs: first the meaning, then the change.
     b.click(".tabs a", "Connections")
@@ -415,6 +551,7 @@ if __name__ == "__main__":
     run(taken)
     run(logic)
     if Browser.program():
+        run(editing)
         run(console, PICTURES)
     else:
         print("SKIPPED the console in a browser: there is no firefox", flush=True)

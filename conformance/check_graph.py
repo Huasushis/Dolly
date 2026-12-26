@@ -24,7 +24,7 @@ def main():
     exhaustive = list(every_assignment())
     cases = exhaustive + [random_graph(rng) for _ in range(20000)]
     valid = [0, 0]
-    answers = map(json.loads, run_example("dolly-graph", "check", map(json.dumps, cases)))
+    answers = map(json.loads, run_example("dolly-graph", "check_graph", map(json.dumps, cases)))
     for n, (g, a) in enumerate(zip(cases, answers, strict=True)):
         try:
             routes, paths, caps = model.plan(g)

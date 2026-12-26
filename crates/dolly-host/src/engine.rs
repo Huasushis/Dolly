@@ -18,13 +18,14 @@
 //! before a commit refers to it, so chunks need no flush of their own.
 //!
 //! What a module may see is copied into a [`View`] when results are released.
-//! Reads are answered from there and do not involve this thread.
+//! The first delivery of a timed action and the first peek on an input with
+//! several sources need the writer to save the choice before showing it.
 
 use crate::activity::Formats;
 use dolly_graph::{Graph, split_address};
 use dolly_schedule::{Arbiter, Ticket};
 use dolly_store::{
-    Arrival, Commit, Committed, Exchange, MessageStatus, PendingAction, Store, StoreError,
+    Arrival, Commit, Committed, Exchange, Limits, MessageStatus, PendingAction, Store, StoreError,
 };
 use dolly_wire::{ErrorCode, Rejection};
 use serde::Serialize;
@@ -53,7 +54,7 @@ const TIDY_BACKOFF: Duration = Duration::from_secs(1);
 /// Everything one module can observe, as of one moment.
 #[derive(Debug, Clone)]
 pub struct View {
-    /// Moves whenever anything else in here changes, except `due`.
+    /// Moves whenever something visible through `get` changes.
     pub clock: u64,
     pub generation: u64,
     pub version: u64,
@@ -62,10 +63,12 @@ pub struct View {
     pub writable: Vec<String>,
     /// First waiting message by local input name.
     pub heads: BTreeMap<String, Arc<Arrival>>,
+    /// Inputs whose first message was shown to the module.
+    peeked: BTreeSet<String>,
+    /// Inputs with several sources whose next peek needs the writer.
+    unsaved_heads: BTreeSet<String>,
     /// What an operator asked the module to do next.
     pub action: Option<Arc<PendingAction>>,
-    /// The current process knows about `action`. It does not expire then.
-    pub action_given: bool,
     /// Handles of the attachments the module holds.
     pub held: Vec<String>,
     /// Pending alarm: its number and the time in milliseconds since `origin`.
@@ -106,8 +109,9 @@ impl Seat {
             ready: s.ready,
             writable: s.writable,
             heads: BTreeMap::new(),
+            peeked: BTreeSet::new(),
+            unsaved_heads: BTreeSet::new(),
             action: None,
-            action_given: false,
             held: Vec::new(),
             due: None,
             alarm: 0,
@@ -124,13 +128,24 @@ impl Seat {
 
     /// What a request of the module is answered from.
     pub fn read(&self) -> View {
-        let mut copy = None;
+        self.view.borrow().clone()
+    }
+
+    /// Answer directly unless the choice has to be saved first.
+    pub(crate) fn peek(&self, input: &str) -> Option<(Option<Arc<Arrival>>, u64)> {
+        let mut answer = None;
         self.view.send_if_modified(|v| {
-            v.action_given |= v.action.is_some();
-            copy = Some(v.clone());
+            if !v.unsaved_heads.contains(input) {
+                let head = v.heads.get(input).cloned();
+                if head.is_some() {
+                    // A second source might be connected while this process runs.
+                    v.peeked.insert(input.to_string());
+                }
+                answer = Some((head, v.clock));
+            }
             false
         });
-        copy.expect("called once")
+        answer
     }
 
     /// Changes the view and moves its clock.
@@ -235,6 +250,8 @@ pub struct Engine {
     private_first: bool,
     /// No exchange for anyone, because the instance is stopping.
     held: bool,
+    /// Whether the database size prevented sending at the last update.
+    full: bool,
     /// Consecutive temporary failures, for the length of the pause.
     failures: u32,
     tidy_after: Option<Instant>,
@@ -357,6 +374,7 @@ pub fn start(
     let shared = Seats::new(RwLock::new(seats.clone()));
     let progress = Arc::new(Notify::new());
     let mut engine = Engine {
+        full: store.is_full()?,
         store,
         private: Arbiter::new(),
         exchange: Arbiter::new(),
@@ -462,6 +480,9 @@ impl Engine {
         for module in &held.changed {
             self.refresh(module)?;
         }
+        if held.steps > 0 {
+            self.check_storage_limit()?;
+        }
         for (reply, answer) in held.answers {
             let _ = reply.send(answer);
         }
@@ -556,10 +577,13 @@ impl Engine {
     }
 
     fn observe(&mut self, ticket: Ticket<String>, end: u64, kind: Option<EventKind>) {
-        let Some(kind) = kind else { return };
+        // Attachment chunks also count. They can fill the database even
+        // without a commit or an exchange.
         self.held_back.steps += 1;
         self.held_back.since.get_or_insert_with(Instant::now);
-        if self.observer.is_some() {
+        if self.observer.is_some()
+            && let Some(kind) = kind
+        {
             let event = Event { module: ticket.id, start: ticket.start, end, released: 0, kind };
             self.held_back.events.push(event);
         }
@@ -670,8 +694,14 @@ impl Engine {
     fn refresh(&mut self, module: &str) -> Result<(), StoreError> {
         let s = self.store.snapshot(module)?;
         let mut heads = BTreeMap::new();
+        let mut unsaved_heads = BTreeSet::new();
         for input in &s.ready {
-            if let Some(head) = self.store.head(module, input)? {
+            if let Some(head) = self.store.peeked_head(module, input)? {
+                heads.insert(input.clone(), head);
+            } else if let Some(head) = self.store.head(module, input)? {
+                if self.store.plan().sources[&format!("{module}.{input}")].len() > 1 {
+                    unsaved_heads.insert(input.clone());
+                }
                 heads.insert(input.clone(), head);
             }
         }
@@ -679,9 +709,19 @@ impl Engine {
         // A module may have been removed since its last step.
         let Some(seat) = self.seats.get(module) else { return Ok(()) };
         seat.update(|v| {
-            // The new process did not get it yet.
-            let same = v.action.as_ref().map(|a| &a.token) == action.as_ref().map(|a| &a.token);
-            v.action_given &= same && v.generation == s.generation;
+            // A new arrival on an earlier hub must not displace a message
+            // already shown by peek, unless it was consumed or discarded.
+            v.peeked.retain(|input| {
+                let shown = &v.heads[input];
+                let Some(next) = heads.get_mut(input) else { return false };
+                if next.token != shown.token {
+                    if !self.store.has_head(module, input, &shown.token) {
+                        return false;
+                    }
+                    *next = shown.clone();
+                }
+                true
+            });
             v.action = action;
             v.held = held;
             v.generation = s.generation;
@@ -690,6 +730,7 @@ impl Engine {
             v.ready = s.ready;
             v.writable = s.writable;
             v.heads = heads;
+            v.unsaved_heads = unsaved_heads;
         });
         Ok(())
     }
@@ -704,6 +745,10 @@ impl Engine {
         let late = self.store.next_expiry() == Some(Duration::ZERO);
         let result = if late { self.expire() } else { self.store.collect_garbage() };
         match result {
+            Ok(true) => {
+                self.check_storage_limit()?;
+                Ok(true)
+            }
             Err(e) if e.is_temporary() => {
                 self.counters.failed += 1;
                 self.tidy_after = Some(Instant::now() + TIDY_BACKOFF);
@@ -715,30 +760,59 @@ impl Engine {
 
     fn expire(&mut self) -> Result<bool, StoreError> {
         self.release()?;
-        let mut given = BTreeSet::new();
-        for (name, seat) in &self.seats {
-            // Decided while nobody can read the view. From here on the process
-            // either has the action or will not get it.
-            seat.view.send_if_modified(|v| {
-                if v.action_given {
-                    given.insert(name.clone());
-                } else {
-                    v.action = None;
-                }
-                false
-            });
-        }
-        let changed = self.store.expire_actions(&given);
-        // Those that have not expired are shown again.
-        let mut modules: Vec<String> = self.seats.keys().cloned().collect();
-        modules.retain(|m| self.store.action(m).is_some());
-        for module in &modules {
-            self.refresh(module)?;
-        }
-        for module in changed? {
+        for module in self.store.expire_actions(&BTreeSet::new())? {
             self.refresh(&module)?;
         }
         Ok(true)
+    }
+
+    /// Only the writer can save the source before another arrival changes it.
+    pub(crate) fn peek(
+        &mut self,
+        module: &str,
+        generation: u64,
+        input: &str,
+    ) -> Result<(Option<Arc<Arrival>>, u64), Rejection> {
+        let seat = self.seats.get(module).filter(|s| s.view.borrow().generation == generation);
+        let Some(seat) = seat.cloned() else {
+            return Err(Rejection::new(ErrorCode::Fenced, "this process has been replaced"));
+        };
+        if let Some(answer) = seat.peek(input) {
+            return Ok(answer);
+        }
+        let token = seat.view.borrow().heads[input].token.clone();
+        self.store.remember_head(module, input, &token).map_err(|e| unavailable(&e))?;
+        seat.view.send_if_modified(|v| {
+            v.unsaved_heads.remove(input);
+            false
+        });
+        self.check_storage_limit().map_err(|e| unavailable(&e))?;
+        Ok(seat.peek(input).expect("the choice was saved"))
+    }
+
+    /// The writer decides which came first, delivery or expiry. Once the
+    /// action has been given out, even a worker restart cannot undo that.
+    pub(crate) fn give_action(&mut self, module: &str, generation: u64) -> Result<View, Rejection> {
+        if self.store.next_expiry() == Some(Duration::ZERO) {
+            self.expire().map_err(|e| unavailable(&e))?;
+        }
+        let seat = self.seats.get(module).filter(|s| s.view.borrow().generation == generation);
+        let Some(seat) = seat else {
+            return Err(Rejection::new(ErrorCode::Fenced, "this process has been replaced"));
+        };
+        let view = seat.read();
+        if let Some(action) = view.action.as_ref().filter(|a| a.can_expire()) {
+            let saved = self.store.acknowledge_action(module, &action.token);
+            if !saved.map_err(|e| unavailable(&e))? {
+                return Err(Rejection::new(ErrorCode::Busy, "the action has changed"));
+            }
+            // Its deadline is not visible to the module. Leave the clock alone.
+            seat.view.send_if_modified(|v| {
+                v.action = self.store.action(module);
+                false
+            });
+        }
+        Ok(view)
     }
 
     fn look_for_missed_work(&mut self) {
@@ -758,6 +832,7 @@ impl Engine {
         let generation = self.store.start_generation(module)?;
         self.pending.remove(module);
         self.refresh(module)?;
+        self.check_storage_limit()?;
         Ok(generation)
     }
 
@@ -771,14 +846,20 @@ impl Engine {
         let outcome = self.store.control(operation, change, result)?;
         match change {
             dolly_store::Change::Reconnect { .. } => self.reseat()?,
+            dolly_store::Change::Configure { .. } => self.show_writable()?,
             dolly_store::Change::Request { module, .. } => self.refresh(module)?,
             _ => {}
         }
+        self.check_storage_limit()?;
+        self.offer_exchanges();
+        Ok(outcome)
+    }
+
+    fn offer_exchanges(&mut self) {
         let modules: Vec<String> = self.seats.keys().cloned().collect();
         for module in modules {
             self.offer(&module);
         }
-        Ok(outcome)
     }
 
     /// Follows a change of the connections: modules appear and disappear, and
@@ -792,6 +873,9 @@ impl Engine {
             self.exchange.remove(&name).expect("no ticket is out between two steps");
             self.pending.remove(&name);
             self.seats.remove(&name);
+            for waiting in &mut self.waiting {
+                waiting.remove(&name);
+            }
         }
         for name in &names {
             if !self.seats.contains_key(name) {
@@ -809,7 +893,16 @@ impl Engine {
     /// Prepares a change of the connections, see [`Store::drain`]. Returns what
     /// is still in the way.
     pub fn drain(&mut self, graph: &Graph) -> Result<Vec<String>, StoreError> {
-        let left = self.store.drain(graph)?;
+        self.prepare_change(graph, &self.store.limits().clone(), false)
+    }
+
+    pub(crate) fn prepare_change(
+        &mut self,
+        graph: &Graph,
+        limits: &Limits,
+        discard: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        let left = self.store.prepare_change(graph, limits, discard)?;
         self.show_writable()?;
         Ok(left)
     }
@@ -817,7 +910,18 @@ impl Engine {
     /// Gives up a change that was prepared.
     pub fn unseal(&mut self) -> Result<(), StoreError> {
         self.store.unseal();
+        self.offer_exchanges();
         self.show_writable()
+    }
+
+    /// A change to one module's state can block or unblock every sender.
+    fn check_storage_limit(&mut self) -> Result<(), StoreError> {
+        let full = self.store.is_full()?;
+        if full != self.full {
+            self.show_writable()?;
+            self.full = full;
+        }
+        Ok(())
     }
 
     fn show_writable(&mut self) -> Result<(), StoreError> {

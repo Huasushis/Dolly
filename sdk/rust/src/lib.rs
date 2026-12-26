@@ -733,7 +733,8 @@ impl Module {
         }
         if let Some(output) = &source.sends
             && !current.writable.contains(output)
-            && ((source.port.is_none() && source.action.is_none()) || self.is_connected(output))
+            && ((source.port.is_none() && source.action.is_none())
+                || self.config.connected.outputs.contains(output))
         {
             return Ok(false);
         }
@@ -823,7 +824,9 @@ impl Module {
             command["take"] = token;
             moved = true;
         }
-        if let Some((out, value)) = step.sent.filter(|(out, _)| self.is_connected(out)) {
+        if let Some((out, value)) =
+            step.sent.filter(|(out, _)| self.config.connected.outputs.contains(out))
+        {
             command["send"] = json!({"out": out, "value": value});
             moved = true;
         }

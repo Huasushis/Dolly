@@ -381,7 +381,7 @@ pub async fn spawn(launch: Launch<'_>) -> Result<Running> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let group = method.groups.as_ref().map(|g| g.module(&config.module, &grants.limits));
+    let group = method.groups.as_ref().map(|g| g.module(&config.module, &grants.limits, confined));
     let group = group.transpose()?;
     let entrance = group.as_ref().map(Group::entrance).transpose()?;
     let entrance_number = entrance.as_ref().map(|d| d.as_raw_fd());
@@ -411,7 +411,7 @@ pub async fn spawn(launch: Launch<'_>) -> Result<Running> {
     let main = child.id().unwrap_or_default() as i32;
     MAIN_PROCESSES.lock().expect("no panic while held").insert(main);
     let directories = vec![data.to_path_buf(), cache.to_path_buf()];
-    let watch = Watch::new(main, grants.limits.clone(), group, directories);
+    let watch = Watch::new(main, grants.limits.clone(), group, directories, confined);
     let mut first = None;
     if let Some((report, release)) = waiting {
         match first_inside(report, &mut child).await {

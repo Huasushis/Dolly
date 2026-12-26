@@ -66,7 +66,7 @@ dolly package list
 
 ## `dolly package remove`
 
-Delete an installed release.
+Delete an installed release. Check every instance first. An instance that still uses this release will fail to start again without it.
 
 ```text
 dolly package remove <NAME> <RELEASE>

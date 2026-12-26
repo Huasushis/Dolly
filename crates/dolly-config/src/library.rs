@@ -30,7 +30,7 @@ pub struct Installed {
 #[derive(Debug, Clone, Default)]
 pub struct Library {
     root: PathBuf,
-    packages: BTreeMap<String, BTreeMap<(u32, u32, u32), Installed>>,
+    packages: BTreeMap<String, BTreeMap<((u32, u32, u32), String), Installed>>,
 }
 
 fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
@@ -164,7 +164,9 @@ impl Library {
     }
 
     fn add(&mut self, package: Installed) {
-        let release = release_order(&package.manifest.release);
+        // Older libraries may contain two spellings of the same version.
+        // Keep both addressable by their exact names.
+        let release = (release_order(&package.manifest.release), package.manifest.release.clone());
         self.packages.entry(package.manifest.name.clone()).or_default().insert(release, package);
     }
 
@@ -194,9 +196,7 @@ impl Library {
         check_name("package", name)?;
         let releases = self.packages.get(name);
         let found = match release {
-            Some(r) => {
-                releases.and_then(|x| x.get(&release_order(r))).filter(|p| p.manifest.release == r)
-            }
+            Some(r) => releases.and_then(|x| x.get(&(release_order(r), r.to_string()))),
             None => releases.and_then(|x| x.values().next_back()),
         };
         found.ok_or_else(|| {
@@ -225,7 +225,16 @@ impl Library {
                     "{name} {release} is already installed with different contents; increase the release"
                 )
             })?;
+            self.verify(existing)?;
             return Ok(existing.clone());
+        }
+        if let Some(other) = self.packages.get(name).and_then(|all| {
+            all.values().find(|p| release_order(&p.manifest.release) == release_order(release))
+        }) {
+            return fail(format!(
+                "{name} {release} has the same version number as {}",
+                other.manifest.release
+            ));
         }
         let parent = self.root.join(name);
         private_directory(&parent)?;
@@ -259,7 +268,10 @@ impl Library {
             "only installed packages can be removed".into()
         })?;
         io(&place, fs::remove_dir_all(&place))?;
-        self.packages.get_mut(name).expect("found above").remove(&release_order(release));
+        self.packages
+            .get_mut(name)
+            .expect("found above")
+            .remove(&(release_order(release), release.to_string()));
         Ok(())
     }
 }

@@ -186,3 +186,17 @@ fn parameters_are_closed_and_exact() {
     assert_eq!(code("get", json!({"x": 1})), ErrorCode::BadShape);
     assert_eq!(code("steal", json!({})), ErrorCode::Unsupported);
 }
+
+#[test]
+fn message_status_names_match_the_protocol() {
+    use dolly_wire::protocol::MessageStatus::*;
+    for (status, name) in
+        [(Queued, "queued"), (Published, "published"), (Expired, "expired"), (Unknown, "unknown")]
+    {
+        assert_eq!(json!(status), name);
+        assert_eq!(
+            serde_json::from_value::<dolly_wire::protocol::MessageStatus>(json!(name)).unwrap(),
+            status
+        );
+    }
+}

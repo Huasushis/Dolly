@@ -58,6 +58,8 @@ impl Changes {
             if state.instances.get(iid).is_some_and(|(before, _)| *before == now) {
                 return false;
             }
+            // Registering the same directory again supersedes its removal.
+            state.removed.retain(|(gone, _)| gone != iid);
             state.instances.insert(iid.into(), (now, number));
             true
         });
@@ -136,6 +138,18 @@ mod tests {
         c.remove("a");
         let next = c.after(&news.cursor, limit).await.unwrap();
         assert_eq!((next.changed, next.removed), (vec![json!(2)], vec!["a".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_registered_instance_is_not_also_reported_as_removed() {
+        let c = Changes::new();
+        c.note("a", json!("before"));
+        let cursor = c.cursor();
+        c.remove("a");
+        c.note("a", json!("after"));
+        let news = c.after(&cursor, Duration::ZERO).await.unwrap();
+        assert_eq!(news.changed, [json!("after")]);
+        assert!(news.removed.is_empty());
     }
 
     #[tokio::test]

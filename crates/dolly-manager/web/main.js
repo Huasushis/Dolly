@@ -1,7 +1,7 @@
 // The frame of the console: sessions, addresses, the list of instances.
 import {
-  Refused, button, change, explain, h, labelled, logIn, logOut, look, mayOperate, note, noteArea, repeat, run,
-  session, setCodes, setLocale, state, table, when,
+  Refused, button, change, explain, h, icon, labelled, logIn, logOut, look, mayOperate, note, noteArea, repeat, run,
+  parseDocument, session, setCodes, setLocale, state, table, when,
 } from "./page.js";
 import { language, setLanguage, t } from "./text.js";
 import { Draft, instanceHealth } from "./draft.js";
@@ -19,7 +19,7 @@ function listPage() {
   const all = new Map();
   const cleanup = [];
   const act = (operation, i) => (event) => run(event, async () => {
-    await change(operation, { instance: i.name });
+    await change(operation, { instance: i.iid, seq: i.seq });
     note(t("Accepted. The instance is working on it."));
   });
   const list = table([
@@ -34,10 +34,10 @@ function listPage() {
     { title: t("Version"), class: "number", text: (i) => i.observed?.cfg ?? "" },
     { title: t("Since"), text: (i) => when(i.since) },
     { title: t("Look at"), text: (i) => i.blocked ?? i.observed?.reason ?? (i.observed?.attention ?? []).join(", ") },
-    { title: t("Directory"), class: "wrap", text: (i) => i.root },
-    ...(mayOperate() ? [{ title: "", make: (i) => {
-      const start = button(t("Start"), act("start", i));
-      const stop = button(t("Stop"), act("stop", i));
+    { title: t("Directory"), class: "wrap path", text: (i) => i.root },
+    ...(mayOperate() ? [{ title: t("Controls"), class: "controls", make: (i) => {
+      const start = button(t("Start"), act("start", i), { symbol: "start", class: "positive" });
+      const stop = button(t("Stop"), act("stop", i), { symbol: "stop", class: "danger" });
       const element = h("div", { class: "row" }, start, stop);
       element.update = (now) => {
         start.hidden = now.wanted === "running" && !now.blocked;
@@ -47,7 +47,7 @@ function listPage() {
       return element;
     } }] : []),
   ], { empty: t("There are no instances yet.") });
-  const show = () => list.update([...all.values()].sort((a, b) => a.name.localeCompare(b.name)), (i) => i.iid);
+  const show = () => list.update([...all.values()].sort((a, b) => a.name.localeCompare(b.name)), (i) => JSON.stringify([i.iid, i.name, i.seq]));
   let cursor;
   cleanup.push(repeat(0.1, async (signal) => {
     try {
@@ -70,7 +70,7 @@ function listPage() {
     }
   }));
   const element = h("div", {},
-    h("header", { class: "title" }, h("h1", {}, t("Instances")), mayOperate() && h("a", { class: "button primary", href: "#/new" }, t("New instance"))),
+    h("header", { class: "title" }, h("h1", {}, t("Instances")), mayOperate() && h("a", { class: "button primary", href: "#/new" }, icon("add"), t("New instance"))),
     list, h("h2", {}, t("Latest events")), eventTable(undefined, cleanup));
   return { element, close: () => cleanup.forEach((f) => f()) };
 }
@@ -82,24 +82,41 @@ function newPage() {
   const deploy = h("textarea", { class: "json", rows: 8, spellcheck: "false", placeholder: "{ }" });
   const empty = { format: 1, label: t("New instance"), modules: {}, hubs: {} };
   const kept = JSON.parse(sessionStorage.getItem(NEW) ?? "null");
-  const draft = new Draft(kept ?? empty, app.packages);
-  const e = editor({ draft, editable: true, on: { change: () => sessionStorage.setItem(NEW, JSON.stringify(e.draft.template)) } });
+  // Older sessions saved just the template. Keep deployment details out of storage.
+  const draft = new Draft(kept?.template ?? kept ?? empty, app.packages);
+  name.value = kept?.name ?? "";
+  let places = kept?.places ?? {};
+  const save = () => sessionStorage.setItem(NEW, JSON.stringify({ name: name.value, places, template: e.draft.template }));
+  name.addEventListener("input", save);
+  const e = editor({ draft, editable: true, places, on: {
+    change: save,
+    place: (p) => { places = p; save(); },
+  } });
   const create = (event) => run(event, async () => {
     if (!name.reportValidity()) return;
     const args = { template: e.draft.template };
-    if (deploy.value.trim()) args.deploy = JSON.parse(deploy.value);
-    await change("create", { instance: name.value, args });
+    if (deploy.value.trim()) args.deploy = parseDocument(deploy.value);
+    const instance = name.value;
+    await change("create", { instance, args });
+    if (Object.keys(places).length) {
+      await change("arrange", { instance, args: { places } }).catch((error) => note(explain(error), "critical"));
+    }
     sessionStorage.removeItem(NEW);
-    note(t("{0} was created. It is not running yet.", name.value));
-    location.hash = `#/instance/${name.value}`;
+    note(t("{0} was created. It is not running yet.", instance));
+    location.hash = `#/instance/${instance}`;
   });
   return {
     element: h("div", {},
       h("header", { class: "title" }, h("h1", {}, t("New instance"))),
       labelled(t("Name"), name, t("Letters, digits, '-' and '_'. It cannot be changed later.")), e.element,
       h("details", {}, h("summary", {}, t("Permissions")), labelled(t("Deployment file as JSON"), deploy)),
-      h("div", { class: "row" }, button(t("Create"), create, { class: "primary" }),
-        button(t("Discard the draft"), () => { sessionStorage.removeItem(NEW); e.load(new Draft(empty, app.packages)); }))),
+      h("div", { class: "row" }, button(t("Create"), create, { class: "primary", symbol: "add" }),
+        button(t("Discard the draft"), () => {
+          sessionStorage.removeItem(NEW);
+          name.value = deploy.value = "";
+          places = {};
+          e.load(new Draft(empty, app.packages), places);
+        }))),
     close: () => {},
   };
 }
@@ -130,8 +147,10 @@ function packagesPage() {
 
 const main = h("main", { id: "main", tabindex: -1 });
 let page;
+let navigation = 0;
 
 async function route() {
+  const requested = ++navigation;
   if (location.hash.startsWith("#code=")) { await enter(); return; }
   if (!session()) { showDoor(); return; }
   const [path] = location.hash.slice(1).split("?");
@@ -140,7 +159,9 @@ async function route() {
   page = undefined;
   if (["new", "packages", "instance"].includes(first)) {
     // A package may have been installed in the meantime.
-    app.packages = (await look("packages").catch(() => app)).packages;
+    const answer = await look("packages").catch(() => app);
+    if (requested !== navigation || !session()) return;
+    app.packages = answer.packages;
   }
   const made = first === "instance" && name ? instancePage(name, tab ?? "overview", app)
     : first === "new" && mayOperate() ? newPage()
@@ -156,6 +177,8 @@ async function route() {
 }
 
 function showFrame() {
+  // Opening another login link in this tab can reuse the same document.
+  noteArea.replaceChildren();
   const choice = h("select", { "aria-label": "Language / 语言" },
     [["en", "English"], ["zh", "中文"]].map(([l, text]) => h("option", { value: l, selected: l === language() }, text)));
   choice.addEventListener("change", () => { localStorage.setItem(LANGUAGE, choice.value); location.reload(); });
@@ -163,12 +186,13 @@ function showFrame() {
     h("header", { class: "top" }, h("a", { class: "brand", href: "#/" }, "Dolly"),
       h("nav", { "aria-label": t("Pages") }, h("a", { href: "#/" }, t("Instances")), h("a", { href: "#/packages" }, t("Packages"))),
       h("div", { class: "row" }, !mayOperate() && h("span", { class: "quiet" }, t("This session can look, but change nothing.")), choice,
-        button(t("End session"), async () => { await logOut(); showDoor(); }))),
+        button(t("End session"), async () => { await logOut(); showDoor(); }, { symbol: "exit" }))),
     main, noteArea);
 }
 
 /** For somebody without a session. */
 function showDoor(problem) {
+  navigation += 1;
   page?.close();
   page = undefined;
   document.body.replaceChildren(h("main", { class: "door" }, h("h1", {}, "Dolly"),
@@ -178,6 +202,9 @@ function showDoor(problem) {
 }
 
 async function enter() {
+  page?.close();
+  page = undefined;
+  main.replaceChildren();
   const code = location.hash.slice("#code=".length);
   // Not into the history of the browser.
   history.replaceState(null, "", "#/");

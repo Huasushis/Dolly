@@ -159,7 +159,12 @@ export class Connection {
     return new Connection(process.stdin, writer);
   }
 
-  /** Sends a request. Resolves with the `ok` part of the answer. */
+  /**
+   * Sends a request. Resolves with the `ok` part of the answer.
+   * For a message reference from `apply`, the `status` field returned by
+   * `await request("status", { ref })` is `queued`, `published`, `expired` or
+   * `unknown`. An expired receipt says nothing about delivery.
+   */
   request(op, parameters = {}) {
     return new Promise((resolve, reject) => {
       this.#queued.push({ op, parameters, resolve, reject });
@@ -175,7 +180,14 @@ export class Connection {
         continue;
       }
       const id = ++this.#lastId;
-      const body = Buffer.from(JSON.stringify({ id, op, p: parameters }));
+      let body;
+      try {
+        body = Buffer.from(JSON.stringify({ id, op, p: parameters }));
+      } catch (error) {
+        // Queued requests may be encoded later by the reader.
+        reject(error);
+        continue;
+      }
       if (body.length > MAX_FRAME) {
         const message = `the request has ${body.length} bytes`;
         reject(new Refused(op, { code: "TOO_LARGE", message }));
@@ -553,7 +565,7 @@ export class Module {
     if (source.tried === now.clock) return false;
     if (sends !== undefined && !now.writable.includes(sends)) {
       const produces = port === undefined && action === undefined;
-      if (produces || this.connected(sends)) return false;
+      if (produces || this.config.connected.out.includes(sends)) return false;
     }
     if (action !== undefined) {
       if (now.action?.name !== action) return false;
@@ -589,7 +601,7 @@ export class Module {
     check(step.state, "state");
     const command = { ...this.#fixed, n: now.v + 1, state: step.state };
     if (token !== undefined && !step.kept) command.take = token;
-    if (step.sent && this.connected(step.sent.out)) command.send = step.sent;
+    if (step.sent && this.config.connected.out.includes(step.sent.out)) command.send = step.sent;
     const moves = "take" in command || "send" in command;
     const held = [...step.held].sort();
     if (JSON.stringify(held) !== JSON.stringify([...(now.held ?? [])].sort())) command.hold = held;

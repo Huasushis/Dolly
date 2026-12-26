@@ -28,11 +28,19 @@
 ## 第一个模块
 
 ```sh
-dolly module new doubler                      # 或者加 --language node、--language rust
+dolly module new doubler                      # 或者加 --language node
 dolly module test doubler
 ```
 
-这会创建一个目录，它已经是一个完整可用的包：
+Rust 项目使用以下命令。生成的项目在 `sdk/` 中带有本机 Dolly 对应的开发库。首次构建时 Cargo 可能下载第三方依赖。保留首次构建生成的 `Cargo.lock`，以便下次使用相同的版本。
+
+```sh
+dolly module new doubler --language rust
+sh doubler/build.sh
+dolly module test doubler/package
+```
+
+Python 包中有以下文件。
 
 | 文件 | 用途 |
 |---|---|
@@ -174,7 +182,7 @@ def measure(step):
     state = step.state or {"total": 0, "run": None, "sent": 0}
     if state["run"] != RUN:
         state["run"], state["sent"] = RUN, 0
-    if state["sent"] == module.values["count"] != 0:
+    if 0 < module.values["count"] <= state["sent"]:
         return
     state["total"] += module.values["step"]
     state["sent"] += 1
@@ -345,6 +353,8 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 ```
 
 这时 `module.services.get("scale")` 里有 `host` 和 `port`（使用 Unix 套接字时是 `path`），还有 `timeout_ms`；没有绑定服务时则不存在。地址来自[部署文件](services.md)，并且是从你的模块所在位置看过去有效的地址。不要自行退回到猜测的地址，否则用户不会发现用错了服务。
+
+在调用 `run` 之前，从模块内部向所依赖的服务发送一个最小的只读请求并验证响应。可参考[计数模块的做法](services.md#checking-a-service-at-startup)。进程需要在启动后 20 秒内向 Dolly 完成自我介绍，探测时要给这一步留出时间。
 
 超时应当覆盖整个操作，包括域名解析。如果服务没有响应，就抛出错误。消息会留在原处，模块会在停顿片刻后重启并再次尝试。
 

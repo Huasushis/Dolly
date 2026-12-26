@@ -179,3 +179,20 @@ fn attachments_are_limited() {
     assert_eq!(code(s.begin_attachment("B", 1, 1)), ErrorCode::Denied);
     s.audit().unwrap();
 }
+
+#[test]
+fn missing_attachment_data_and_invalid_state_are_reported_at_open() {
+    for change in ["DELETE FROM chunk", "UPDATE module SET state='not-json' WHERE name='A'"] {
+        let dir = Scratch::new();
+        let mut s = create(&dir, &fixture(), &small());
+        attach(&mut s, "A", b"content");
+        drop(s);
+        let db = rusqlite::Connection::open(dir.file()).unwrap();
+        assert!(db.execute(change, []).unwrap() > 0);
+        drop(db);
+        assert!(
+            matches!(Store::open(&dir.file()), Err(dolly_store::StoreError::Corrupt(_))),
+            "{change}"
+        );
+    }
+}

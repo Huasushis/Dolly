@@ -27,6 +27,41 @@ fn pausing_stops_exchange_but_not_private_work() {
 }
 
 #[test]
+fn publication_and_receipt_continue_in_order_after_reopening() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    offer(&mut s, "A", "x", 2).unwrap();
+    offer(&mut s, "A", "y", 3).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.y");
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    assert_eq!(step(&mut s, "C"), "R/H/C.p");
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(step(&mut s, "C"), "R/J/C.q");
+    assert_eq!(step(&mut s, "C"), "R/H/C.p");
+    s.audit().unwrap();
+}
+
+#[test]
+fn an_exchange_needs_a_flush_even_when_no_commit_is_pending() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    s.defer_flush();
+    assert!(!s.is_unflushed());
+    for (module, expected) in [("A", "T/A.x"), ("C", "R/H/C.p")] {
+        assert_eq!(step(&mut s, module), expected);
+        assert!(s.is_unflushed());
+        s.flush().unwrap();
+        assert!(!s.is_unflushed());
+    }
+}
+
+#[test]
 fn a_full_direction_does_not_block_another() {
     let dir = Scratch::new();
     let mut s = create(&dir, &fixture(), &small());
@@ -146,6 +181,25 @@ fn two_sources() -> Graph {
         "A": {"in": [], "out": ["o"]}, "B": {"in": [], "out": ["o"]}, "C": {"in": ["i"], "out": []}},
         "hubs": {"H1": {"from": ["A.o"], "to": ["C.i"], "capacity": 9},
                  "H2": {"from": ["B.o"], "to": ["C.i"], "capacity": 9}}}))
+}
+
+#[test]
+fn a_waiting_message_keeps_its_token_when_another_source_receives() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &two_sources(), &small());
+    offer(&mut s, "B", "o", 2).unwrap();
+    settle(&mut s);
+    let first = s.head("C", "i").unwrap().unwrap();
+    offer(&mut s, "A", "o", 1).unwrap();
+    settle(&mut s);
+    assert!(s.has_head("C", "i", &first.token));
+    assert!(!s.has_head("C", "other", &first.token));
+    assert!(!s.has_head("B", "i", &first.token));
+    let c = Commit { take: Some(first.token.clone()), ..next(&s, "C") };
+    s.commit("C", &c).unwrap();
+    assert!(!s.has_head("C", "i", &first.token));
+    assert_eq!(consume(&mut s, "C", "i").message, message(1));
+    s.audit().unwrap();
 }
 
 #[test]
@@ -315,11 +369,31 @@ fn an_operation_id_is_answered_once() {
 }
 
 #[test]
+fn an_observed_process_change_can_only_replace_its_own_acceptance() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let op = Operation { id: "once".into(), request: json!({"cmd":"restart-module"}) };
+    let pending = json!({"pending":true, "previousGen":1});
+    let observed = json!({"gen":2});
+    s.control(Some(&op), &Change::Note, pending.clone()).unwrap();
+    let wrong = Operation { request: json!({"cmd":"other"}), ..op.clone() };
+    assert!(s.finish_operation(&wrong, &pending, &observed).is_err());
+    s.finish_operation(&op, &pending, &observed).unwrap();
+    assert!(s.finish_operation(&op, &pending, &json!({"gen":3})).is_err());
+    assert!(s.finish_operation(&op, &observed, &json!({"gen":3})).is_err());
+    let again = s.control(Some(&op), &Change::Note, pending).unwrap();
+    assert!(again.repeated);
+    assert_eq!(again.result, observed);
+}
+
+#[test]
 fn a_damaged_file_is_not_opened() {
     for damage in [
         "UPDATE meta SET value = '99' WHERE key = 'schema'",
+        "UPDATE meta SET value = '{\"queueItems\":0}' WHERE key = 'limits'",
         "UPDATE hub SET head = head + 1 WHERE name = 'H'",
         "DELETE FROM message",
+        "UPDATE message SET module = 'missing'; UPDATE delivery SET module = 'missing'",
         "DELETE FROM subscription WHERE port = 'D.p'",
         "UPDATE subscription SET consumed = received + 1",
         "DELETE FROM module WHERE name = 'B'",
@@ -330,8 +404,50 @@ fn a_damaged_file_is_not_opened() {
         settle(&mut s);
         drop(s);
         let db = rusqlite::Connection::open(dir.file()).unwrap();
-        assert!(db.execute(damage, []).unwrap() > 0);
+        db.execute_batch(damage).unwrap();
+        assert!(db.changes() > 0);
         drop(db);
         assert!(matches!(Store::open(&dir.file()), Err(StoreError::Corrupt(_))), "{damage}");
     }
+}
+
+#[test]
+fn reopening_after_every_exchange_preserves_each_delivery() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let reopen = |store: Store| {
+        drop(store);
+        Store::open(&dir.file()).unwrap()
+    };
+    // Each x publication has two readers, each y publication has one.
+    for round in 0..4 {
+        let first = round * 4;
+        for offset in [0, 2] {
+            offer(&mut s, "A", "x", first + offset).unwrap();
+            offer(&mut s, "A", "y", first + offset + 1).unwrap();
+        }
+        for offset in 0..4 {
+            let even = offset % 2 == 0;
+            assert_eq!(step(&mut s, "A"), if even { "T/A.x" } else { "T/A.y" });
+            s = reopen(s);
+            assert_eq!(step(&mut s, "C"), if even { "R/H/C.p" } else { "R/J/C.q" });
+            s = reopen(s);
+            let original = consume(&mut s, "C", if even { "p" } else { "q" });
+            assert_eq!(original.message, message(first + offset));
+            if even {
+                assert_eq!(step(&mut s, "D"), "R/H/D.p");
+                s = reopen(s);
+                let second = consume(&mut s, "D", "p");
+                assert_eq!(second.message, original.message);
+                assert_eq!(second.reference, original.reference);
+            }
+        }
+    }
+    assert_eq!(s.levels().unwrap().positions["H"], 8);
+    assert_eq!(s.levels().unwrap().positions["J"], 8);
+    for module in ["A", "C", "D"] {
+        assert_eq!(step(&mut s, module), "idle");
+        assert!(s.snapshot(module).unwrap().ready.is_empty());
+    }
+    s.audit().unwrap();
 }

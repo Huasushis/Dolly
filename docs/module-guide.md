@@ -31,11 +31,21 @@ or Rust. Any other language works too, with the [protocol](protocol.md).
 ## Your first module
 
 ```sh
-dolly module new doubler                      # or: --language node, --language rust
+dolly module new doubler                      # or: --language node
 dolly module test doubler
 ```
 
-This creates a directory that is a complete, working package:
+For Rust, run the following commands instead. The project includes the
+Dolly library in `sdk/`. Cargo may download third-party dependencies on
+the first build. Keep the generated `Cargo.lock` to use the same versions later.
+
+```sh
+dolly module new doubler --language rust
+sh doubler/build.sh
+dolly module test doubler/package
+```
+
+The Python package contains the following files.
 
 | File | Purpose |
 |---|---|
@@ -202,7 +212,7 @@ def measure(step):
     state = step.state or {"total": 0, "run": None, "sent": 0}
     if state["run"] != RUN:
         state["run"], state["sent"] = RUN, 0
-    if state["sent"] == module.values["count"] != 0:
+    if 0 < module.values["count"] <= state["sent"]:
         return
     state["total"] += module.values["step"]
     state["sent"] += 1
@@ -420,6 +430,11 @@ Unix socket, and `timeout_ms`, and is absent if nothing is bound. The addresses
 come from a [deployment file](services.md). Use the host name exactly as given: it
 is prepared for your module, and also right for certificates. Do not fall back to a guessed address: the user would not notice that the
 wrong service is used.
+
+Before calling `run`, check each service you rely on with a small read-only
+request. Verify its response in the module, as in the
+[tally example](services.md#checking-a-service-at-startup). This check must
+leave time to introduce the process to Dolly within 20 seconds.
 
 Use the timeout for the whole operation, including the name lookup. If the
 service does not answer, raise an error. The message stays, the module is

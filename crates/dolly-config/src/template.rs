@@ -81,7 +81,9 @@ impl Template {
     ) -> Result<Plan> {
         check_format(self.format)?;
         check_label(&self.label)?;
-        self.expand()?.compile_flat(library, rev, existing)
+        let plan = self.expand()?.compile_flat(library, rev, existing)?;
+        self.check_ports(&plan.graph.ports)?;
+        Ok(plan)
     }
 
     /// Members of all loops, whether they are permitted or not.

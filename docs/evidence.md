@@ -1,10 +1,20 @@
 # What was checked and measured
 
-One command repeats everything except the container check and the measurements:
+Run the local checks from the repository root.
 
 ```sh
 python3 conformance/check_all.py
 ```
+
+The command builds the programs, runs the tests and reports each group.
+A group marked `partial` ran some checks and skipped others. A group marked
+`skipped` ran none. Read the reasons printed with those groups even if the
+command exits successfully. Use `--jobs 1` to run one group at a time.
+The [container checks](#network-services) and [measurements](#speed) run
+separately.
+
+The checks below describe what the current code tests. The performance
+tables are historical measurements from one machine.
 
 - [Comparison with reference models](#comparison-with-reference-models)
 - [Failures](#failures)
@@ -21,50 +31,104 @@ python3 conformance/check_all.py
 
 The design of Dolly came with small models in Python that describe the intended
 behaviour. They are in [conformance/reference](../conformance/reference/README.md).
-The Rust code gets the same random input as the models, and every single result
-is compared.
+Each comparison feeds a reproducible sequence of inputs to the model and
+the Rust implementation. The graph generator sorts the sets of modules that
+form loops before assigning random budgets. An earlier version depended on
+Python's set iteration order. Even with the same random seed, different
+processes could produce different graphs. The test runner now compares
+generated inputs from two processes using different hash seeds.
 
-| What | Input | Result |
+| Comparison | Default input | What must agree |
 |---|---|---|
-| Who is next | 1500 random sequences | all 56 927 decisions equal |
-| Connections: valid or not, and which paths | 4096 small graphs, all variants, and 20 000 random ones | equal |
-| Reading JSON | 40 026 documents, most of them damaged | equal |
-| Storage: every operation of modules and exchanges, with restarts | 400 random histories, 23 278 operations | equal |
+| Scheduling | 1,500 random sequences | Which module gets a turn, when no module gets one, and the charge for each completed turn |
+| Connections | 4,096 assignments of three outputs and three inputs to two hubs, plus 20,000 random graphs | Acceptance, routes, paths, loops and which outputs use a loop budget |
+| Reading JSON | 40,026 documents including damaged inputs | Acceptance and the decoded value |
+| Storage | 400 random histories, 23,278 operations in the recorded comparison | Operation results and visible state, including versions, queue lengths, first messages and remaining budgets |
+
+With seed 29 the quick option `--quick` compares 100 storage histories
+and 5,538 operations. The default command compares 400 histories and
+23,278 operations. The output records the mode, the actual counts and
+any reported skips. The storage comparison excludes initial setup and the
+first start of each module. It includes later restarts and reopening the
+database. The checker verifies that reopening writes no data to the reference
+database and preserves each module's metadata, including the last move.
+
+The storage comparison reconstructs candidate messages from each
+subscription. It cannot establish which message an actual client already
+saw. Separate [session tests](../crates/dolly-host/tests/session.rs) request
+the first message with `peek`, deliver another message from a different
+source, reopen the store and verify the original message and token until
+consumption. They also check the choice when no client has looked yet.
+
+**Correction to the earlier storage result.** An earlier version of
+[`check_store.py`](../conformance/check_store.py) cleared the model's record
+of each module's last exchange when reopening the database. That adjustment
+hid a difference in which exchange came next. For example, if two outputs
+were ready after reopening, the first could be served twice in a row.
+The current comparison leaves the model's position intact. The store saves
+the position in the exchange transaction. The fault tests also check that
+a failed exchange leaves the position unchanged.
 
 ## Failures
 
 | Situation | Check |
 |---|---|
 | An error or the end of the process at any point of any transaction | `dolly-store/tests/faults.rs` stops each kind of transaction before and after every single write. Afterwards either everything or nothing is there |
-| Power failure | The same file cuts the log at various places after the last flush, 60 variants. The steps reported as saved are always there, and the rest is a state that existed |
-| The host is killed | `check_run.py` kills it 25 times at random moments. All messages are counted exactly once |
-| The file system is full | `check_full_disk.py` starts an instance three times on a small file system that has no room for the log to grow. It waits, continues when there is room or can be stopped, and counts correctly |
+| Power failure | The same file cuts the log at various places after the last flush, 60 checks including repeated positions. The steps reported as saved are always there, and the rest is a state that existed |
+| The host is killed | `check_run.py` kills a test worker 25 times at random moments and compares both receivers' totals with the values produced by the senders |
+| The file system is full | [Two bounded tests](../conformance/check_full_disk.py) check log growth at startup, recovery during processing, and stopping while the volume is full |
 | A module crashes, hangs, or sends nonsense | `dolly-host/tests` |
 | A replaced process tries to change data | `dolly-host/tests/session.rs` |
 | A module leaves processes behind | `check_run.py` |
 
-This tests what Dolly does. Whether a storage device really keeps what it
-reported as written can only be tested with real power failures. That was not done.
+The disk tests first verify the type, mount and capacity of a private,
+temporary file system. In three runs the 24 MiB volume has 1 MiB free at
+startup. A second test fills a 12 MiB volume three times while the same
+worker processes messages. It holds a read-only database snapshot so
+the log needs to grow. It verifies that a one-byte write is refused, the
+worker records a new failure and processing resumes after space is freed
+without replacing the module processes. Both tests check final totals and
+message counts.
+
+The crash and full-disk scenarios compare totals and step counts. These checks alone
+cannot rule out individual errors that cancel one another. Cutting the log
+simulates a power failure. Whether a particular storage device keeps what it
+reported as written requires a real power failure, which was not tested.
 
 ## Module authors
 
-- The SDKs for Python, JavaScript and Rust run the same module against the same
-  [cases](../conformance/sdk/cases): `check_sdk.py`.
-- Clients that were written from the protocol alone, before this program existed,
-  work with it: `check_run.py` with
-  [conformance/reference/clients](../conformance/reference/clients).
+- The software development kits (SDKs) for Python, JavaScript and Rust
+  run the same [cases](../conformance/sdk/cases). The checker
+  [`check_sdk.py`](../conformance/check_sdk.py) requires a successful command
+  and one passing result for each expected case. It also checks generated
+  packages and examples.
+- [`check_ports.py`](../conformance/check_ports.py) tests an input and an output
+  that share a name, both with and without a reader for the output.
+- The instance tests run [independent clients](../conformance/reference/clients)
+  from the design package. The original client files are unchanged.
+  [The startup adapter](../conformance/check_run.py) copies the stopping
+  threshold from `values.goal` to the top-level `goal` field those clients
+  expect. It hands them the adapted configuration and then starts the
+  original program. The clients exchange protocol messages directly
+  with the host. This checks compatibility with that startup adaptation.
 - The minimal module printed in [protocol.md](protocol.md#a-minimal-module) is
   tested as it is printed.
-- Code and links in the documentation are compared with the files:
-  `check_docs.py`.
+- The documentation checker `check_docs.py` compares marked examples with
+  the source and checks links to local files.
 
 ## Network services
 
-`check_run.py` runs a module with a service that is slow, absent, gives wrong
-answers or none, and comes back. Other modules continue meanwhile. IPv6 and Unix
-sockets are included.
+`check_run.py` checks the [tally startup exchange](services.md#checking-a-service-at-startup)
+with no waiting input, a wrong protocol and a delayed response. It also checks
+that the module reads a new factor for each message, including a failure
+after a successful startup. Other modules continue when a service is slow,
+absent or silent. The totals are checked again after recovery. IPv6 and
+Unix sockets are checked where available. The output names skipped checks.
 
-`check_container.py` uses real containers:
+Run [`check_container.py`](../conformance/check_container.py) with `--build`
+to build the container image from the current checkout. Otherwise the command
+may reuse an existing local image. The following table describes the previous
+container checks.
 
 | From | To | Checked with |
 |---|---|---|
@@ -72,30 +136,46 @@ sockets are included.
 | the machine | a container with a published port | podman and docker |
 | a container | the machine | docker |
 
-The data of the instance survives the replacement of its container.
+The container-to-container check replaces the instance container and verifies
+that the second run continues with the first run's data.
 
 ## Confinement
 
-`check_confinement.py` runs a module written to [break
-out](../conformance/confinement/main.py). It makes 31 attempts: reading the home
-directory, the instance or `/proc` of other processes, following a link to a private
-file, changing the system or its own package, reaching the internet, a local port,
-a Unix socket or an abstract one, sending signals to the worker, becoming another
-user, and nine requests to the kernel such as creating a namespace, mounting,
-tracing and `io_uring`. All fail.
+The [confinement check](../conformance/check_confinement.py) compares a
+[test module](../conformance/confinement/main.py) with and without isolation.
+Both runs use files in temporary directories and local test servers. The
+unconfined control checks that the files and sockets are accessible. The
+confined run checks which of them the module can reach with each grant.
 
-An attempt could also fail because it is made wrongly. So the same module runs
-without confinement, too, and there the attempts on files, sockets and processes
-succeed.
+An older report counted 31 attempted operations. The current tests use
+different evidence for several of those rules, so that count no longer
+describes the checks.
 
-| Also checked | Result |
+| Rule | What the current tests inspect |
 |---|---|
-| Three services, two folders and a secret are given | They can be used. Everything else stays closed, also a link inside a folder that leads out of it. The secret does not appear in the log, although the module prints it |
-| Unrestricted network access is given | The network is open, the sockets of the desktop and all files stay closed |
-| The module starts a process that detaches itself and ignores signals | It ends with the module |
-| A module uses more memory, processes or files than permitted | It is ended, with the reason in its status |
-| Requests that would undermine the confinement: links, Dolly's own directories, a folder another module could replace, a secret others can read | Refused before the start |
-| Bubblewrap is not installed | Nothing runs |
+| Private files stay outside the module | Access to a temporary home directory, the test instance and a private test file, directly and through a symbolic link |
+| The module cannot write to the system or its package | Read-only mount flags on the root, system and package directories. Writes are exercised in test directories only |
+| The module sees only its own processes and has limited privileges | Visible processes, the module's own kernel status, user mapping, device types, and absence of a controlling terminal |
+| Network access needs a grant | Loopback interfaces, local name resolution settings, and connections to local test ports and Unix sockets, including an abstract socket |
+| Individual grants are honoured | Replies from three test services, files in read-only and writable folders, a local listener, and redaction of a test secret from the log |
+| Unrestricted networking needs explicit permission | Refusal without a grant, then access to the test port with a grant while the local Unix sockets remain unavailable |
+| A process cannot outlive its module | A detached child that ignores the termination signal and a check for remaining processes |
+| Resource limits apply | Bounded tests of memory, processes and file space, checking the reported reason for stopping the module |
+| Invalid grants and missing isolation tools are refused | Examples include links, Dolly's own directories, overlapping folders, a secret readable by others, and a missing bubblewrap executable |
+
+The module checks that system call filtering is active. A separate
+[unit test](../crates/dolly-host/src/confine.rs) evaluates the generated
+filter in memory for both network modes. It covers namespace creation,
+mounting, process tracing, loading kernel programs, asynchronous input and
+output, key management, terminal controls, socket families and, on x86-64,
+the alternate system call numbering. This verifies the filter's decisions
+on those inputs. It does not issue each privileged operation to the kernel.
+
+The test module uses a temporary home and checks whether the parent is
+visible without reading its environment. It avoids fixed system writes,
+raw disk access, identity changes, signals to the parent and connections
+to public servers. The local network checks do not establish how an external
+service behaves.
 
 ## Changes while modules work
 
@@ -107,9 +187,15 @@ succeed.
 - A message that was sent, but is not on the hub yet, still reaches a receiver that is
   about to be disconnected. This was wrong at first, and was found by the check of the
   web console on a busy machine.
-- A receiver that consumes nothing holds up the change until its time is over.
-  Afterwards everything is as before. With `--discard` the change happens, and the
-  number of lost messages is reported.
+- A reader joining an existing hub does not get old messages, including
+  messages still in a sender's output. When all readers are replaced,
+  explicit discard removes the old messages and the sender can no longer
+  mistake them for published ones.
+- A receiver that consumes nothing can hold up its removal until the
+  deadline. The operator may explicitly discard its waiting messages with
+  `--discard`. Readers that stay on a shared hub must still consume the
+  messages of a sender being removed. The test checks that a refused change
+  leaves the existing process running.
 - The instance is stopped during a change: the change is given up.
 - Attachments: a module can read only what it holds or what has just been brought to
   it. The contents are deleted with the last reference, also if the process or the
@@ -117,12 +203,22 @@ succeed.
 - Actions: carried out once, in order, by modules that are asleep as well, or
   expired if no process got them in time.
 
-The test that interrupts every transaction at every write includes these, 15 kinds in
-all.
+The [fault tests](../crates/dolly-store/tests/faults.rs) cover 18 kinds of
+transactions, including the choice of a message for an input with several
+sources, the acknowledgement of a time-limited action and the transition
+from accepting a module restart to recording the observed generation.
+
+A [delivery test](../crates/dolly-store/tests/delivery.rs) closes and
+reopens the database after each publication and receipt. It verifies
+16 distinct messages and the 24 expected deliveries to individual readers.
+A [connection test](../crates/dolly-store/tests/reconnect.rs) adds another
+source to an input, then reopens the database before looking at the
+original message again. The original head and token must remain available.
 
 ## Many instances
 
-All of this is checked with workers as services of systemd, and as plain processes.
+The manager tests run with workers as ordinary processes. They also run as
+services when systemd is available for the current user.
 
 `check_manager.py` kills the manager, workers and modules of real instances:
 
@@ -130,10 +226,16 @@ All of this is checked with workers as services of systemd, and as plain process
   same process and the same run.
 - If the manager is killed in the middle of a start, there is exactly one worker
   afterwards.
-- A repeated command acts once. An outdated one is refused.
-- Connections change while the instance runs, also when a module has failed. A
-  receiver comes and goes 20 times while two senders never stop, and every message is
-  counted once.
+- A repeated command returns its saved result while the record is retained.
+  An outdated request is refused. The pause receipt records the exchange count
+  for that worker run and the modules still allowed to exchange messages.
+- A restart receipt distinguishes the old generation from a newly observed
+  process. When the outcome cannot be confirmed it stays unknown. The tests
+  include a manager restart while the worker is still replacing a process.
+- Connections change while the instance runs, including when a module has
+  failed. In 20 changes a receiver is added and removed ten times while two
+  senders keep working. The test compares both continuing receivers' step counts
+  with the hub position and the number of published messages.
 - An instance goes back to an earlier version of its configuration.
 - Everything that can be looked at gives the same kind of answer for a running and a
   stopped instance.
@@ -148,40 +250,80 @@ two sessions, use a code twice, or ask for something the session has no right to
 session that was closed gets nothing more. If the port of the console is taken, the manager
 works without it.
 
-Then it uses the console in a real Firefox without a window: it draws an instance, connects
+If Firefox is installed, the test starts it without a window and with a new
+profile in a temporary directory. It draws an instance, connects
 modules with the pointer and with the keyboard, permits a loop, starts and changes
 the instance, goes back to an earlier version, and sees changes that others make. No
-error may appear in the browser's log. Other browsers were not tried.
+error may appear in the browser's log.
 
-A test compares all texts of the console with the Chinese dictionary, so that none is
-missing.
+At widths of 760 and 360 pixels the test also checks that pressing a port leaves the
+canvas in place, a cancelled drag makes no connection, and the drawing fits after
+zooming out. It checks that the chosen layout survives creation, that a late plan
+cannot be applied after a new edit, and that a read-only session shows the saved
+configuration even if the same tab has an unsaved draft. A new login must clear
+previous notices. The test delays the first status reply and checks that a
+navigation tab cannot be clicked before its position is known. A running instance
+is paused and resumed. The browser shows the remaining exchange scope and
+checks a replacement process number against the worker's status. Pasting ambiguous
+or malformed configuration text must preserve the drawing, and a change of
+label alone must appear in the preview.
+
+The Chinese console was also checked manually in the ChatGPT in-app browser,
+including dragging an output to an input, fitting the drawing and undoing the edit.
+
+A separate test looks up literal translation keys and management operation
+descriptions in the Chinese dictionary. This catches missing entries for
+those keys. It does not evaluate translation quality.
 
 ## Speed
 
-Expect some hundred to about a thousand messages per second and instance on an
-ordinary computer. From sending to consumption it takes 5 to 35 milliseconds at
-moderate load, and more than 100 with 64 pairs and messages of 128 KiB. The limit is the
-storage device, not the processor: every step is on the device before the module is told
-so. How long that takes varies greatly, here between 1 and 14 milliseconds on average, at
-worst 612.
+The tables below describe one historical benchmark. They do not measure
+the current checkout. In the recorded runs, median throughput at full load
+ranged from 216 to 1,270 messages per second across the tested combinations
+of payload size and number of pairs. Storage flushes sometimes took much
+longer than their average, with a maximum of 612 milliseconds.
 
 Measured on 26 December 2026 with version 0.1.0 on an Intel Core Ultra 7 265 with
 Linux 7.3.8, on the btrfs file system of an SSD. The program was limited to 4 of the 20
 processors, and the computer was also used for other things. The raw results are in
-[evidence/benchmark.jsonl](../evidence/benchmark.jsonl). To repeat it:
+[evidence/benchmark.jsonl](../evidence/benchmark.jsonl). To measure the current
+code, write a new file and summarise it separately. The first command runs the
+benchmark. The second reads the saved results without rerunning it.
 
 ```sh
 cargo run --release -p dolly-host --example benchmark -- --full > result.jsonl
 python3 evidence/summarize.py result.jsonl
 ```
 
+The current full benchmark uses 1, 8 and 64 pairs, payloads of 64, 4,096
+and 131,072 bytes and five seeds. At each combination it measures capacity
+once, then runs steady traffic, bursts and a slow receiver at 30%, 70% and
+110% of that capacity. This gives 450 measurements. For a smaller check,
+replace `--full` with `--sample` to run all nine loads and one calibration
+for one pair, 64 bytes and one seed. Omitting both options runs the 36
+short measurements. The repository test command does not run these benchmarks.
+
+The planned count for each load is the target rate times the injection
+window, rounded to the nearest message with a minimum of one. It is the
+same for the three traffic patterns at each target rate in the full run.
+The program retains scheduled messages even if a sender has to wait.
+It records the number of blocked attempts, the drain time and deliveries
+per hub. The summary rejects missing or duplicate measurements for the
+selected mode. Linux temperature thresholds exposed by the system are
+recorded in thousandths of a degree Celsius when available. These limits
+cannot establish whether the processor slowed down during a measurement.
+
 Each **pair** is a module that sends and one that receives, with a hub of its own.
 All pairs share one instance. The modules are tasks inside the test program, so
-the time for pipes and module programs is not included. There are five rounds.
-Each round first measures how much is possible, and then sends 30, 70 and 110
-percent of that. "Burst" sends 8 messages at once, and a "slow receiver" pauses
-for 5 milliseconds after each message. Numbers are the median of the
-rounds, unless the column says otherwise.
+the time for pipes and module programs is not included. A burst sends eight
+messages together. A slow receiver pauses for five milliseconds after each
+message.
+
+The historical run had five rounds per combination. Each round measured
+capacity, tried steady traffic at 30%, 70% and 110%, burst traffic at 30%
+only, and one slow-receiver rate capped at the lower of 70% of capacity
+and 250 messages per pair per second. No temperature limits were recorded.
+The tables below give medians unless indicated otherwise.
 
 ### Sending as fast as possible
 
@@ -255,13 +397,27 @@ At 110 percent the senders have to wait, and the time counts from the moment a
 message should have been sent. The queues stay within their limits, and are empty
 again within 0.15 seconds after sending stops.
 
-270 runs, 122064 messages, each consumed once. Failed transactions: 0. Grants without effect: 0. Longest single step: 277 ms. Longest flush: 612 ms.
-"Grants without effect" are turns that a module got although it had nothing to do.
+The historical file records 270 runs and 122,064 messages, zero failed
+transactions and zero turns in which a module had nothing to do. The longest
+single step took 277 milliseconds and the longest flush took 612 milliseconds.
+
+**What the message count means.** The earlier benchmark stored one consumption
+time for each hub and sequence number. A second consumption could overwrite
+that time. The earlier summary printed “each consumed once” without a
+separate count. The original data cannot establish that claim.
+
+The current [benchmark](../crates/dolly-host/examples/benchmark.rs) checks
+that each sent message was published, received and consumed once, using the
+hub and sequence number. It checks the sender, receiver and total, then
+records the number of verified deliveries as `verifiedDeliveries`.
+The [summary](../evidence/summarize.py) distinguishes records with this count
+from earlier records and rejects a count that disagrees with the message
+total. The check applies to this benchmark's one-sender, one-receiver pairs.
 
 ## What was not checked
 
 - Real power failures, and storage devices that report too early.
 - Other systems than Linux on x86-64.
 - Operation over weeks.
-- The web console in other browsers than Firefox.
+- The complete browser test outside Firefox, and touch input on physical devices.
 - Errors in the kernel or in bubblewrap that would let a module break out.

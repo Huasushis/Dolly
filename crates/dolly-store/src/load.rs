@@ -172,6 +172,13 @@ fn upgrade(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn set_page_limit(db: &Connection, bytes: u64) -> Result<()> {
+    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let pages = (bytes + RESERVE_BYTES) / page as u64;
+    db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
+    Ok(())
+}
+
 pub(crate) fn open(path: &Path) -> Result<Store> {
     let mut db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     upgrade(&mut db)?;
@@ -188,6 +195,7 @@ pub(crate) fn open(path: &Path) -> Result<Store> {
         |key: &'static str| move |e: serde_json::Error| StoreError::Corrupt(format!("{key}: {e}"));
     let graph: Graph = serde_json::from_str(&meta("graph")?).map_err(corrupt("graph"))?;
     let limits: Limits = serde_json::from_str(&meta("limits")?).map_err(corrupt("limits"))?;
+    limits.validate().map_err(StoreError::Corrupt)?;
     let configuration =
         serde_json::from_str(&meta("configuration")?).map_err(corrupt("configuration"))?;
     let cfg = meta("cfg")?.parse().map_err(|_| StoreError::Corrupt("cfg".into()))?;
@@ -195,9 +203,7 @@ pub(crate) fn open(path: &Path) -> Result<Store> {
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| StoreError::Corrupt("secret".into()))?;
     let plan = compile(&graph)?;
-    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    let pages = ((limits.store_bytes + RESERVE_BYTES) / page as u64) as i64;
-    db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
+    set_page_limit(&db, limits.store_bytes)?;
     let mirror = mirror(&db, &graph, &plan)?;
     Ok(Store {
         moves: exchange::moves(&graph),
@@ -213,9 +219,9 @@ pub(crate) fn open(path: &Path) -> Result<Store> {
         cfg,
         configuration,
         mirror,
-        last_move: BTreeMap::new(),
         arrivals: HashMap::new(),
         sealed: BTreeSet::new(),
+        pending_queue_limits: None,
         steps: Steps::default(),
     })
 }
@@ -244,6 +250,30 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
     if !m.modules.keys().eq(graph.ports.keys()) {
         return Err(corrupt("modules do not match the connections".into()));
     }
+    for (name, module) in &m.modules {
+        dolly_json::parse(module.state.as_bytes())
+            .map_err(|e| corrupt(format!("invalid saved state of {name}: {e}")))?;
+    }
+    let expiry = "SELECT name, value FROM module JOIN meta ON key = 'expired_through/' || name";
+    let mut expired: Vec<(String, String)> = Vec::new();
+    rows(db, expiry, |r| {
+        expired.push((r.get(0)?, r.get(1)?));
+        Ok(())
+    })?;
+    for (name, text) in expired {
+        let through = text
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n <= m.modules[&name].version)
+            .ok_or_else(|| corrupt(format!("invalid receipt version for {name}")))?;
+        m.expired_through.insert(name, through);
+    }
+    // Databases from before exchange order was saved have no such rows.
+    let turns = "SELECT name, value FROM module JOIN meta ON key = 'last_move/' || name";
+    rows(db, turns, |r| {
+        m.last_move.insert(r.get(0)?, r.get(1)?);
+        Ok(())
+    })?;
 
     let mut sizes: HashMap<(Arc<str>, u64), u64> = HashMap::new();
     let sql = "SELECT module, version, length(CAST(body AS BLOB)) FROM message";
@@ -313,6 +343,9 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
         Ok(())
     })?;
     for (hub, sequence, module, version) in deliveries {
+        if !m.modules.contains_key(module.as_ref()) {
+            return Err(corrupt(format!("{hub}/{sequence} has no sender {module}")));
+        }
         let bytes = sizes.get(&(module.clone(), version)).copied();
         let state = m.hubs.get_mut(&hub);
         let (Some(bytes), Some(state)) = (bytes, state) else {
@@ -346,6 +379,18 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
         m.last_source.insert(r.get(0)?, r.get(1)?);
         Ok(())
     })?;
+    let shown = "SELECT substr(key, length('peeked_source/') + 1), value
+                 FROM meta WHERE key GLOB 'peeked_source/*'";
+    rows(db, shown, |r| {
+        m.peeked_source.insert(r.get(0)?, r.get(1)?);
+        Ok(())
+    })?;
+    for (port, hub) in &m.peeked_source {
+        let source = m.subscriptions.get(port).and_then(|s| s.get(hub));
+        if source.is_none_or(|s| s.items() == 0) {
+            return Err(corrupt(format!("{port} has no waiting message from {hub}")));
+        }
+    }
     let mut budgets: BTreeMap<String, u64> = BTreeMap::new();
     rows(db, "SELECT members, remaining FROM loop", |r| {
         budgets.insert(r.get(0)?, number(r, 1)?);
@@ -395,6 +440,21 @@ fn attachments(
         m.attachments.insert(number(r, 0)?, attachment);
         Ok(())
     })?;
+    // Check only chunk numbers and lengths. The contents stay on disk.
+    let problem: Option<i64> = db.query_row(
+        "SELECT min(id) FROM attachment a WHERE
+           stored < 0 OR stored > size OR complete != (size = stored)
+           OR (NOT complete AND stored % ?1 != 0)
+           OR (SELECT count(*) FROM chunk WHERE attachment = a.id) != (stored + ?1 - 1) / ?1
+           OR EXISTS (SELECT 1 FROM chunk WHERE attachment = a.id AND
+              (number < 0 OR number >= (stored + ?1 - 1) / ?1
+               OR length(data) != min(?1, stored - number * ?1)))",
+        [crate::CHUNK as i64],
+        |r| r.get(0),
+    )?;
+    if let Some(id) = problem {
+        return corrupt(format!("attachment {id} has inconsistent chunks"));
+    }
     let mut links: Vec<(u64, String, Option<u64>, bool)> = Vec::new();
     rows(db, "SELECT attachment, module, NULL, lasting FROM holder", |r| {
         links.push((number(r, 0)?, r.get(1)?, None, r.get(3)?));

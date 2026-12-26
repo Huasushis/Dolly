@@ -128,7 +128,7 @@ fn faulty_templates_are_refused() {
         ("/modules/1U", json!({"package": "tally", "label": "x"})),
         ("/modules/U/package", json!("absent")),
         ("/modules/U/release", json!("9.9.9")),
-        ("/modules/U/release", json!("01.0.0")),
+        ("/modules/U/release", json!("01.0.1")),
         ("/modules/U/program", json!("/bin/sh")),
         ("/modules/U/set", json!({"factor": 0})),
         ("/modules/U/set", json!({"factor": 2.0})),
@@ -254,7 +254,8 @@ fn installing_copies_verifies_and_never_replaces() {
     assert!(!installed.directory.join("__pycache__").exists());
     assert_eq!(library.install(&source).unwrap(), installed, "repeating changes nothing");
     let library = Library::open(&root).unwrap();
-    library.verify(library.find("meter", Some("1.0.0")).unwrap()).unwrap();
+    let original = installed.manifest.release.as_str();
+    library.verify(library.find("meter", Some(original)).unwrap()).unwrap();
 
     // Other contents under the same release.
     fs::write(source.join("extra.txt"), "x").unwrap();
@@ -264,7 +265,7 @@ fn installing_copies_verifies_and_never_replaces() {
     // A newer release is preferred, by number and not by text.
     let manifest = fs::read_to_string(source.join("dolly-package.json")).unwrap();
     for release in ["1.9.0", "1.10.0"] {
-        fs::write(source.join("dolly-package.json"), manifest.replace("1.0.0", release)).unwrap();
+        fs::write(source.join("dolly-package.json"), manifest.replace(original, release)).unwrap();
         library.install(&source).unwrap();
     }
     let mut library = Library::open(&root).unwrap();
@@ -276,7 +277,7 @@ fn installing_copies_verifies_and_never_replaces() {
     );
 
     // Modification after installation.
-    let package = library.find("meter", Some("1.0.0")).unwrap().clone();
+    let package = library.find("meter", Some(original)).unwrap().clone();
     let program = package.directory.join("main.py");
     let writable = std::os::unix::fs::PermissionsExt::from_mode(0o600);
     fs::set_permissions(&program, writable).unwrap();
@@ -324,14 +325,15 @@ fn copies_of_a_component_become_ordinary_modules() {
     assert_eq!(typed.labels()["B-Sum"], "Fast: Sum");
     // Exact releases go into the component, unless its copies differ.
     let pinned = typed.pinned(&plan.modules);
-    assert_eq!(pinned.components["counter"].modules["Sum"].release.as_deref(), Some("1.0.0"));
+    let original = Some(plan.modules["A-Sum"].release.as_str());
+    assert_eq!(pinned.components["counter"].modules["Sum"].release.as_deref(), original);
     assert_eq!(pinned.copies, typed.copies);
     let mut different = plan.modules.clone();
     different.get_mut("B-Sum").unwrap().release = "2.0.0".into();
     let pinned = typed.pinned(&different);
     assert!(pinned.copies.is_empty());
     assert_eq!(pinned.modules["B-Sum"].release.as_deref(), Some("2.0.0"));
-    assert_eq!(pinned.modules["A-Sum"].release.as_deref(), Some("1.0.0"));
+    assert_eq!(pinned.modules["A-Sum"].release.as_deref(), original);
 }
 
 #[test]
@@ -356,4 +358,35 @@ fn a_component_shows_only_the_ports_it_offers() {
         let error = compile(template).unwrap_err();
         assert!(error.contains(expected), "{place}: {error}");
     }
+}
+
+#[test]
+fn an_internal_connection_cannot_select_an_unrelated_module() {
+    let mut t = document("examples/templates/two-counters.json");
+    t["modules"]["A-Other"] = json!({"package": "tally", "label": "Outside"});
+    t["copies"].as_object_mut().unwrap().remove("B");
+    t["hubs"]["all"]["from"] = json!(["A.values"]);
+    t["components"]["counter"]["hubs"]["values"]["to"] = json!(["Other.x"]);
+    assert!(compile(t).unwrap_err().contains("Other.x"));
+    let mut t = document("examples/templates/two-counters.json");
+    t["components"]["counter"]["ports"]["out"]["unused"] = json!("Meter.noSuchPort");
+    assert!(compile(t).unwrap_err().contains("Meter.noSuchPort"));
+}
+
+#[test]
+fn two_releases_cannot_hide_one_another_in_the_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("main.py"), "").unwrap();
+    let mut manifest = document("examples/packages/meter/dolly-package.json");
+    let root = directory.path().join("library");
+    let mut library = Library::open(&root).unwrap();
+    for release in ["1.0.0", "01.0.0"] {
+        manifest["release"] = json!(release);
+        fs::write(source.join("dolly-package.json"), manifest.to_string()).unwrap();
+        let installed = library.install(&source);
+        assert_eq!(installed.is_ok(), release == "1.0.0");
+    }
+    assert!(Library::open(&root).unwrap().find("meter", Some("1.0.0")).is_ok());
 }

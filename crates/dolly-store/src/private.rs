@@ -130,6 +130,9 @@ impl Store {
                     "UPDATE subscription SET consumed = consumed + 1 WHERE hub = ?1 AND port = ?2",
                     (hub, input),
                 )?;
+                if mirror.peeked_source.get(input) == Some(hub) {
+                    w.one("DELETE FROM meta WHERE key = 'peeked_source/' || ?1", [input])?;
+                }
                 if let Some(base) = new_base {
                     w.one(
                         "DELETE FROM delivery WHERE hub = ?1 AND sequence <= ?2",
@@ -198,6 +201,9 @@ impl Store {
             if let Some((hub, input)) = turn {
                 mirror.last_source.insert(input, hub);
             }
+            if mirror.peeked_source.get(&input) == Some(&hub) {
+                mirror.peeked_source.remove(&input);
+            }
             self.arrivals.remove(&(hub, input));
         }
         if let (Some(port), Some(body)) = (port, body) {
@@ -246,14 +252,46 @@ impl Store {
         Ok(needs)
     }
 
+    /// Whether a message shown to a process is still first on its subscription,
+    /// even if a different source of the input now has a message too.
+    pub fn has_head(&self, module: &str, input: &str, token: &str) -> bool {
+        self.source_of(&format!("{module}.{input}"), token).is_some()
+    }
+
+    /// Before answering the first peek on an input with several sources,
+    /// save which source to show even if another hub receives a message.
+    pub fn remember_head(&mut self, module: &str, input: &str, token: &str) -> Result<()> {
+        let port = format!("{module}.{input}");
+        let Some(hub) = self.source_of(&port, token).cloned() else {
+            return reject(ErrorCode::NotHead, "the message is no longer waiting");
+        };
+        if self.mirror.subscriptions[&port].len() == 1
+            || self.mirror.peeked_source.get(&port) == Some(&hub)
+        {
+            return Ok(());
+        }
+        if self.mirror.peeked_source.contains_key(&port) {
+            return reject(ErrorCode::NotHead, "a different message was already shown");
+        }
+        self.transact(Flush::Now, |w, _| {
+            w.one("INSERT INTO meta VALUES ('peeked_source/' || ?1, ?2)", (&port, &hub))
+        })?;
+        self.mirror.peeked_source.insert(port, hub);
+        Ok(())
+    }
+
+    fn source_of(&self, port: &str, token: &str) -> Option<&String> {
+        self.mirror.subscriptions.get(port)?.iter().find_map(|(hub, s)| {
+            (s.items() > 0 && self.token(hub, port, s.consumed + 1) == token).then_some(hub)
+        })
+    }
+
     /// Finds the subscription whose first waiting message has this token.
     fn find_token(&self, module: &str, token: &str) -> Result<(String, String)> {
         for input in &self.graph.ports[module].inputs {
             let port = format!("{module}.{input}");
-            for (hub, s) in self.mirror.subscriptions.get(&port).into_iter().flatten() {
-                if s.items() > 0 && self.token(hub, &port, s.consumed + 1) == token {
-                    return Ok((hub.clone(), port));
-                }
+            if let Some(hub) = self.source_of(&port, token) {
+                return Ok((hub.clone(), port));
             }
         }
         reject(ErrorCode::NotHead, "the token does not name a first waiting message")
@@ -273,7 +311,8 @@ impl Store {
         }
         let items = output.queue.len() as u64;
         let fits = items == 0
-            || (items < self.limits.queue_items && output.bytes + bytes <= self.limits.queue_bytes);
+            || (items < self.queue_limits().queue_items
+                && output.bytes + bytes <= self.queue_limits().queue_bytes);
         if !fits {
             return reject(ErrorCode::WouldBlock, format!("the queue of {local:?} is full"));
         }
@@ -289,8 +328,8 @@ impl Store {
         self.mirror.outputs.get(port).filter(open).is_some_and(|o| {
             let items = o.queue.len() as u64;
             items == 0
-                || (items < self.limits.queue_items
-                    && o.bytes + MAX_VALUE as u64 <= self.limits.queue_bytes)
+                || (items < self.queue_limits().queue_items
+                    && o.bytes + MAX_VALUE as u64 <= self.queue_limits().queue_bytes)
         })
     }
 }

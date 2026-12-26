@@ -9,7 +9,9 @@ and modules by the process numbers they report themselves over their sockets.
 
 import json
 import os
+import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -17,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import check_run
-from check_run import TEMPLATE, Site, module_processes, states
+from check_run import TEMPLATE, Site, module_processes
 from common import ROOT, build_binary
 
 ENDLESS = json.loads(json.dumps(TEMPLATE))
@@ -88,6 +90,223 @@ def position(status):
     return status["worker"]["levels"]["positions"]["H"]
 
 
+def retries(site):
+    """A retry keeps the original outcome. An old plan cannot undo a newer decision."""
+    iid = site.create("one", TEMPLATE)["result"]["iid"]
+    assert site.ask("events", iid) == site.ask("events", "one")
+    pause = ("pause", "one", "--op", "first-pause")
+    first = site.refused(*pause)
+    assert "NOT_RUNNING" in first and site.refused(*pause) == first
+    assert site.ask("operation", "first-pause")["state"] == "rejected"
+    assert [e["kind"] for e in site.ask("events", "one")["events"]] == [
+        "create", "pause", "refused"]
+
+    old = site.root / "old.json"
+    old.write_text('{"format": 1}')
+    plan = site.ask("plan", "one", "--deploy", old)
+    limits = {"format": 1, "limits": {"L": {"memoryMb": 200}}}
+    new = site.root / "new.json"
+    new.write_text(json.dumps(limits))
+    deploy = ("deploy", "one", new, "--op", "limits", "--seq")
+    receipt = site.ask(*deploy, "1")
+    assert site.ask(*deploy, "1") == receipt
+    assert "OP_CONFLICT" in site.refused(*deploy, "2")
+    assert "STALE" in site.refused("apply", "one", plan["plan"])
+    assert site.ask("status", "one")["deployment"] == limits
+    assert site.ask("configuration", "one")["cfg"] == 1
+
+    # Two plans with the same base. Applying one rules out the other, even
+    # when there is no worker to check the version.
+    a, b = (site.ask("plan", "one")["plan"] for _ in range(2))
+    site.ask("apply", "one", a)
+    assert "STALE" in site.refused("apply", "one", b)
+
+    # Recreate the previous registry format. Without the reviewed sequence
+    # number a pending plan cannot safely be carried out after an upgrade.
+    pending = site.ask("plan", "one", "--deploy", old)["plan"]
+    site.kill_manager()
+    db = sqlite3.connect(site.home / "manager/registry.db")
+    try:
+        db.execute("ALTER TABLE plan DROP COLUMN packages")
+        db.execute("ALTER TABLE plan DROP COLUMN seq")
+        db.execute("ALTER TABLE operation DROP COLUMN records_seq")
+        db.execute("ALTER TABLE operation DROP COLUMN worker_iid")
+        db.execute("UPDATE operation SET request = json_remove(request, '$.seq')")
+        db.execute("PRAGMA user_version = 1")
+        db.commit()
+    finally:
+        db.close()
+    site.start_manager()
+    assert "STALE" in site.refused("apply", "one", pending)
+    # The old manager did not save seq in the request. Return its receipt
+    # without applying the command again or inventing that missing field.
+    del receipt["request"]["seq"]
+    assert site.ask(*deploy, "1") == receipt
+    assert site.ask("status", "one")["deployment"] == limits
+    assert site.ask("status", "one")["seq"] == 2
+    assert site.ask("configuration", "one")["cfg"] == 2
+
+    root = site.ask("status", "one")["root"]
+    forgotten = site.ask("forget", "one", "--op", "forget-once")
+    assert site.ask("forget", "one", "--op", "forget-once") == forgotten
+    site.ask("register", "one", root)
+    assert "NOT_FOUND" in site.refused("apply", "one", pending)
+    return "retries keep refusals and old plans cannot overwrite newer changes"
+
+
+def plans(site):
+    """Only the packages seen in a plan can be applied, even to a stopped instance."""
+    site.create("one", TEMPLATE)
+    file = site.root / "next.json"
+    template = json.loads(json.dumps(TEMPLATE))
+    for key, value in [("label", "A new label"), ("limits", {"queueItems": 20})]:
+        template[key] = value
+        file.write_text(json.dumps(template))
+        text = site.shown("plan", "one", file)
+        assert "Nothing changes" not in text and (value if key == "label" else "20") in text, text
+        plan = site.ask("plan", "one", file)
+        assert plan["proposal"][key]["before"] != plan["proposal"][key]["after"]
+        site.ask("apply", "one", plan["plan"])
+
+    template["modules"]["T"] = {"package": "tally", "label": "Extra"}
+    file.write_text(json.dumps(template))
+    package = site.root / "next-tally"
+    shutil.copytree(ROOT / "examples/packages/tally", package)
+    manifest = package / "dolly-package.json"
+    data = json.loads(manifest.read_text())
+    for version in ("2.0.0", "3.0.0"):
+        if version == "3.0.0":
+            site.ask("start", "one")
+        plan = site.ask("plan", "one", file)
+        data["release"] = version
+        manifest.write_text(json.dumps(data))
+        site.dolly("package", "install", package)
+        assert "STALE" in site.refused("apply", "one", plan["plan"], "--connections")
+        newer = site.ask("plan", "one", file)
+        assert newer["proposal"]["packages"]["T"]["release"] == version
+        assert version in site.shown("plan", "one", file)
+
+        # An uninstalled release can be installed again with different contents.
+        site.dolly("package", "remove", "tally", version)
+        data["summary"] += " (changed)"
+        manifest.write_text(json.dumps(data))
+        site.dolly("package", "install", package)
+        assert "STALE" in site.refused("apply", "one", newer["plan"], "--connections")
+        assert site.ask("configuration", "one")["cfg"] == 3
+    fresh = site.ask("plan", "one", file)
+    site.ask("apply", "one", fresh["plan"], "--connections")
+    assert site.ask("configuration", "one")["modules"]["T"]["release"] == "3.0.0"
+    return "label and limit changes are visible and plans check package releases and contents"
+
+
+def intent(site):
+    """Failure to save a receipt must not leave an intent or an acceptance behind."""
+    site.create("one", TEMPLATE)
+    before = site.ask("status", "one")["seq"]
+    db = sqlite3.connect(site.home / "manager/registry.db")
+    try:
+        db.execute("""CREATE TRIGGER refuse_receipt BEFORE UPDATE OF state ON operation
+                      WHEN NEW.id = 'ending'
+                      BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        assert "FAILED" in site.refused("stop", "one", "--op", "ending")
+        assert site.ask("status", "one")["seq"] == before
+        assert "NOT_FOUND" in site.refused("operation", "ending")
+        deploy = site.root / "deployment.json"
+        deploy.write_text('{"format": 1}')
+        assert "FAILED" in site.refused("deploy", "one", deploy, "--op", "ending")
+        after = site.ask("status", "one")
+        assert after["deployment"] is None and after["seq"] == before
+        assert "NOT_FOUND" in site.refused("operation", "ending")
+        assert [e["kind"] for e in site.ask("events", "one")["events"]] == ["create"]
+        db.execute("DROP TRIGGER refuse_receipt")
+    finally:
+        db.close()
+    receipt = site.ask("stop", "one", "--op", "ending")
+    assert receipt["result"]["seq"] == before + 1
+    assert "OP_CONFLICT" in site.refused("stop", "one", "--op", "ending", "--seq", str(before))
+    return "intent, event and receipt are saved together"
+
+
+def receipts(site):
+    """The instance can prove a change, but cannot prove a manager deployment."""
+    root = site.create("one", TEMPLATE)["result"]["root"]
+    changed = site.root / "changed.json"
+    changed.write_text(json.dumps({**TEMPLATE, "label": "Changed"}))
+    deployment = site.root / "next.json"
+    deployment.write_text('{"format": 1}')
+    db = sqlite3.connect(site.home / "manager/registry.db")
+    try:
+        db.execute("""CREATE TRIGGER lose_receipt BEFORE UPDATE OF state ON operation
+                      WHEN OLD.state = 'accepted' AND NEW.state = 'applied'
+                      AND NEW.id IN ('offline', 'both', 'online')
+                      BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        plan = site.ask("plan", "one", changed)["plan"]
+        assert "UNKNOWN" in site.refused("apply", "one", plan, "--op", "offline")
+        assert site.ask("configuration", "one")["cfg"] == 2
+        site.kill_manager()
+        site.start_manager()
+        site.ask("forget", "one")
+        site.init("another", TEMPLATE)
+        site.ask("register", "one", site.root / "another")
+        assert site.ask("operation", "offline")["state"] == "unknown"
+        site.ask("register", "original", root)
+        found = site.ask("operation", "offline")
+        assert found["state"] == "applied" and found["result"]["cfg"] == 2
+
+        site.ask("start", "original")
+        plan = site.ask("plan", "original", site.root / "one.json")["plan"]
+        assert "UNKNOWN" in site.refused("apply", "original", plan, "--op", "online")
+        assert site.ask("operation", "online")["state"] == "applied"
+        plan = site.ask("plan", "original", changed, "--deploy", deployment)["plan"]
+        assert "UNKNOWN" in site.refused("apply", "original", plan, "--op", "both")
+        assert site.ask("configuration", "original")["cfg"] == 4
+        assert site.ask("status", "original")["deployment"] is None
+        assert site.ask("operation", "both")["state"] == "unknown"
+        site.ask("stop", "original")
+        assert site.ask("operation", "both")["state"] == "unknown"
+        db.execute("DROP TRIGGER lose_receipt")
+    finally:
+        db.close()
+    return "receipts survive a manager restart and are checked against the instance identity"
+
+
+def refused_changes(site):
+    """Check the surviving queues before stopping any process."""
+    template = json.loads(json.dumps(ENDLESS))
+    # R sends only once, so a full hub contains messages from L.
+    template["modules"]["R"]["set"]["count"] = 1
+    site.create("one", template)
+    site.ask("start", "one")
+    partial = site.ask("pause", "one", "--module", "U")["result"]
+    assert partial["modules"] == ["U"] and partial["exchangeAllowed"] == ["L", "R", "V"]
+    assert partial["privateAllowed"] is True
+    full = site.until("one", lambda s: s["worker"]["levels"]["outputs"]["L.v"]["items"] == 8
+                     and s["worker"]["levels"]["hubs"]["H"]["items"] == 4)
+    generation = full["worker"]["modules"]["L"]["gen"]
+    file = site.root / "next.json"
+
+    def check(candidate, reason, *flags):
+        file.write_text(json.dumps(candidate))
+        plan = site.ask("plan", "one", file)
+        assert reason in site.refused("apply", "one", plan["plan"], "--within", "0", *flags)
+        current = site.until("one", lambda s: s["worker"]["modules"]["L"]["phase"] == "ready")
+        assert current["worker"]["modules"]["L"]["gen"] == generation, current
+        assert current["worker"]["cfg"] == 1
+        assert any(reason in problem for problem in plan["proposal"]["obstacles"]), plan
+
+    smaller = json.loads(json.dumps(template))
+    smaller["limits"] = {"queueItems": 1}
+    smaller["modules"]["L"]["set"]["step"] = 5
+    check(smaller, "L.v")
+
+    del template["modules"]["L"]
+    template["hubs"]["H"]["from"] = ["R.v"]
+    check(template, "U.x must consume", "--connections", "--discard")
+    site.ask("resume", "one")
+    site.until("one", lambda s: position(s) > position(full) + 8)
+    return "a refused queue limit or sender removal leaves the process running"
+
+
 def life(site):
     """Create, start, pause, change, stop. Repeated requests act once."""
     site.create("one", ENDLESS)
@@ -112,12 +331,21 @@ def life(site):
     assert second.returncode == 1 and "in use" in second.stderr, second
 
     # Pausing stops exchanges. The other instance is not affected.
-    site.ask("pause", "one")
+    pause = ("pause", "one", "--op", "all")
+    receipt = site.ask(*pause)["result"]
     before = position(site.ask("status", "one"))
     time.sleep(0.2)
     paused = site.ask("status", "one")
     assert position(paused) == before and paused["worker"]["paused"] == ["L", "R", "U", "V"]
-    site.ask("resume", "one")
+    counters = paused["worker"]["counters"]
+    assert receipt["lastExchange"] == counters["published"] + counters["received"]
+    assert receipt["epoch"] == epoch and receipt["paused"] is True
+    assert receipt["exchangeAllowed"] == [] and receipt["privateAllowed"] is True
+    assert f"exchange {receipt['lastExchange']} of run {epoch}" in site.shown(*pause)
+    resumed = site.ask("resume", "one")["result"]
+    assert resumed["lastExchange"] == receipt["lastExchange"] and resumed["epoch"] == epoch
+    assert resumed["exchangeAllowed"] == ["L", "R", "U", "V"] and resumed["paused"] is False
+    assert site.ask(*pause)["result"] == receipt
     site.until("one", lambda s: position(s) > before)
 
     # New parameters while running, prepared and carried out in two steps.
@@ -157,8 +385,13 @@ def life(site):
     site.ask("quarantine-module", "one", "W")
     site.until("one", lambda s: s["worker"]["modules"]["W"]["phase"] == "quarantined")
     _, carry_out = apply(changed, "--connections")
-    held_up = carry_out("--within", "1")
+    # Retrying while the first command is still draining must return the
+    # same refusal, with a single pair of events for the two requests.
+    with ThreadPoolExecutor(2) as pool:
+        attempts = [pool.submit(carry_out, "--within", "1", "--op", "drain") for _ in range(2)]
+        held_up, again = (attempt.result() for attempt in attempts)
     assert held_up.returncode == 1 and "NOT_DRAINED" in held_up.stderr, held_up
+    assert (again.returncode, again.stderr) == (1, held_up.stderr), again
     done = json.loads(carry_out("--discard").stdout)
     assert done["result"]["discarded"] > 0, done
     before = position(site.ask("status", "one"))
@@ -166,15 +399,22 @@ def life(site):
     assert "W" not in status["worker"]["modules"] and status["observed"]["epoch"] == epoch
 
     generation = status["worker"]["modules"]["U"]["gen"]
-    site.ask("restart-module", "one", "U")
+    restart = ("restart-module", "one", "U", "--gen", str(generation), "--op", "replace")
+    result = site.ask(*restart)["result"]
+    assert result["previousGen"] == generation and result["gen"] == generation + 1, result
+    assert result["epoch"] == epoch and result["phase"] in ("starting", "ready")
+    assert f"to generation {generation + 1}" in site.shown(*restart)
     site.until("one", lambda s: s["worker"]["modules"]["U"]["gen"] == generation + 1)
-    site.ask("quarantine-module", "one", "U")
+    ended = site.ask("quarantine-module", "one", "U")["result"]
+    assert ended["phase"] == "quarantined" and "operator" in ended["reason"]
+    assert ended["gen"] == generation + 1
     site.until("one", lambda s: s["worker"]["modules"]["U"]["phase"] == "quarantined")
     assert "started as process" in "".join(site.ask("log", "one", "U")["lines"])
 
     assert site.ask("restart", "one")["state"] == "applied"
     replaced = site.observed("one")
     assert replaced["epoch"] != epoch and replaced["pid"] != pid
+    assert site.ask(*restart)["result"] == result
     assert site.ask("operation", "op-1")["state"] == "superseded"
     assert "stop" in site.refused("forget", "one")
     assert site.ask("stop", "one")["state"] == "applied"
@@ -191,6 +431,59 @@ def life(site):
                 "forget", "refused", "stop", "stopped", "forget"]
     assert kinds == expected, kinds
     return "two instances through create, start, pause, plan, apply, restart, stop"
+
+
+def module_receipts(site):
+    """An accepted restart survives a lost manager without guessing its outcome."""
+    program = """import dolly_module, time
+from pathlib import Path
+module = dolly_module.Module()
+@module.on_stop
+def finish(step):
+    Path("ending").touch()
+    while not Path("continue").exists():
+        time.sleep(0.01)
+module.run()
+"""
+    files = {"main.py": program, "dolly_module.py": (ROOT / "sdk/python/dolly_module.py").read_text()}
+    template = json.loads(json.dumps(ENDLESS))
+    for name, start in [("slow", "resident"), ("sleeping", "on-demand")]:
+        site.package(name, {"run": {"runtime": "python", "entry": "main.py", "start": start},
+                            "ports": {"in": [], "out": []}}, files)
+        template["modules"][name] = {"package": name, "label": name}
+    root = Path(site.create("one", template)["result"]["root"])
+    mid = json.loads(site.dolly("inspect", root).stdout)["modules"]["slow"]["mid"]
+    data = root / "state/modules" / mid / "data"
+    site.ask("start", "one")
+    asleep = site.ask("restart-module", "one", "sleeping", "--op", "idle")
+    assert asleep["state"] == "blocked" and asleep["result"]["phase"] == "asleep", asleep
+    assert "gen" not in asleep["result"] and asleep["result"]["reason"]
+    assert site.ask("operation", "idle") == asleep
+    restart = ("restart-module", "one", "slow", "--op", "slow-restart")
+    before = position(site.ask("status", "one"))
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(site.dolly, "instance", *restart, check=False)
+        try:
+            end = time.monotonic() + 5
+            while not (data / "ending").exists():
+                assert time.monotonic() < end and not waiting.done(), "restart did not begin"
+                time.sleep(0.01)
+            site.kill_manager()
+            site.start_manager()
+            pending = site.ask("operation", "slow-restart")
+            assert pending["state"] == "unknown" and pending["result"]["pending"], pending
+            assert "gen" not in pending["result"] and "UNKNOWN" in site.refused(*restart)
+            assert position(site.ask("status", "one")) > before
+        finally:
+            (data / "continue").touch()
+        assert waiting.result().returncode != 0
+    site.until("one", lambda s: s["worker"]["modules"]["slow"]["gen"] == 2
+               and s["worker"]["modules"]["slow"]["phase"] == "ready")
+    confirmed = site.ask("operation", "slow-restart")
+    assert confirmed["state"] == "applied" and confirmed["result"]["gen"] == 2, confirmed
+    assert site.ask(*restart) == confirmed
+    assert site.ask("status", "one")["worker"]["modules"]["slow"]["gen"] == 2
+    return "a module restart reports its real generation only after the replacement exists"
 
 
 def looking(site):
@@ -278,7 +571,7 @@ def rewiring(site):
             site.ask("apply", "one", plan["plan"], "--connections")
     status = site.ask("status", "one")
     assert status["observed"]["cfg"] == 21 and status["observed"]["pid"] == pid
-    # Nobody else noticed: the same processes, and every message counted once.
+    # The original senders should still have their first processes.
     modules = status["worker"]["modules"]
     assert [modules[m]["gen"] for m in "LR"] == [1, 1], modules
     site.ask("pause", "one", "--module", "L", "--module", "R")
@@ -288,8 +581,9 @@ def rewiring(site):
     status = site.ask("status", "one")["worker"]
     sent = sum(status["modules"][m]["v"] for m in "LR")
     unpublished = sum(q["items"] for q in status["levels"]["outputs"].values())
-    assert status["modules"]["U"]["v"] == status["levels"]["positions"]["H"] == sent - unpublished, status
-    return "connections change 20 times while messages flow, and each one is counted once"
+    for reader in ("U", "V"):
+        assert status["modules"][reader]["v"] == status["levels"]["positions"]["H"] == sent - unpublished, status
+    return "20 connection changes, both continuing readers agree with the publication count"
 
 
 def lost_manager(site):
@@ -356,10 +650,8 @@ def failing_worker(site):
     (site.root / "quiet.json").write_text(json.dumps(quiet))
     plan = site.ask("plan", "one", site.root / "quiet.json")
     site.ask("apply", "one", plan["plan"])
-    left, right, upper, lower = states(site.settle(root))
-    total = sum(range(2, left + 1, 2)) + sum(range(3, right + 1, 3))
-    assert (upper, lower) == (2 * total, 5 * total)
-    return "a worker killed three times is blocked, and no message is lost or doubled"
+    count = check_run.check_totals(site.settle(root))
+    return f"a worker killed three times is blocked, then both totals and counts agree for {count} messages"
 
 
 def foreground(site):
@@ -425,7 +717,19 @@ def in_service(site):
     assert "stopped\n" in (root / "state/logs/worker.log").read_text()
     site.until("one", lambda s: s["observed"].get("ready") and s["observed"]["epoch"] != epoch)
     site.ask("stop", "one")
-    assert not group.exists()
+    # Stop requires no processes left. Systemd removes the empty directory
+    # asynchronously, so check both conditions in that order.
+    end = time.monotonic() + 2
+    while group.exists():
+        try:
+            events = (group / "cgroup.events").read_text().splitlines()
+        except FileNotFoundError:
+            break
+        assert "populated 0" in events, (unit, events)
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.01)
+    assert not group.exists(), group
 
     # Limits are kept by the kernel, as far as the system lets users set them.
     # Two processes more than the limit, because bubblewrap needs them.
@@ -434,6 +738,10 @@ def in_service(site):
     site.ask("deploy", "one", site.root / "limits.json")
     site.ask("start", "one")
     available = (group / "cgroup.controllers").read_text().split()
+    enabled = (group / "cgroup.subtree_control").read_text().split()
+    required = {"pids", "memory", "cpu"}.intersection(available)
+    assert required.issubset(enabled), (unit, available, enabled)
+    assert (group / "worker/cgroup.procs").read_text().split() == [str(site.observed("one")["pid"])]
     for controller, file, value in (("pids", "pids.max", "7"),
                                     ("memory", "memory.max", str(200 << 20))):
         if controller in available:
@@ -489,7 +797,8 @@ def run(part, start_with):
 
 if __name__ == "__main__":
     DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
-    parts = [life, looking, rewiring, lost_manager, failing_worker, foreground]
+    parts = [life, looking, rewiring, lost_manager, failing_worker, foreground, retries, refused_changes,
+             plans, intent, receipts, module_receipts]
     runs = [(part, "processes") for part in parts]
     if systemctl("show", "--value", "-p", "ControlGroup"):
         runs += [(part, "systemd") for part in (*parts, in_service)]

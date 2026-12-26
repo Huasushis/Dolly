@@ -48,7 +48,7 @@ def main():
     calls, expected = [], []
     for _ in range(1500):
         trace(rng, calls, expected)
-    actual = run_example("dolly-schedule", "replay", calls)
+    actual = run_example("dolly-schedule", "replay_schedule", calls)
     assert len(actual) == len(expected)
     for n, (a, e) in enumerate(zip(actual, expected)):
         if not isinstance(e, str):

@@ -22,7 +22,8 @@ use dolly_wire::{ErrorCode, Message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -111,11 +112,17 @@ pub enum Contents {
 }
 
 impl Contents {
-    fn bytes(&self) -> Vec<u8> {
-        match self {
-            Contents::Text(text) => text.as_bytes().to_vec(),
-            Contents::Repeated { text, times } => text.repeat(*times).into_bytes(),
+    fn bytes(&self) -> std::result::Result<Vec<u8>, String> {
+        let (text, times) = match self {
+            Contents::Text(text) => (text, 1),
+            Contents::Repeated { text, times } => (text, *times),
+        };
+        // Check the expanded length before allocating, as the store checks
+        // the size only after the case has already built the attachment.
+        if text.len().saturating_mul(times) as u64 > dolly_store::MAX_ATTACHMENT {
+            return Err("an attachment in the test case is too large".into());
         }
+        Ok(text.as_bytes().repeat(times))
     }
 }
 
@@ -150,12 +157,49 @@ pub struct Expected {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExpectedState {
-    /// A place inside the state, such as `/total`. Everything if absent.
-    #[serde(default)]
-    pub at: String,
-    pub is: Value,
+#[serde(untagged, deny_unknown_fields)]
+pub enum ExpectedState {
+    Value {
+        #[serde(default)]
+        at: String,
+        is: Value,
+    },
+    Missing {
+        at: String,
+        missing: bool,
+    },
+}
+
+impl ExpectedState {
+    fn check(&self) -> Result<()> {
+        let at = match self {
+            Self::Value { at, .. } if at.is_empty() => return Ok(()),
+            Self::Value { at, .. } | Self::Missing { at, missing: true } => at,
+            Self::Missing { .. } => return fail("missing must be true"),
+        };
+        let valid =
+            at.starts_with('/') && at.split('~').skip(1).all(|part| part.starts_with(['0', '1']));
+        if !valid {
+            return fail(format!("{at:?} is not a JSON Pointer"));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, state: &Value) -> bool {
+        match self {
+            Self::Value { at, is } => state.pointer(at) == Some(is),
+            Self::Missing { at, .. } => state.pointer(at).is_none(),
+        }
+    }
+
+    fn difference(&self, state: &Value) -> String {
+        let (at, expected) = match self {
+            Self::Value { at, is } => (at, is.to_string()),
+            Self::Missing { at, .. } => (at, "missing".into()),
+        };
+        let found = state.pointer(at).map_or_else(|| "missing".into(), Value::to_string);
+        format!("expected state at {at:?} to be {expected}\n     but got {found}")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,6 +263,78 @@ struct Tester {
     folders: BTreeMap<String, std::path::PathBuf>,
 }
 
+/// Folder contents are flat. A single component also lets us check for a
+/// symbolic link on the final open without following any intermediate links.
+fn check_file_name(name: &str) -> Result<()> {
+    let path = Path::new(name);
+    if path.file_name() != Some(path.as_os_str()) || name.contains('\0') {
+        return fail(format!("{name:?} must be a single file name"));
+    }
+    Ok(())
+}
+
+impl Case {
+    fn check(&self, manifest: &manifest::Manifest, unconfined: bool) -> Result<()> {
+        if self.format != 1 {
+            return fail(format!("format {} is not supported, expected 1", self.format));
+        }
+        if self.steps.is_empty() {
+            return fail("a test case needs at least one step");
+        }
+        if manifest.network && !unconfined {
+            return fail("a module test cannot grant unrestricted network access");
+        }
+        for (role, files) in &self.folders {
+            if !manifest.folders.contains_key(role) || !dolly_graph::is_name(role) {
+                return fail(format!("the package has no folder role {role:?}"));
+            }
+            for name in files.keys() {
+                check_file_name(name)?;
+            }
+        }
+        for role in self.secrets.keys() {
+            if !manifest.secrets.contains_key(role) || !dolly_graph::is_name(role) {
+                return fail(format!("the package has no secret role {role:?}"));
+            }
+        }
+        for step in &self.steps {
+            match step {
+                Step::ExpectFile(f) => {
+                    if !self.folders.contains_key(&f.folder) {
+                        return fail(format!("the case has no folder {:?}", f.folder));
+                    }
+                    check_file_name(&f.name)?;
+                }
+                Step::ExpectState(e) => e.check()?,
+                Step::ExpectNothing(Output { output }) | Step::Expect(Expected { output, .. })
+                    if !manifest.ports.outputs.contains(output) =>
+                {
+                    return fail(format!("the module has no output {output:?}"));
+                }
+                Step::Send(s) if !manifest.ports.inputs.contains(&s.input) => {
+                    return fail(format!("the module has no input {:?}", s.input));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the opened file itself, since the module can replace it while it runs.
+fn file_matches(path: &Path, expected: &str) -> std::io::Result<bool> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    let mut contents = Vec::new();
+    file.take(expected.len() as u64 + 1).read_to_end(&mut contents)?;
+    Ok(contents == expected.as_bytes())
+}
+
 /// Runs one case with a fresh, temporary instance.
 pub async fn run(
     package: &Installed,
@@ -226,9 +342,7 @@ pub async fn run(
     echo: bool,
     unconfined: bool,
 ) -> Result<Outcome> {
-    if case.format != 1 {
-        return fail(format!("format {} is not supported, expected 1", case.format));
-    }
+    case.check(&package.manifest, unconfined)?;
     let library = Library::in_place(&[&package.directory])?;
     let template: Template = serde_json::from_value(json!({
         "format": 1, "label": "test",
@@ -252,7 +366,6 @@ pub async fn run(
     let identities = BTreeMap::from([(MODULE.into(), mid.clone()), (TESTER.into(), new_id("m"))]);
     let database = directory.path().join("local.db");
     let store = Store::create(&database, &graph, &Limits::default(), &identities, &Value::Null)?;
-    let (engine, finished) = engine::start(store, None)?;
 
     let mut services = BTreeMap::new();
     let mut stand_ins = Vec::new();
@@ -274,8 +387,12 @@ pub async fn run(
     }
     let mut deployment = Deployment::default();
     let write = |path: &Path, text: &str| {
-        std::fs::write(path, text)
-            .and_then(|()| std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)))
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
             .map_err(|e| HostError(format!("{}: {e}", path.display())))
     };
     let given = deployment.folders.entry(MODULE.into()).or_default();
@@ -296,7 +413,7 @@ pub async fn run(
     let any = Listener { host: std::net::Ipv4Addr::LOCALHOST.into(), port: 0 };
     let listeners = package.manifest.listeners.keys().map(|role| (role.clone(), any.clone()));
     deployment.listeners.insert(MODULE.into(), listeners.collect());
-    if package.manifest.network {
+    if unconfined && package.manifest.network {
         deployment.network.insert(MODULE.into());
     }
     // The stand-ins were made above; the rest is checked as in an instance.
@@ -328,6 +445,8 @@ pub async fn run(
         connected: instance::connected(&graph, MODULE),
         given,
     };
+    let (engine, finished) = engine::start(store, None)?;
+    let generation = engine.call(|e| e.start_generation(TESTER)).await??;
     let seat = engine.seat(MODULE);
     let supervisor = Supervisor {
         engine: engine.clone(),
@@ -346,7 +465,6 @@ pub async fn run(
         stop: stopped,
     };
     let supervising = tokio::spawn(supervisor.run());
-    let generation = engine.call(|e| e.start_generation(TESTER)).await??;
     let module = Supervised { status, directives, log: log.clone(), on_demand, seat, reach };
     let mut tester = Tester {
         engine: engine.clone(),
@@ -359,8 +477,23 @@ pub async fn run(
         folders,
     };
 
+    // An assertion about the initial state can otherwise succeed before
+    // the module has even introduced itself.
     let mut failure = None;
+    if !on_demand {
+        let ready =
+            || matches!(tester.status().phase, Phase::Ready | Phase::Finished).then_some(());
+        let deadline = Instant::now() + crate::session::HELLO_TIMEOUT;
+        if let Err(reason) =
+            tester.until(deadline, || "the module did not become ready".into(), ready).await
+        {
+            failure = Some((None, reason));
+        }
+    }
     for (i, step) in case.steps.iter().enumerate() {
+        if failure.is_some() {
+            break;
+        }
         let deadline = Instant::now() + Duration::from_millis(case.timeout_ms);
         if let Err(message) = tester.perform(step, deadline).await {
             failure = Some((Some(i + 1), message));
@@ -368,11 +501,13 @@ pub async fn run(
         }
     }
     let _ = stop.send(true);
-    let _ = supervising.await;
+    let supervised = supervising.await;
     let left = process::end_orphans().await;
     engine.stop();
-    let _ = finished.await;
+    let saved = finished.await;
     stand_ins.iter().for_each(tokio::task::JoinHandle::abort);
+    supervised.map_err(|e| HostError(format!("the supervisor failed: {e}")))?;
+    saved.map_err(|e| HostError(format!("the writer stopped: {e}")))??.audit()?;
 
     let end = tester.status();
     if failure.is_none() && end.failures > tester.kills {
@@ -612,7 +747,7 @@ impl Tester {
             Step::Send(s) => {
                 let mut handles = BTreeMap::new();
                 for (key, contents) in &s.attachments {
-                    handles.insert(key.clone(), self.store(contents.bytes()).await?);
+                    handles.insert(key.clone(), self.store(contents.bytes()?).await?);
                 }
                 let port = (s.input.clone(), message(&s.message, &handles)?);
                 self.commit(deadline, None, Some(port)).await
@@ -640,16 +775,15 @@ impl Tester {
                 }
                 e.attachments
                     .iter()
-                    .try_for_each(|(key, c)| compare_contents(key, &c.bytes(), &contents[key]))
+                    .try_for_each(|(key, c)| compare_contents(key, &c.bytes()?, &contents[key]))
             }
             Step::ExpectState(e) => {
                 let seat = self.engine.seat(MODULE);
                 let state = || -> Value {
                     serde_json::from_str(&seat.view.borrow().state).expect("stored by the host")
                 };
-                let part = |s: &Value| s.pointer(&e.at).cloned().unwrap_or_default();
-                let other = || format!("expected state {}\n     but got {}", e.is, part(&state()));
-                self.until(deadline, other, || (part(&state()) == e.is).then_some(())).await
+                let other = || e.difference(&state());
+                self.until(deadline, other, || e.matches(&state()).then_some(())).await
             }
             Step::ExpectIdle(_) => self.idle(deadline).await,
             Step::ExpectNothing(o) => {
@@ -704,12 +838,14 @@ impl Tester {
                 };
                 let path = folder.join(&f.name);
                 loop {
-                    let found = std::fs::read_to_string(&path);
-                    if found.as_ref().is_ok_and(|text| *text == f.is) {
-                        return Ok(());
-                    }
+                    let reason = match file_matches(&path, &f.is) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => "contents differ",
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "file missing",
+                        Err(e) => return Err(format!("{}: {e}", f.name)),
+                    };
                     if Instant::now() >= deadline {
-                        return Err(format!("{}: {found:?} instead of {:?}", f.name, f.is));
+                        return Err(format!("{}: {reason}", f.name));
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -720,13 +856,19 @@ impl Tester {
                 self.until(deadline, none, || ready().then_some(())).await?;
                 let before = self.status();
                 if r.kill {
+                    let pid = before
+                        .pid
+                        .and_then(|p| rustix::process::Pid::from_raw(p as i32))
+                        .ok_or("the module has no process")?;
+                    rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+                        .map_err(|e| format!("cannot stop the module: {e}"))?;
                     self.kills += 1;
-                    let pid = before.pid.and_then(|p| rustix::process::Pid::from_raw(p as i32));
-                    if let Some(pid) = pid {
-                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-                    }
                 } else {
-                    let _ = self.module.directives.send(Directive::Restart);
+                    let generation = self.module.seat.view.borrow().generation;
+                    self.module
+                        .directives
+                        .send(Directive::Restart(generation))
+                        .map_err(|_| "the supervisor stopped")?;
                 }
                 let again = || {
                     let s = self.status();
@@ -761,7 +903,8 @@ pub fn cases(package: &Path) -> Result<Vec<(String, Case)>> {
     let entries = std::fs::read_dir(&directory)
         .map_err(|e| HostError(format!("{}: {e}", directory.display())))?;
     let mut found = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| HostError(format!("{}: {e}", directory.display())))?;
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "json") {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -770,4 +913,106 @@ pub fn cases(package: &Path) -> Result<Vec<(String, Case)>> {
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> manifest::Manifest {
+        serde_json::from_str(include_str!("../../../conformance/sdk/python/dolly-package.json"))
+            .unwrap()
+    }
+
+    fn case(steps: Value) -> Case {
+        serde_json::from_value(json!({"format": 1, "steps": steps})).unwrap()
+    }
+
+    #[test]
+    fn repeated_contents_are_bounded_before_allocation() {
+        let large = Contents::Repeated { text: "ab".into(), times: usize::MAX };
+        assert!(large.bytes().is_err());
+        let small = Contents::Repeated { text: "é".into(), times: 2 };
+        assert_eq!(small.bytes().unwrap(), "éé".as_bytes());
+    }
+
+    #[test]
+    fn a_case_needs_steps_and_known_ports() {
+        let package = manifest();
+        assert!(case(json!([])).check(&package, false).is_err());
+        for step in [
+            json!({"expectNothing":{"out":"absent"}}),
+            json!({"expect":{"out":"absent","data":{"n":1}}}),
+            json!({"send":{"in":"absent","data":{"n":1}}}),
+        ] {
+            assert!(case(json!([step])).check(&package, false).is_err());
+        }
+        case(json!([{"expectNothing":{"out":"echoed"}}])).check(&package, false).unwrap();
+    }
+
+    #[test]
+    fn a_network_requirement_is_not_permission() {
+        let mut package = manifest();
+        package.network = true;
+        let check = case(json!([{"expectIdle":{}}]));
+        assert!(check.check(&package, false).is_err());
+        check.check(&package, true).unwrap();
+    }
+
+    #[test]
+    fn missing_and_null_are_distinct() {
+        let null: ExpectedState = serde_json::from_value(json!({"at":"/a","is":null})).unwrap();
+        let missing: ExpectedState =
+            serde_json::from_value(json!({"at":"/a","missing":true})).unwrap();
+        null.check().unwrap();
+        missing.check().unwrap();
+        assert!(missing.matches(&json!({})));
+        assert!(!missing.matches(&json!({"a":null})));
+        assert!(!null.matches(&json!({})));
+        assert!(null.matches(&json!({"a":null})));
+        for value in [
+            json!({"at":"bad","missing":true}),
+            json!({"at":"/~x","missing":true}),
+            json!({"at":"/a","missing":false}),
+            json!({"missing":true}),
+            json!({"at":"/a","is":null,"missing":true}),
+        ] {
+            if let Ok(test) = serde_json::from_value::<ExpectedState>(value) {
+                assert!(test.check().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_case_uses_only_declared_roles_and_simple_file_names() {
+        let package = manifest();
+        let mut test = case(json!([{"expectIdle":{}}]));
+        test.secrets.insert("unknown".into(), "test".into());
+        assert!(test.check(&package, false).is_err());
+        test.secrets.clear();
+        test.folders.insert("unknown".into(), BTreeMap::new());
+        assert!(test.check(&package, false).is_err());
+        test.folders.clear();
+        for name in ["", ".", "..", "/absolute", "dir/name", "../file", "file/", "a\0b"] {
+            test.folders.insert("shared".into(), BTreeMap::from([(name.into(), "x".into())]));
+            assert!(test.check(&package, false).is_err(), "{name:?}");
+            let mut read = case(json!([{"expectFile":{"folder":"shared","name":name,"is":"x"}}]));
+            read.folders.insert("shared".into(), BTreeMap::new());
+            assert!(read.check(&package, false).is_err(), "{name:?}");
+        }
+        check_file_name("a file.txt").unwrap();
+    }
+
+    #[test]
+    fn expected_files_are_regular_files_not_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("file");
+        let link = folder.path().join("link");
+        std::fs::write(&file, "abc").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(file_matches(&file, "abc").unwrap());
+        assert!(!file_matches(&file, "ab").unwrap());
+        assert!(file_matches(&link, "abc").is_err());
+        assert!(file_matches(folder.path(), "").is_err());
+    }
 }

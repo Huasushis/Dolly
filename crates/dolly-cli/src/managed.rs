@@ -250,16 +250,42 @@ fn receipt(command: &str, name: &str, done: &Value) -> String {
         "create" => format!("created {name} in {}", text(&result["root"])),
         "register" => format!("registered {name}"),
         "forget" => format!("forgot {name}, its directory is still {}", text(&result["root"])),
-        "pause" => "paused".into(),
-        "resume" => "resumed".into(),
+        "pause" | "resume" => {
+            let action = if command == "pause" { "paused" } else { "resumed" };
+            let Some(last) = result["lastExchange"].as_u64() else { return action.into() };
+            let allowed: Vec<_> =
+                result["exchangeAllowed"].as_array().into_iter().flatten().map(text).collect();
+            let scope = if allowed.is_empty() { "none".into() } else { allowed.join(", ") };
+            format!(
+                "{action} after exchange {last} of run {}\nModules allowed to exchange messages: {scope}\nAll modules can still save private steps.",
+                text(&result["epoch"]),
+            )
+        }
         "refill" => "refilled".into(),
         "deploy" => "stored, effective at the next start".into(),
         "action" => format!(
             "request {} is on its way, see: dolly instance actions {name}",
             result["number"]
         ),
-        "restart-module" => "restarting".into(),
-        "quarantine-module" => "ended".into(),
+        "restart-module" if result["previousGen"].is_null() => "restart requested".into(),
+        "restart-module" if result["gen"].is_number() => format!(
+            "module {} changed from generation {} to generation {} ({})",
+            text(&result["module"]),
+            result["previousGen"],
+            result["gen"],
+            text(&result["phase"])
+        ),
+        "restart-module" => format!(
+            "module {} has no new process ({})",
+            text(&result["module"]),
+            text(&result["reason"])
+        ),
+        "quarantine-module" if result["phase"] == "quarantined" => format!(
+            "module {} was quarantined by an operator at generation {}",
+            text(&result["module"]),
+            result["gen"]
+        ),
+        "quarantine-module" => "quarantine requested".into(),
         "apply" => {
             let lost = match result["discarded"].as_u64() {
                 None | Some(0) => String::new(),
@@ -350,6 +376,14 @@ fn print_proposal(p: &Value) {
         (!list.is_empty()).then(|| list.join(", "))
     };
     let mut is_empty = true;
+    if let Some(label) = p["label"].as_object() {
+        println!("Instance label: {} -> {}", label["before"], label["after"]);
+        is_empty = false;
+    }
+    if let Some(limits) = p["limits"].as_object() {
+        println!("Limits before: {}\nLimits after: {}", limits["before"], limits["after"]);
+        is_empty = false;
+    }
     for (key, what) in [
         ("added", "New modules"),
         ("removed", "Removed modules, which lose their state"),
@@ -362,6 +396,14 @@ fn print_proposal(p: &Value) {
         if let Some(names) = names(key) {
             println!("{what}: {names}");
             is_empty = false;
+        }
+    }
+    for key in ["added", "releases"] {
+        for module in p[key].as_array().into_iter().flatten().map(text) {
+            let package = &p["packages"][module];
+            if package.is_object() {
+                println!("  {module}: {} {}", text(&package["package"]), text(&package["release"]));
+            }
         }
     }
     if let Some(c) = p["connections"].as_object() {

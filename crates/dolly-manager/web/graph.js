@@ -4,7 +4,18 @@ import { t } from "./text.js";
 import { BOX, GRID, HUB, arrange, boxHeight, health, modulesOf, splitAddress } from "./draft.js";
 
 const SIGNS = { good: "✓", warning: "!", critical: "✕", quiet: "○", busy: "…" };
-const cut = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+// Measure long labels with the same font as the graph, including wide characters.
+const measure = document.createElement("canvas").getContext("2d");
+function cut(text, width, font) {
+  measure.font = `${font} system-ui, sans-serif`;
+  if (measure.measureText(text).width <= width) return text;
+  const chars = [];
+  for (const c of text) {
+    if (measure.measureText(chars.join("") + c + "…").width > width) break;
+    chars.push(c);
+  }
+  return chars.join("") + "…";
+}
 
 /**
  * `on.select(kind, name)` is told what was chosen, `on.change()` that the draft
@@ -13,8 +24,12 @@ const cut = (text, length) => (text.length > length ? `${text.slice(0, length - 
  */
 export function graphView({ editable, on }) {
   const canvas = svg("svg", { class: "graph", role: "group", "aria-label": t("Modules and connections") });
-  const hint = h("p", { class: "quiet", role: "status" });
-  const element = h("div", { class: "canvas" }, canvas);
+  const instructions = editable ? t("Drag an output to an input or hub, or click both ends. Double-click a line to remove it.")
+    : t("Choose a module or hub to see its settings.");
+  const hint = h("p", { class: "hint", role: "status" }, instructions);
+  const scale = h("span", { class: "scale" }, "100%");
+  const empty = h("p", { class: "empty" }, t("Add a module to start drawing."));
+  const element = h("div", { class: "canvas" }, canvas, empty);
   let draft;
   let places = {};
   let stored = {};
@@ -25,10 +40,12 @@ export function graphView({ editable, on }) {
 
   const boxOf = new Map();
   const show = () => {
-    const focused = document.activeElement?.closest?.("[data-key]")?.dataset.key;
+    cancel();
+    const focused = canvas.contains(document.activeElement) && document.activeElement?.closest?.("[data-key]")?.dataset.key;
     places = arrange(draft, stored);
     boxOf.clear();
     const boxes = draft.boxes();
+    empty.hidden = boxes.length > 0;
     for (const box of boxes) boxOf.set(box.name, box);
     const hubs = Object.entries(draft.section("hubs"));
     canvas.replaceChildren(
@@ -42,7 +59,7 @@ export function graphView({ editable, on }) {
     resize();
     showStatus();
     markChoice();
-    if (focused) canvas.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
+    if (focused) canvas.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   };
 
   const resize = () => {
@@ -52,10 +69,11 @@ export function graphView({ editable, on }) {
       right = Math.max(right, x + (hub ? HUB.width : BOX.width));
       bottom = Math.max(bottom, y + (hub ? HUB.height : boxHeight(boxOf.get(id))));
     }
-    const [width, height] = [right + 48, Math.max(bottom + 48, 240)];
+    const [width, height] = [right + 32, Math.max(bottom + 32, 160)];
     canvas.setAttribute("viewBox", `0 0 ${width} ${height}`);
     canvas.setAttribute("width", width * zoom);
     canvas.setAttribute("height", height * zoom);
+    setText(scale, `${Math.round(zoom * 100)}%`);
   };
 
   // ----- places of ports and wires -----
@@ -78,7 +96,26 @@ export function graphView({ editable, on }) {
   const wirePath = (hub, side, address) => {
     const port = portPlace(address, side === "from" ? "out" : "in");
     if (!port) return "";
-    return side === "from" ? curve(port, hubPlace(hub, "from")) : curve(hubPlace(hub, "to"), port);
+    const center = hubPlace(hub, side);
+    const [[x1, y1], [x2, y2]] = side === "from" ? [port, center] : [center, port];
+    // Route feedback and long connections below the boxes they would cross.
+    let bottom = 0;
+    if (x2 <= x1) {
+      const name = splitAddress(address)[0];
+      bottom = Math.max(places[name][1] + boxHeight(boxOf.get(name)), center[1] + HUB.height / 2);
+    } else if (x2 - x1 > HUB.width) {
+      for (const [id, [x, y]] of Object.entries(places)) {
+        if (x <= x1 || x >= x2 || y > Math.max(y1, y2)) continue;
+        const height = id.startsWith("hub:") ? HUB.height : boxHeight(boxOf.get(id));
+        if (y + height >= Math.min(y1, y2)) bottom = Math.max(bottom, y + height);
+      }
+    }
+    if (!bottom) return curve([x1, y1], [x2, y2]);
+    const route = Math.max(y1, y2, bottom) + 16;
+    if (x2 > x1) {
+      return `M${x1},${y1} C${x1 + 32},${y1} ${x1 + 16},${route} ${x1 + 48},${route} H${x2 - 48} C${x2 - 16},${route} ${x2 - 32},${y2} ${x2},${y2}`;
+    }
+    return `M${x1},${y1} c32,0 32,${route - y1} 0,${route - y1} H${x2} C${x2 - 32},${route} ${x2 - 32},${y2} ${x2},${y2}`;
   };
 
   const wire = (hub, side, address) => {
@@ -111,21 +148,24 @@ export function graphView({ editable, on }) {
       const place = [side === "in" ? 0 : BOX.width, BOX.head + i * BOX.port + BOX.port / 2];
       const what = side === "in" ? t("Input {0}", address) : t("Output {0}", address);
       return svg("g", {
-        class: "port", "data-key": `${side} ${address}`, transform: `translate(${place})`,
+        class: `port ${side}`, "data-key": `${side} ${address}`, transform: `translate(${place})`,
         tabindex: editable ? 0 : undefined, role: editable ? "button" : undefined, "aria-label": what,
         on: editable ? endEvents({ side, address }) : {},
-      }, svg("title", {}, what), svg("circle", { class: "reach", r: 11 }), svg("circle", { class: "seen", r: 5 }),
-      svg("text", { x: side === "in" ? 12 : -12, y: 4, "text-anchor": side === "in" ? "start" : "end" }, cut(port, 11)));
+      }, svg("title", {}, what),
+      svg("rect", { class: "reach", x: side === "in" ? -14 : -BOX.width / 2 + 2, y: -15, width: BOX.width / 2 + 12, height: 30 }),
+      svg("circle", { class: "halo", r: 13 }), svg("circle", { class: "seen", r: 6 }),
+      svg("text", { x: side === "in" ? 14 : -14, y: 4, "text-anchor": side === "in" ? "start" : "end" }, cut(port, BOX.width / 2 - 18, "600 12px")));
     }));
     return svg("g", {
       class: `box ${box.kind}`, "data-box": box.name, "data-key": `box ${box.name}`, transform: `translate(${x},${y})`,
       tabindex: 0, role: "button", "aria-label": `${box.label}, ${box.name}`,
       on: nodeEvents(box.name, () => choose(box.kind, box.name)),
     }, svg("title", {}, `${box.name}: ${box.label}`),
-    box.kind === "copy" && svg("rect", { class: "behind", x: 5, y: 5, width: BOX.width, height, rx: 8 }),
-    svg("rect", { class: "body", width: BOX.width, height, rx: 8 }),
-    svg("text", { class: "name", x: 12, y: 20 }, cut(box.label, 18)),
-    svg("text", { class: "detail", x: 12, y: 36 }, cut(`${box.name} · ${box.detail}`, 27)),
+    box.kind === "copy" && svg("rect", { class: "behind", x: 5, y: 5, width: BOX.width, height, rx: 2 }),
+    svg("rect", { class: "body", width: BOX.width, height, rx: 2 }),
+    svg("path", { class: "divider", d: `M0,${BOX.head}H${BOX.width}` }),
+    svg("text", { class: "name", x: 14, y: 22 }, cut(box.label, BOX.width - 48, "600 14px")),
+    svg("text", { class: "detail", x: 14, y: 40 }, cut(`${box.name} · ${box.detail}`, BOX.width - 28, "12px")),
     svg("g", { class: "sign", transform: `translate(${BOX.width - 18},18)` }, svg("title"), svg("circle", { r: 8 }), svg("text", { y: 4, "text-anchor": "middle" })),
     ports);
   };
@@ -136,16 +176,17 @@ export function graphView({ editable, on }) {
       class: "hub", "data-hub": name, "data-key": `hub ${name}`, transform: `translate(${x},${y})`,
       tabindex: 0, role: "button", "aria-label": t("Hub {0}, room for {1} messages", name, hub.capacity),
       on: nodeEvents(`hub:${name}`, () => (begun ? finish({ hub: name }) : choose("hub", name)), { hub: name }),
-    }, svg("rect", { class: "body", width: HUB.width, height: HUB.height, rx: 20 }),
-    svg("text", { class: "name", x: HUB.width / 2, y: 17, "text-anchor": "middle" }, cut(name, 13)),
-    svg("rect", { class: "track", x: 24, y: 25, width: HUB.width - 48, height: 4, rx: 2 }),
-    svg("rect", { class: "fill", x: 24, y: 25, width: 0, height: 4, rx: 2 }),
+    }, svg("rect", { class: "body", width: HUB.width, height: HUB.height, rx: 2 }),
+    svg("text", { class: "name", x: HUB.width / 2, y: 19, "text-anchor": "middle" }, cut(name, HUB.width - 24, "600 13px")),
+    svg("rect", { class: "track", x: 24, y: 28, width: HUB.width - 48, height: 4, rx: 2 }),
+    svg("rect", { class: "fill", x: 24, y: 28, width: 0, height: 4, rx: 2 }),
     svg("title"));
   };
 
   // ----- choosing and moving -----
 
   const choose = (kind, name) => {
+    cancel();
     chosen = kind && { kind, name };
     markChoice();
     on.select(kind, name);
@@ -165,7 +206,7 @@ export function graphView({ editable, on }) {
   };
 
   const move = (id, x, y) => {
-    const place = [x, y].map((n) => Math.max(0, Math.round(n / GRID) * GRID));
+    const place = [x, y].map((n) => Math.max(16, Math.round(n / GRID) * GRID));
     places[id] = place;
     stored = { ...stored, [id]: place };
     const isHub = id.startsWith("hub:");
@@ -179,25 +220,30 @@ export function graphView({ editable, on }) {
   const moved = () => {
     resize();
     // Only what exists. Everything keeps its place from now on.
-    on.place({ ...places });
+    stored = { ...places };
+    on.place(stored);
   };
 
   const nodeEvents = (id, act, end) => ({
     pointerdown: (event) => {
       const node = event.currentTarget;
       node.dataset.moved = "";
-      if (event.button !== 0 || (begun && end)) return;
+      if (event.button !== 0 || !event.isPrimary || (begun && end)) return;
+      cancel();
+      node.setPointerCapture(event.pointerId);
       const start = pointer(event);
       const [x, y] = places[id];
       let isMoved = false;
       const drag = (e) => {
+        if (e.pointerId !== event.pointerId) return;
         const now = pointer(e);
         const [dx, dy] = [now[0] - start[0], now[1] - start[1]];
         if (!isMoved && Math.hypot(dx, dy) < 4) return;
         isMoved = true;
         move(id, x + dx, y + dy);
       };
-      const drop = () => {
+      const drop = (e) => {
+        if (e.pointerId !== event.pointerId) return;
         window.removeEventListener("pointermove", drag);
         window.removeEventListener("pointerup", drop);
         window.removeEventListener("pointercancel", drop);
@@ -227,70 +273,88 @@ export function graphView({ editable, on }) {
   // Both ways work: drag from one end to the other, or choose one after the
   // other, which also works with the keyboard.
   const line = svg("path", { class: "new" });
+  const same = (a, b) => a.side === b.side && a.address === b.address;
+  let dragging;
   const begin = (end) => {
     begun = end;
     element.classList.add("connecting");
+    const side = end.side === "out" ? "in" : "out";
+    for (const node of canvas.querySelectorAll(`.port.${side}, .hub`)) node.classList.add("target");
+    const start = canvas.querySelector(`[data-key="${end.side} ${CSS.escape(end.address)}"]`);
+    start.classList.add("start");
     setText(hint, t("Now choose where {0} leads. Escape cancels.", end.address));
   };
   const cancel = () => {
+    dragging?.abort();
     begun = undefined;
     line.remove();
     element.classList.remove("connecting");
-    setText(hint, "");
+    for (const node of canvas.querySelectorAll(".target, .start")) node.classList.remove("target", "start");
+    setText(hint, instructions);
   };
   const finish = (end) => {
     const start = begun;
     cancel();
-    if (draft.connect(start, end) === undefined) {
+    if (!start || same(start, end)) return;
+    const hub = draft.connect(start, end);
+    if (hub === undefined) {
       setText(hint, t("Connect an output with an input, or one of them with a hub."));
       return;
     }
     on.change();
+    setText(hint, t("Connected through hub {0}. Double-click a line to remove it.", hub));
   };
+  const activate = (end) => begun ? finish(end) : begin(end);
   const endEvents = (end) => ({
     pointerdown: (event) => {
-      if (event.button !== 0) return;
       event.stopPropagation();
-      if (begun) return;
+      if (event.button !== 0 || !event.isPrimary) return;
+      if (begun) {
+        if (same(begun, end)) cancel();
+        return;
+      }
       begin(end);
+      event.currentTarget.setPointerCapture(event.pointerId);
       const from = portPlace(end.address, end.side);
+      dragging = new AbortController();
+      const options = { signal: dragging.signal };
       const drag = (e) => {
+        if (e.pointerId !== event.pointerId) return;
         const to = pointer(e);
         line.setAttribute("d", end.side === "out" ? curve(from, to) : curve(to, from));
         if (!line.isConnected) canvas.append(line);
       };
       const drop = (e) => {
-        window.removeEventListener("pointermove", drag);
-        window.removeEventListener("pointerup", drop);
-        window.removeEventListener("pointercancel", drop);
+        if (e.pointerId !== event.pointerId) return;
+        dragging.abort();
         line.remove();
-        const target = document.elementFromPoint(e.clientX, e.clientY)?.closest?.("[data-key]");
-        const [kind, ...rest] = (target?.dataset.key ?? "").split(" ");
-        const name = rest.join(" ");
-        if (["in", "out"].includes(kind) && name !== end.address) finish({ side: kind, address: name });
-        else if (kind === "hub") finish({ hub: name });
-        else if (name !== end.address) cancel();
+        const target = document.elementFromPoint(e.clientX, e.clientY)?.closest(".port, .hub");
+        if (!target || !canvas.contains(target)) { cancel(); return; }
+        if (target.dataset.hub) { finish({ hub: target.dataset.hub }); return; }
+        const [side, address] = target.dataset.key.split(" ");
+        if (!same(end, { side, address })) finish({ side, address });
       };
-      window.addEventListener("pointermove", drag);
-      window.addEventListener("pointerup", drop);
-      window.addEventListener("pointercancel", drop);
+      window.addEventListener("pointermove", drag, options);
+      window.addEventListener("pointerup", drop, options);
+      window.addEventListener("pointercancel", cancel, options);
+      window.addEventListener("blur", cancel, options);
+      window.addEventListener("keydown", (e) => { if (e.key === "Escape") cancel(); }, options);
     },
     click: (event) => {
       event.stopPropagation();
-      if (begun && begun.address !== end.address) finish(end);
+      // Pointer capture sends the click that follows a drag back to its start.
+      if (!event.detail || (begun && !same(begun, end))) activate(end);
     },
     keydown: (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       event.stopPropagation();
-      if (!begun) begin(end);
-      else if (begun.address === end.address) cancel();
-      else finish(end);
+      activate(end);
     },
   });
   element.addEventListener("keydown", (event) => { if (event.key === "Escape") cancel(); });
-  canvas.addEventListener("click", (event) => {
-    if (event.target !== canvas) return;
+  element.addEventListener("click", (event) => {
+    if (event.target !== canvas && event.target !== element) return;
     if (begun) cancel();
     else choose();
   });
@@ -321,17 +385,22 @@ export function graphView({ editable, on }) {
   };
 
   const setZoom = (factor) => {
-    zoom = Math.min(2, Math.max(0.4, factor));
+    zoom = Math.min(2, factor);
     resize();
   };
 
   return {
-    element, hint,
+    element, hint, scale,
+    fit: () => {
+      const { width, height } = canvas.viewBox.baseVal;
+      setZoom(Math.min(1, (element.clientWidth - 1) / width, (element.clientHeight - 1) / height));
+      element.scrollTo(0, 0);
+    },
     show: (d, s) => { draft = d; if (s) stored = s; show(); },
     showStatus: (s) => { status = s; if (draft) showStatus(); },
     choose,
     zoomIn: () => setZoom(zoom * 1.25),
-    zoomOut: () => setZoom(zoom / 1.25),
+    zoomOut: () => setZoom(Math.max(Math.min(0.3, zoom), zoom / 1.25)),
     rearrange: () => { stored = {}; show(); on.place({ ...places }); },
   };
 }

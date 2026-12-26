@@ -98,6 +98,9 @@ pub struct Plan {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configure {
+    /// Exact package versions reviewed by the manager, when a plan was used.
+    #[serde(default)]
+    pub packages: Option<BTreeMap<String, crate::instance::PackageVersion>>,
     pub base: u64,
     pub template: Value,
     /// Contents of a deployment file. The one in use if absent.

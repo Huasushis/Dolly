@@ -13,7 +13,7 @@
     {"expect": {"out": "stored", "data": {"name": "a", "size": 5}, "attachments": {"photo": "hello"}}},
     {"action": {"name": "show", "values": {"name": "b"}}},
     {"expect": {"out": "stored", "data": {"name": "b", "size": 160000}, "attachments": {"photo": {"text": "0123456789abcdef", "times": 10000}}}},
-    {"expectState": {"at": "/album/a", "is": null}},
+    {"expectState": {"at": "/album/a", "missing": true}},
     {"expectNothing": {"out": "stored"}},
     {"expectState": {"at": "/shown", "is": 2}}
   ]

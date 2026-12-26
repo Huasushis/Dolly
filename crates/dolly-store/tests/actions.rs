@@ -41,6 +41,8 @@ fn an_action_is_carried_out_once_and_in_order() {
     drop(s);
     let mut s = Store::open(&dir.file()).unwrap();
     s.audit().unwrap();
+    let values = json!({"deep": true});
+    assert_eq!(s.waiting_actions().collect::<Vec<_>>(), [("C", "tidy", &values); 2]);
     let first = s.action("C").unwrap();
     assert_eq!((first.requested.name.as_str(), first.requested.number), ("tidy", 1));
     assert_eq!(first.requested.values, json!({"deep": true}));
@@ -49,6 +51,7 @@ fn an_action_is_carried_out_once_and_in_order() {
     let stolen = Commit { take: Some(first.token.clone()), ..next(&s, "D") };
     assert_eq!(code(s.commit("D", &stolen)), ErrorCode::NotHead);
     let c = carry_out(&mut s, "C");
+    assert_eq!(s.waiting_actions().collect::<Vec<_>>(), [("C", "tidy", &values)]);
     assert!(s.commit("C", &c).unwrap().repeated);
     assert_eq!(s.action("C").unwrap().requested.number, 2);
     let again = Commit { take: c.take, ..next(&s, "C") };
@@ -56,6 +59,67 @@ fn an_action_is_carried_out_once_and_in_order() {
     let done = s.action_records(Some(1), 10).unwrap().remove(0);
     assert_eq!((done.state.as_str(), done.version), ("done", Some(1)));
     assert_eq!(s.action_records(None, 10).unwrap()[0].state, "waiting");
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_delivered_action_cannot_expire_after_a_restart() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    request(&mut s, "first", "C", Some(60)).unwrap();
+    request(&mut s, "second", "C", Some(0)).unwrap();
+    let first = s.action("C").unwrap();
+    assert!(first.can_expire());
+    assert!(!s.acknowledge_action("C", "unknown").unwrap());
+    assert!(s.action("C").unwrap().can_expire());
+    assert!(s.acknowledge_action("C", &first.token).unwrap());
+    assert!(s.acknowledge_action("C", &first.token).unwrap());
+    assert!(!s.action("C").unwrap().can_expire());
+    s.audit().unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    s.start_generation("C").unwrap();
+    assert!(!s.action("C").unwrap().can_expire());
+    assert_eq!(s.action("C").unwrap().token, first.token);
+    carry_out(&mut s, "C");
+    assert!(!s.acknowledge_action("C", &first.token).unwrap());
+    assert_eq!(s.expire_actions(&BTreeSet::new()).unwrap(), ["C"]);
+    assert!(s.action("C").is_none());
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_one_second_deadline_allows_at_least_one_full_second() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    request(&mut s, "soon", "C", Some(1)).unwrap();
+    drop(s);
+    let db = rusqlite::Connection::open(dir.file()).unwrap();
+    let expires: i64 = db.query_row("SELECT expires FROM action", [], |r| r.get(0)).unwrap();
+    assert!(Duration::from_secs(expires as u64) >= before + Duration::from_secs(1));
+    // The same column in an older file already held whole seconds.
+    db.execute("UPDATE action SET expires = 1", []).unwrap();
+    drop(db);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(s.next_expiry(), Some(Duration::ZERO));
+    assert_eq!(s.expire_actions(&BTreeSet::new()).unwrap(), ["C"]);
+    s.audit().unwrap();
+}
+
+#[test]
+fn an_action_expiry_must_fit_in_the_database() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    for seconds in [i64::MAX as u64, u64::MAX] {
+        assert!(matches!(
+            request(&mut s, "later", "C", Some(seconds)),
+            Err(StoreError::Refused(_))
+        ));
+    }
+    assert!(s.action("C").is_none());
     s.audit().unwrap();
 }
 

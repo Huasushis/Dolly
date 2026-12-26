@@ -340,7 +340,7 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
     let options = Options {
         deployment: deployment(arguments.deploy.as_deref())?,
         until_idle: arguments.until_idle,
-        deadline: arguments.deadline.map(|s| Duration::from_secs_f64(s.clamp(0.0, 1e9))),
+        deadline: arguments.deadline,
         echo_logs: !arguments.quiet,
         epoch: arguments.epoch,
         unconfined: arguments.confinement.unconfined,

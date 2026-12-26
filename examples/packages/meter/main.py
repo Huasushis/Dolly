@@ -15,7 +15,7 @@ def measure(step):
     state = step.state or {"total": 0, "run": None, "sent": 0}
     if state["run"] != RUN:
         state["run"], state["sent"] = RUN, 0
-    if state["sent"] == module.values["count"] != 0:
+    if 0 < module.values["count"] <= state["sent"]:
         return
     state["total"] += module.values["step"]
     state["sent"] += 1

@@ -180,14 +180,17 @@ class Connection:
         future: Future = Future()
         self._slots.acquire()
         with self._lock:
-            if self._closed:
+            try:
+                if self._closed:
+                    raise self._closed
+                self._last_id += 1
+                body = _encode({"id": self._last_id, "op": op, "p": parameters or {}}).encode()
+                if len(body) > _MAX_FRAME:
+                    raise Refused(op, "TOO_LARGE", f"the request has {len(body)} bytes", False)
+            except BaseException:
+                # Nothing was sent, so no answer will release this slot.
                 self._slots.release()
-                raise self._closed
-            self._last_id += 1
-            body = _encode({"id": self._last_id, "op": op, "p": parameters or {}}).encode()
-            if len(body) > _MAX_FRAME:
-                self._slots.release()
-                raise Refused(op, "TOO_LARGE", f"the request has {len(body)} bytes", False)
+                raise
             self._open[self._last_id] = (op, future)
             try:
                 self._writer.write(struct.pack(">I", len(body)) + body)
@@ -197,7 +200,12 @@ class Connection:
         return future
 
     def request(self, op: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Sends a request and waits for its answer."""
+        """Sends a request and waits for its answer.
+
+        For a message reference from ``apply``, the ``status`` field of
+        ``request("status", {"ref": reference})`` is ``queued``, ``published``,
+        ``expired`` or ``unknown``. An expired receipt says nothing about delivery.
+        """
         return self.submit(op, parameters).result()
 
     def attachment(self, handle: str) -> Attachment:
@@ -223,7 +231,8 @@ class Connection:
             left, self._open = self._open, {}
         for _, future in left.values():
             self._slots.release()
-            future.set_exception(self._closed)
+            if future.set_running_or_notify_cancel():
+                future.set_exception(self._closed)
         self.on_event("disconnected")
 
     def _deliver(self, frame: dict[str, Any]) -> None:
@@ -233,6 +242,9 @@ class Connection:
         with self._lock:
             op, future = self._open.pop(frame["id"])
         self._slots.release()
+        # Cancelling a future does not cancel the request on the wire.
+        if not future.set_running_or_notify_cancel():
+            return
         if "ok" in frame:
             future.set_result(frame["ok"])
         else:
@@ -581,7 +593,7 @@ class Module:
         clock = now["clock"]
         produces = source.port is None and source.action is None
         blocked = source.sends and source.sends not in now["writable"] and (
-            produces or self.connected(source.sends)
+            produces or source.sends in self.config["connected"]["out"]
         )
         if blocked or source.tried == clock:
             return False
@@ -631,7 +643,7 @@ class Module:
         command: dict[str, Any] = {**self._fixed, "n": now["v"] + 1, "state": step.state}
         if token is not None and not step._kept:
             command["take"] = token
-        if step._sent and self.connected(step._sent[0]):
+        if step._sent and step._sent[0] in self.config["connected"]["out"]:
             command["send"] = {"out": step._sent[0], "value": step._sent[1]}
         if step._held != step._held_before:
             command["hold"] = sorted(step._held)

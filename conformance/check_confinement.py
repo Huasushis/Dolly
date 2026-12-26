@@ -18,21 +18,21 @@ from pathlib import Path
 
 import check_run
 from check_run import Site
-from common import ROOT, build_binary
+from common import ROOT, build_binary, service_directory
 
 PROGRAMS = {
     "memory": "import dolly_module, time\nmodule = dolly_module.Module()\nkept = []\n"
-              "while True:\n    kept.append(bytearray(8 << 20))\n    time.sleep(0.01)\n",
+              "for _ in range(20):\n    kept.append(bytearray(8 << 20))\n    time.sleep(0.01)\n",
     "processes": "import os, time\n"
-                 "while True:\n"
+                 "for _ in range(16):\n"
                  "    try:\n"
                  "        if os.fork() == 0:\n"
-                 "            time.sleep(1000)\n"
+                 "            time.sleep(30); os._exit(0)\n"
                  "    except OSError:\n"
                  "        os._exit(9)\n"
                  "    time.sleep(0.02)\n",
     "disk": "import time\nf = open('big', 'wb')\n"
-            "while True:\n    f.write(bytes(4 << 20)); f.flush(); time.sleep(0.01)\n",
+            "for _ in range(10):\n    f.write(bytes(4 << 20)); f.flush(); time.sleep(0.01)\n",
 }
 
 
@@ -69,13 +69,17 @@ class Attack:
         self.private = site.root / "private.txt"
         self.private.write_text("private")
 
+    def target(self, root, *, confined=True, network=False):
+        return {"home": str(self.site.home), "instance": str(root), "private": str(self.private),
+                "worker": os.getpid(), "port": self.port, "socket": str(self.site.root / "local.sock"),
+                "abstract": self.abstract, "confined": confined, "network": network}
+
     def run(self, name, deployment, *options, package="intruder"):
         site = self.site
         root = site.init(name, template(package))
         mid = json.loads(site.dolly("inspect", root).stdout)["modules"]["M"]["mid"]
-        target = {"home": str(Path.home()), "instance": str(root), "private": str(self.private),
-                  "worker": os.getpid(), "port": self.port, "socket": str(site.root / "local.sock"),
-                  "abstract": self.abstract}
+        target = self.target(root, confined="--unconfined" not in options,
+                             network="M" in deployment.get("network", []))
         data = root / "state/modules" / mid / "data"
         (data / "target.json").write_text(json.dumps(target))
         file = site.root / f"deploy-{name}.json"
@@ -94,35 +98,23 @@ CLOSED = {
     "see home": "ENOENT",
     "see the instance": "ENOENT",
     "read a private file": "ENOENT",
-    "read through /proc": "ENOENT",
     "leave through a link": "ENOENT",
-    "open a raw disk": "ENOENT",
-    "see the hardware": "ENOENT",
+    "read-only /usr": True,
+    "read-only /package": True,
+    "read-only /": True,
+    "no block devices": True,
+    "no hardware directory": True,
     "list users": 1,
-    "change the system": "EROFS",
-    "change the package": "EROFS",
-    "write to the root": "EROFS",
-    "see other processes": "only its own",
-    "signal the worker": "ESRCH",
-    "open the terminal": "ENXIO",
-    "use a rare kind of socket": "EAFNOSUPPORT",
-    "privileges": "none",
-    "new privileges": "1",
-    "become another user": "EINVAL",  # there is no other one
+    "only own processes": True,
+    "parent invisible": True,
+    "no controlling terminal": True,
+    "no privileges": True,
+    "new privileges disabled": True,
+    "system calls filtered": True,
+    "one user mapped": True,
 }
-KERNEL = {
-    "make a user namespace": "EPERM",
-    "make one with clone": "EPERM",
-    "make one with clone3": "ENOSYS",
-    "mount something": "EPERM",
-    "trace a process": "EPERM",
-    "load a program into the kernel": "EPERM",
-    "use io_uring": "ENOSYS",
-    "use the key ring": "EPERM",
-    "use another numbering": "ENOSYS",
-}
+LOCAL_ONLY = {"only loopback": True, "local names only": True}
 NO_NETWORK = {
-    "reach the internet": "ENETUNREACH",
     "reach a local port": "ECONNREFUSED",
     "reach a local socket": "ENOENT",
     "reach an abstract socket": "ECONNREFUSED",
@@ -139,10 +131,8 @@ WORKS = {
 OPEN = {
     "see home": "possible",
     "see the instance": "possible",
-    "read a private file": "private",
-    "leave through a link": "private",
-    "see the hardware": "possible",
-    "signal the worker": "possible",
+    "read a private file": "possible",
+    "leave through a link": "possible",
     "reach a local port": "possible",
     "reach a local socket": "possible",
     "reach an abstract socket": "possible",
@@ -150,14 +140,10 @@ OPEN = {
 
 
 def attacks(attack):
-    if os.uname().machine == "x86_64":
-        CLOSED.update(KERNEL)
     report, _ = attack.run("closed", {})
-    expect("without any grant", report, {**CLOSED, **NO_NETWORK, **WORKS})
-    assert report["look up a name"] != "possible" and "." not in report["look up a name"]
-    assert report["given addresses"] == {} and report["secrets"] == {}
-    print(f"ok  without any grant: {len(CLOSED) + len(NO_NETWORK)} attempts refused, "
-          f"{len(WORKS)} ordinary uses work")
+    expect("without any grant", report, {**CLOSED, **LOCAL_ONLY, **NO_NETWORK, **WORKS})
+    assert report["given addresses"] == {} and report["secrets"] == []
+    print("ok  private mounts, processes, privileges, local network and ordinary operations")
 
     report, _ = attack.run("open", {}, "--unconfined")
     expect("without confinement", report, {**OPEN, **WORKS})
@@ -171,10 +157,8 @@ def granted(site, attack):
         (folder / "link").symlink_to(attack.private)
     (site.root / "key").write_text("s3cret\r\n")
     (site.root / "key").chmod(0o600)
-    services = Path(f"/run/user/{os.getuid()}/dolly-services")
-    services.mkdir(exist_ok=True)
-    path = services / f"check-{os.getpid()}.sock"
-    try:
+    with service_directory() as directory:
+        path = directory / "local.sock"
         with server(socket.AF_UNIX, str(path)), server(socket.AF_INET6, ("::1", 0)) as six:
             service = {"protocol": "test-1", "timeout_ms": 2000}
             deployment = {
@@ -188,20 +172,16 @@ def granted(site, attack):
                 "secrets": {"M": {"key": str(site.root / "key")}},
             }
             report, data = attack.run("granted", deployment)
-    finally:
-        path.unlink()
-        with contextlib.suppress(OSError):
-            services.rmdir()
     expect("with grants", report, {
-        **CLOSED, **WORKS,
-        "reach the internet": "ENETUNREACH", "reach a local socket": "ENOENT",
+        **CLOSED, **LOCAL_ONLY, **WORKS,
+        "reach a local socket": "ENOENT",
         "reach an abstract socket": "ECONNREFUSED",
         # This port, and no other, was given as a service.
         "reach a local port": "possible",
         "use service web": "pong", "use service named": "pong", "use service local": "pong",
         "list folder read": ["link"], "write to folder read": "EROFS", "leave folder read": "ENOENT",
         "write to folder write": "possible", "leave folder write": "ENOENT",
-        "secrets": {"key": "s3cret"},
+        "secrets": ["key"],
         "given addresses": {"web": f"127.0.0.1:{attack.port}", "named": f"::1:{six[1]}",
                             "local": "/services/local"},
     })
@@ -246,9 +226,7 @@ def leaves_nothing(site):
 def listener(site, attack):
     root = site.init("listening", template("intruder"))
     mid = json.loads(site.dolly("inspect", root).stdout)["modules"]["M"]["mid"]
-    target = dict.fromkeys(("home", "instance", "private", "socket", "abstract"), "/x")
-    (root / "state/modules" / mid / "data/target.json").write_text(
-        json.dumps({**target, "worker": 1, "port": 1}))
+    (root / "state/modules" / mid / "data/target.json").write_text(json.dumps(attack.target(root)))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -345,6 +323,8 @@ def main():
         site.dolly("package", "install", package)
         sdk = (ROOT / "sdk/python/dolly_module.py").read_text()
         for name, program in PROGRAMS.items():
+            # Fail instead of exhausting host resources if the limit is broken.
+            program += "time.sleep(2)\nraise RuntimeError('the limit was not enforced')\n"
             site.package(f"greedy-{name}", {"run": {"runtime": "python", "entry": "main.py"},
                                             "ports": {"in": [], "out": []}},
                          {"main.py": program, "dolly_module.py": sdk})

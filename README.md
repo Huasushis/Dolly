@@ -96,8 +96,9 @@ again and counted once. Continue with the
   them, but share the kernel with your other programs.
 - Not a distributed system. All modules of an instance run on one machine.
 - Not made for very high rates. Each message is written to storage several
-  times. Expect hundreds to about a thousand messages per second, see the
-  [measurements](docs/evidence.md#speed).
+  times. An [earlier benchmark](docs/evidence.md#speed) measured median
+  throughput of 216 to 1,270 messages per second at full load on one machine,
+  depending on message size and the number of module pairs.
 
 ## License
 

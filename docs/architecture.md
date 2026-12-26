@@ -100,9 +100,9 @@ Within a module, its possible exchanges take turns in a fixed order.
 Time is counted as it passes, also if a step was slow for a reason that is not the
 module's fault, such as a pause of the storage. If all modules want to work all the
 time, the module of a step that took 8 milliseconds then waits until each of the others
-has used as much. With 128 modules under load, this can take about a second, see the
-[measurements](evidence.md#sending-as-fast-as-possible). The longest step and the number
-of modules limit it.
+has used as much. In the [recorded benchmark](evidence.md#sending-as-fast-as-possible)
+with 128 modules under load, the longest wait was about a second. The length
+of each step and the number of competing modules affect the wait.
 
 This is stride scheduling. The implementation in `dolly-schedule` uses integers
 only, and is compared with the reference model step by step.

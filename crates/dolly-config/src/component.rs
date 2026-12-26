@@ -134,6 +134,23 @@ impl Template {
                 format!("component {} has no module {module:?}", copy.component)
             })?;
         }
+        // Check local references before adding the copy prefix. Otherwise a
+        // missing member could resolve to an unrelated top-level module.
+        for (hub, definition) in &component.hubs {
+            check_name("hub", hub)?;
+            for address in definition.from.iter().chain(&definition.to) {
+                ensure(component.modules.contains_key(split_address(address).0), || {
+                    format!("hub {hub} names {address} outside the component")
+                })?;
+            }
+        }
+        for feedback in &component.feedback {
+            for member in &feedback.members {
+                ensure(component.modules.contains_key(member), || {
+                    format!("feedback names {member} outside the component")
+                })?;
+            }
+        }
         let offered = component.ports.inputs.iter().chain(&component.ports.outputs);
         for (port, address) in offered {
             check_name("port", port)?;
@@ -142,6 +159,8 @@ impl Template {
             })?;
         }
         for (module, entry) in &component.modules {
+            check_name("module", module)?;
+            check_label(&entry.label)?;
             let mut set = entry.set.clone();
             set.extend(copy.set.get(module).cloned().unwrap_or_default());
             let entry = ModuleEntry { label: label_inside(copy, entry), set, ..entry.clone() };
@@ -162,6 +181,26 @@ impl Template {
             members: f.members.iter().map(|m| inside(name, m)).collect(),
             budget: f.budget,
         }));
+        Ok(())
+    }
+
+    /// Even an unused public port must resolve in the declared direction.
+    pub(crate) fn check_ports(&self, ports: &BTreeMap<String, dolly_graph::Ports>) -> Result<()> {
+        for (name, copy) in &self.copies {
+            let component = self.component_of(copy)?;
+            for (inputs, offered) in
+                [(true, &component.ports.inputs), (false, &component.ports.outputs)]
+            {
+                for (port, address) in offered {
+                    let (member, inner) = split_address(address);
+                    let declared = &ports[&inside(name, member)];
+                    let side = if inputs { &declared.inputs } else { &declared.outputs };
+                    ensure(side.iter().any(|p| p == inner), || {
+                        format!("copy {name}: port {port} leads to an undeclared port {address}")
+                    })?;
+                }
+            }
+        }
         Ok(())
     }
 

@@ -11,6 +11,7 @@ use dolly_config::deploy::ProcessLimits;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,6 +43,21 @@ fn words(path: &Path) -> BTreeSet<String> {
     text.split_whitespace().map(String::from).collect()
 }
 
+/// A just-exited helper can briefly keep a control group busy even when
+/// cgroup.procs already shows it as empty. Retry only that error, before
+/// any module starts, for at most 255 milliseconds of requested sleep.
+fn enable_controller(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for delay in [1, 2, 4, 8, 16, 32, 64, 128] {
+        match write() {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    write()
+}
+
 impl Groups {
     /// Takes over the group this process is in. Only for a process that was
     /// told that it may: groups made by somebody else are not to be touched.
@@ -55,16 +71,16 @@ impl Groups {
         note(&worker, fs::write(worker.join("cgroup.procs"), "0"))?;
         let mut controllers = words(&root.join("cgroup.controllers"));
         controllers.retain(|c| matches!(c.as_str(), "memory" | "pids" | "cpu"));
-        for controller in controllers.clone() {
-            if fs::write(root.join("cgroup.subtree_control"), format!("+{controller}")).is_err() {
-                controllers.remove(&controller);
-            }
+        let control = root.join("cgroup.subtree_control");
+        for controller in &controllers {
+            let setting = format!("+{controller}");
+            note(&control, enable_controller(|| fs::write(&control, &setting)))?;
         }
         Ok(Some(Groups { root, controllers }))
     }
 
     /// Creates the group of a module, or takes the one of its last process.
-    pub fn module(&self, name: &str, limits: &ProcessLimits) -> Result<Group> {
+    pub fn module(&self, name: &str, limits: &ProcessLimits, confined: bool) -> Result<Group> {
         let path = self.root.join(format!("module-{name}"));
         if !path.exists() {
             note(&path, fs::create_dir(&path))?;
@@ -78,7 +94,8 @@ impl Groups {
             let _ = fs::write(path.join("memory.swap.max"), "0");
         }
         if self.controllers.contains("pids") {
-            set("pids.max", limits.processes.map_or("max".into(), |n| (n + OVERHEAD).to_string()))?;
+            let count = limits.processes.map(|n| n + helpers(confined));
+            set("pids.max", count.map_or("max".into(), |n| n.to_string()))?;
         }
         if self.controllers.contains("cpu") {
             let quota =
@@ -89,8 +106,10 @@ impl Groups {
     }
 }
 
-/// Processes of bubblewrap itself: one outside and one inside.
-const OVERHEAD: u64 = 2;
+/// Bubblewrap runs one process outside the confinement and one inside.
+fn helpers(confined: bool) -> u64 {
+    if confined { 2 } else { 0 }
+}
 
 impl Group {
     /// A process that writes "0" to this descriptor joins the group.
@@ -142,6 +161,7 @@ pub struct Usage {
 /// Watches the limits of one running module.
 pub struct Watch {
     pub main: i32,
+    confined: bool,
     pub limits: ProcessLimits,
     pub group: Option<Group>,
     pub out_of_memory_before: u64,
@@ -155,9 +175,10 @@ impl Watch {
         limits: ProcessLimits,
         group: Option<Group>,
         directories: Vec<PathBuf>,
+        confined: bool,
     ) -> Watch {
         let out_of_memory_before = group.as_ref().map_or(0, Group::out_of_memory);
-        Watch { main, limits, group, out_of_memory_before, directories }
+        Watch { main, confined, limits, group, out_of_memory_before, directories }
     }
 
     pub fn is_needed(&self) -> bool {
@@ -166,12 +187,15 @@ impl Watch {
 
     /// Which limit is exceeded now, in words.
     pub fn exceeded(&self) -> Option<String> {
-        let usage = usage(self.main);
+        self.exceeded_by(usage(self.main))
+    }
+
+    fn exceeded_by(&self, usage: Usage) -> Option<String> {
         let memory = usage.memory_bytes >> 20;
         if let Some(limit) = self.limits.memory_mb.filter(|l| memory > *l) {
             return Some(format!("uses {memory} MB of memory, the limit is {limit}"));
         }
-        let processes = usage.processes.saturating_sub(OVERHEAD);
+        let processes = usage.processes.saturating_sub(helpers(self.confined));
         if let Some(limit) = self.limits.processes.filter(|l| processes > *l) {
             return Some(format!("has {processes} processes, the limit is {limit}"));
         }
@@ -242,4 +266,56 @@ pub fn usage(main: i32) -> Usage {
         usage.cpu_ms += ticks * 1000 / tick;
     }
     usage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_group_does_not_lose_its_controller() {
+        let mut writes = 0;
+        enable_controller(|| {
+            writes += 1;
+            if writes < 3 {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, 3);
+
+        let denied = enable_controller(|| {
+            writes += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(writes, 4);
+    }
+
+    #[test]
+    fn the_kernel_limit_only_includes_helpers_for_confined_modules() {
+        let directory = tempfile::tempdir().unwrap();
+        let groups = Groups {
+            root: directory.path().to_path_buf(),
+            controllers: BTreeSet::from(["pids".to_string()]),
+        };
+        let limits = ProcessLimits { processes: Some(1), ..ProcessLimits::default() };
+        for (confined, expected) in [(false, "1"), (true, "3")] {
+            let group = groups.module("M", &limits, confined).unwrap();
+            assert_eq!(fs::read_to_string(group.path.join("pids.max")).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn sampling_only_subtracts_helpers_for_confined_modules() {
+        let limits = ProcessLimits { processes: Some(1), ..ProcessLimits::default() };
+        for (confined, allowed) in [(false, 1), (true, 3)] {
+            let watch = Watch::new(1, limits.clone(), None, vec![], confined);
+            let sample = |processes| Usage { processes, ..Usage::default() };
+            assert_eq!(watch.exceeded_by(sample(allowed)), None);
+            let reason = watch.exceeded_by(sample(allowed + 1));
+            assert_eq!(reason.as_deref(), Some("has 2 processes, the limit is 1"));
+        }
+    }
 }

@@ -44,7 +44,7 @@ pub(super) struct Reconfiguration {
     assignments: BTreeMap<String, Assignment>,
     deployment: Deployment,
     discard: bool,
-    draining: bool,
+    prepared: Option<dolly_store::Change>,
     /// Of the current step.
     deadline: Instant,
     seconds: u64,
@@ -84,6 +84,7 @@ impl Worker {
     ) -> crate::Result<BTreeMap<String, Assignment>> {
         let library = self.library.reopen()?;
         let bindings = deployment.bind(&proposal.plan, &library)?;
+        grants::check_services(&bindings, self.method.confine.is_some())?;
         let protected = [self.instance.root.as_path(), library.root()];
         let groups = self.method.groups.as_ref();
         let mut given = grants::prepare(bindings, &protected, groups, &self.given)?;
@@ -93,6 +94,11 @@ impl Worker {
         let mut assignments = BTreeMap::new();
         for (name, module) in &proposal.plan.modules {
             let package = library.find(&module.package, Some(&module.release))?.clone();
+            if package.digest != module.digest {
+                return crate::fail(format!(
+                    "installed package for module {name} changed during planning"
+                ));
+            }
             let given = given.remove(name).expect("one for each module");
             let before = self.given.get(name);
             if before.is_some_and(|g| g.grants != given.grants) && !proposal.replaced.contains(name)
@@ -124,6 +130,9 @@ impl Worker {
     ) -> Result<(), Refusal> {
         let deployment = c.deployment.unwrap_or_else(|| self.deployment.clone());
         let mut proposal = self.propose(c.base, c.template, &deployment).await?;
+        if c.packages.as_ref().is_some_and(|p| p != &proposal.packages) {
+            return refuse("STALE", "the installed packages have changed since the plan was made");
+        }
         if let Some(difference) = &proposal.connections
             && !c.connections
         {
@@ -147,7 +156,7 @@ impl Worker {
             assignments,
             deployment,
             discard: c.discard,
-            draining: true,
+            prepared: None,
             deadline: Instant::now() + Duration::from_secs(seconds),
             seconds,
             reply: None,
@@ -188,26 +197,38 @@ impl Worker {
 
     /// Whether nothing is in the way of the commit any more.
     async fn is_prepared(&self, r: &mut Reconfiguration) -> Result<bool, Refusal> {
-        if r.draining {
-            if !r.discard {
-                let graph = r.proposal.plan.graph.clone();
-                let left = self.on_store(move |e| e.drain(&graph)).await?;
-                if !left.is_empty() && Instant::now() < r.deadline {
-                    return Ok(false);
-                }
-                if !left.is_empty() {
-                    let text = format!(
-                        "these messages were not consumed in {} s: {}",
-                        r.seconds,
-                        left.join("; ")
-                    );
-                    return refuse("NOT_DRAINED", text);
-                }
+        if r.prepared.is_none() {
+            let graph = r.proposal.plan.graph.clone();
+            let limits = r.proposal.plan.limits.clone();
+            let discard = r.discard;
+            let left = self.on_store(move |e| e.prepare_change(&graph, &limits, discard)).await?;
+            if !left.is_empty() && Instant::now() < r.deadline {
+                return Ok(false);
             }
+            if !left.is_empty() {
+                let text = format!(
+                    "these messages were not consumed in {} s: {}",
+                    r.seconds,
+                    left.join("; ")
+                );
+                return refuse("NOT_DRAINED", text);
+            }
+            // Create data and cache directories before suspending anybody.
+            // After commit, installing the new supervisors cannot fail on I/O.
+            let root = self.instance.root.clone();
+            let proposal = r.proposal.clone();
+            let prepared = self
+                .engine
+                .call(move |e| instance::change_for(&root, e.store(), &proposal, discard))
+                .await;
+            r.prepared = Some(match prepared {
+                Ok(Ok(change)) => change,
+                Ok(Err(e)) => return refuse("REFUSED", e.0),
+                Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
+            });
             for name in &r.suspended {
                 let _ = self.supervised[name].directives.send(Directive::Suspend);
             }
-            r.draining = false;
             r.deadline = Instant::now() + STOP_GRACE * 3;
         }
         let running = |name: &&String| !status_of(&self.supervised[*name]).suspended;
@@ -219,15 +240,14 @@ impl Worker {
     }
 
     async fn make_effective(&mut self, r: Reconfiguration) -> Answer {
-        let Reconfiguration { operation, proposal, mut assignments, deployment, discard, .. } = r;
-        let root = self.instance.root.clone();
+        let Reconfiguration { operation, proposal, mut assignments, deployment, prepared, .. } = r;
+        let change = prepared.expect("prepared before suspending");
         let result = json!({
             "cfg": proposal.base + 1, "rev": proposal.plan.graph.rev, "added": proposal.added,
             "removed": proposal.removed, "replaced": proposal.replaced,
         });
-        let summary = proposal.clone();
+        let summary = proposal;
         let changed = self.engine.call(move |e| -> crate::Result<(Value, Configuration)> {
-            let change = instance::change_for(&root, e.store(), &proposal, discard)?;
             let done = e.control(Some(&operation), &change, result)?;
             Ok((done.result, Configuration::read(e.store())?))
         });
@@ -250,10 +270,7 @@ impl Worker {
             let given = assignment.given.clone();
             let before = self.given.insert(name.clone(), given.clone());
             let Some(s) = self.supervised.get_mut(&name) else {
-                if let Err(e) = self.supervise(&name, assignment) {
-                    // The change is stored. The next run tries again.
-                    return refuse("FAILED", format!("module {name} cannot be started: {e}"));
-                }
+                self.supervise(&name, assignment);
                 continue;
             };
             s.reach = given.reach;

@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use dolly_graph::Graph;
-use dolly_store::{Change, Commit, Limits, Store, StoreError};
+use dolly_store::{CHUNK, Change, Commit, Limits, Store, StoreError};
 use dolly_wire::ErrorCode;
 use serde_json::{Value, json};
 
@@ -21,6 +21,99 @@ fn change(s: &Store, edit: impl FnOnce(&mut Value)) -> (Graph, Change) {
         discard: false,
     };
     (g, change)
+}
+
+#[test]
+fn a_failed_reload_cannot_commit_new_connections() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let (_, larger) = change(&s, |g| g["hubs"]["H"]["capacity"] = json!(3));
+    // Simulate an incomplete set of subscriptions just before the reload.
+    let db = rusqlite::Connection::open(dir.file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER incomplete AFTER INSERT ON history BEGIN
+            DELETE FROM subscription WHERE port = 'D.p';
+         END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(matches!(s.control(None, &larger, json!(null)), Err(StoreError::Corrupt(_))));
+    drop(s);
+    let s = Store::open(&dir.file()).unwrap();
+    assert_eq!(s.cfg(), 1);
+    assert_eq!(s.graph(), &fixture());
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_module_keeps_its_turn_when_connections_change() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    offer(&mut s, "A", "x", 2).unwrap();
+    offer(&mut s, "A", "y", 3).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    let (_, larger) = change(&s, |g| g["hubs"]["H"]["capacity"] = json!(3));
+    s.control(None, &larger, json!(null)).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.y");
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_saved_source_is_cleared_when_its_subscription_is_discarded() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &branching(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    settle(&mut s);
+    // Only q can receive from more than one hub.
+    for input in ["p", "q"] {
+        let head = s.head("C", input).unwrap().unwrap();
+        assert!(s.peeked_head("C", input).unwrap().is_none());
+        s.remember_head("C", input, &head.token).unwrap();
+        assert_eq!(s.peeked_head("C", input).unwrap().is_some(), input == "q");
+    }
+    offer(&mut s, "A", "y", 2).unwrap();
+    settle(&mut s);
+    let (_, larger) = change(&s, |g| g["hubs"]["H"]["capacity"] = json!(3));
+    s.control(None, &larger, json!(null)).unwrap();
+    assert_eq!(s.peeked_head("C", "q").unwrap().unwrap().message, message(1));
+    // The candidate without a prior peek would be J, before K.
+    assert_eq!(s.head("C", "q").unwrap().unwrap().message, message(2));
+    let (_, mut without) = change(&s, |g| {
+        g["hubs"].as_object_mut().unwrap().remove("K");
+    });
+    if let Change::Reconnect { discard, .. } = &mut without {
+        *discard = true;
+    }
+    s.control(None, &without, json!({})).unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert!(s.peeked_head("C", "q").unwrap().is_none());
+    assert_eq!(consume(&mut s, "C", "q").message, message(2));
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_recreated_hub_does_not_reuse_a_message_token() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "y", 1).unwrap();
+    settle(&mut s);
+    let first = consume(&mut s, "C", "q");
+    let (_, without) = change(&s, |g| {
+        g["hubs"].as_object_mut().unwrap().remove("J");
+    });
+    s.control(None, &without, json!(null)).unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    let (_, again) = change(&s, |g| g["hubs"]["J"] = json!(fixture().hubs["J"]));
+    s.control(None, &again, json!(null)).unwrap();
+    offer(&mut s, "A", "y", 2).unwrap();
+    settle(&mut s);
+    let stale = Commit { take: Some(first.token.clone()), ..next(&s, "C") };
+    assert_eq!(code(s.commit("C", &stale)), ErrorCode::NotHead);
+    assert_eq!(consume(&mut s, "C", "q").message, message(2));
+    s.audit().unwrap();
 }
 
 #[test]
@@ -73,6 +166,180 @@ fn waiting_messages_are_never_dropped_or_rerouted() {
     let (g, moved) = change(&s, |g| g["hubs"]["J"]["from"] = json!(["B.x"]));
     assert_eq!(s.obstacles(&g).unwrap().len(), 1, "{:?}", s.obstacles(&g));
     assert!(s.control(None, &moved, json!(null)).is_err());
+}
+
+#[test]
+fn a_sender_stays_until_its_last_reader_is_done() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let handle = attach(&mut s, "B", b"from B");
+    let send = Some(("x".into(), with_attachment(&handle)));
+    let sent = Commit { send, ..next(&s, "B") };
+    let reference = s.commit("B", &sent).unwrap().staged.unwrap();
+    assert_eq!(step(&mut s, "B"), "T/B.x");
+    let (g, mut without) = change(&s, |g| {
+        g["ports"].as_object_mut().unwrap().remove("B");
+        g["hubs"]["H"]["from"] = json!(["A.x"]);
+    });
+    let refused = s.control(None, &without, json!(null));
+    assert!(matches!(refused, Err(StoreError::Refused(_))), "{refused:?}");
+    assert_eq!(s.drain(&g).unwrap().len(), 2);
+    assert_eq!(code(offer(&mut s, "B", "x", 2)), ErrorCode::WouldBlock);
+    // Other writers can continue on the same hub.
+    offer(&mut s, "A", "x", 3).unwrap();
+    settle(&mut s);
+    assert_eq!(consume(&mut s, "C", "p").reference, reference);
+    let left = s.drain(&g).unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].contains("D.p") && left[0].contains("B"), "{left:?}");
+
+    // Even with discard, D still reads H and must get the published message.
+    if let Change::Reconnect { discard, .. } = &mut without {
+        *discard = true;
+    }
+    assert!(matches!(s.control(None, &without, json!({})), Err(StoreError::Refused(_))));
+    s.audit().unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(read(&s, "D", &["p"], &handle).unwrap(), b"from B");
+    assert_eq!(consume(&mut s, "D", "p").reference, reference);
+    assert!(s.drain(&g).unwrap().is_empty());
+    assert_eq!(s.control(None, &without, json!({})).unwrap().result["discarded"], 0);
+    assert_eq!(s.levels().unwrap().attachments.items, 0);
+    for module in ["C", "D"] {
+        assert_eq!(consume(&mut s, module, "p").message, message(3));
+    }
+    s.audit().unwrap();
+}
+
+#[test]
+fn queues_still_fit_while_processes_are_stopping() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "B", "x", 9).unwrap();
+    let (graph, mut without_b) = change(&s, |g| {
+        g["ports"].as_object_mut().unwrap().remove("B");
+        g["hubs"]["H"]["from"] = json!(["A.x"]);
+    });
+    let smaller = Limits { queue_items: 1, ..small() };
+    if let Change::Reconnect { limits, discard, .. } = &mut without_b {
+        *limits = smaller.clone();
+        *discard = true;
+    }
+    assert!(s.prepare_change(&graph, &smaller, true).unwrap().is_empty());
+    assert_eq!(step(&mut s, "B"), "idle", "the message must not reach a reader that stays");
+    s.unseal();
+    assert!(s.can_exchange("B"));
+
+    // A can still send. Both its output and the queues that receive from H
+    // have to respect the smaller limit until the change is complete.
+    assert!(s.prepare_change(&graph, &smaller, true).unwrap().is_empty());
+    offer(&mut s, "A", "x", 1).unwrap();
+    assert_eq!(code(offer(&mut s, "A", "x", 2)), ErrorCode::WouldBlock);
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    offer(&mut s, "A", "x", 2).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    for reader in ["C", "D"] {
+        assert_ne!(step(&mut s, reader), "idle");
+        assert_eq!(step(&mut s, reader), "idle");
+    }
+    let result = s.control(None, &without_b, json!({})).unwrap();
+    assert_eq!(result.result["discarded"], 1);
+    for reader in ["C", "D"] {
+        assert_eq!(consume(&mut s, reader, "p").message, message(1));
+        step(&mut s, reader);
+        assert_eq!(consume(&mut s, reader, "p").message, message(2));
+    }
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_smaller_hub_needs_room_only_for_readers_that_stay() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    for n in 1..=2 {
+        offer(&mut s, "B", "x", n).unwrap();
+        step(&mut s, "B");
+        step(&mut s, "C");
+        consume(&mut s, "C", "p");
+    }
+    let (_, mut without) = change(&s, |g| {
+        g["ports"].as_object_mut().unwrap().remove("B");
+        g["hubs"]["H"] = json!({"from":["A.x"], "to":["C.p"], "capacity":1});
+    });
+    if let Change::Reconnect { discard, .. } = &mut without {
+        *discard = true;
+    }
+    let outcome = s.control(None, &without, json!({})).unwrap();
+    assert_eq!(outcome.result["discarded"], 2);
+    assert!(s.levels().unwrap().is_drained());
+    s.audit().unwrap();
+}
+
+#[test]
+fn more_storage_is_available_without_reopening_the_database() {
+    let dir = Scratch::new();
+    let mut limits = Limits { store_bytes: 1 << 20, ..small() };
+    let mut s = create(&dir, &fixture(), &limits);
+    limits.store_bytes = 128 << 20;
+    let more = Change::Configure { base: 1, configuration: json!({}), limits };
+    s.control(None, &more, json!(null)).unwrap();
+    // A refused change must leave the connection's page limit alone too.
+    let (_, mut invalid) = change(&s, |g| g["hubs"]["H"]["capacity"] = json!(4));
+    if let Change::Reconnect { limits, identities, .. } = &mut invalid {
+        limits.store_bytes = 1 << 20;
+        identities.remove("A");
+    }
+    assert!(matches!(s.control(None, &invalid, json!(null)), Err(StoreError::Refused(_))));
+    assert_eq!(s.limits().store_bytes, 128 << 20);
+    // Exceed the original limit including the space reserved for draining.
+    let size = 66 << 20;
+    let handle = s.begin_attachment("A", 1, size).unwrap();
+    let data = vec![0; CHUNK as usize];
+    for n in 0..size / CHUNK {
+        s.put_chunk("A", 1, &handle, n * CHUNK, &data).unwrap();
+    }
+    assert_eq!(s.levels().unwrap().attachments.bytes, size);
+}
+
+#[test]
+fn a_smaller_queue_must_fit_the_messages_that_stay() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    for n in 1..=2 {
+        offer(&mut s, "B", "x", n).unwrap();
+    }
+    let limits = Limits { queue_items: 1, ..small() };
+    let smaller = Change::Configure { base: 1, configuration: json!({}), limits: limits.clone() };
+    let refused = s.control(None, &smaller, json!(null));
+    assert!(matches!(&refused, Err(StoreError::Refused(m)) if m.contains("B.x")), "{refused:?}");
+    settle(&mut s);
+    consume(&mut s, "C", "p");
+    let (_, mut rewire) = change(&s, |g| g["hubs"]["H"]["capacity"] = json!(3));
+    if let Change::Reconnect { limits: new, discard, .. } = &mut rewire {
+        *new = limits.clone();
+        *discard = true;
+    }
+    for change in [&smaller, &rewire] {
+        let refused = s.control(None, change, json!({}));
+        assert!(
+            matches!(&refused, Err(StoreError::Refused(m)) if m.contains("D.p")),
+            "{refused:?}"
+        );
+        assert_eq!(s.cfg(), 1);
+        s.audit().unwrap();
+    }
+    // Only the queue of D is still too large. Removing it is allowed on request.
+    if let Change::Reconnect { graph, .. } = &mut rewire {
+        graph.hubs.get_mut("H").unwrap().to = vec!["C.p".into()];
+    }
+    let result = s.control(None, &rewire, json!({})).unwrap();
+    assert_eq!(result.result["discarded"], 2);
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(s.limits(), &limits);
+    assert_eq!(consume(&mut s, "C", "p").message, message(2));
+    s.audit().unwrap();
 }
 
 #[test]
@@ -304,4 +571,170 @@ fn a_file_of_the_first_version_is_upgraded() {
     s.audit().unwrap();
     assert_eq!(s.history(None).unwrap().len(), 1);
     assert_eq!(s.levels().unwrap().outputs["A.x"].items, 1);
+}
+
+#[test]
+fn discarding_an_unpublished_message_expires_its_receipt_after_reopening() {
+    use dolly_store::MessageStatus;
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let kept = offer(&mut s, "A", "y", 1).unwrap().staged.unwrap();
+    let lost = offer(&mut s, "A", "x", 2).unwrap().staged.unwrap();
+    let (_, mut replacement) = change(&s, |g| g["hubs"]["H"]["from"] = json!(["B.x"]));
+    assert!(s.control(None, &replacement, json!({})).is_err());
+    assert_eq!(s.status("A", &lost).unwrap(), MessageStatus::Queued);
+    if let Change::Reconnect { discard, .. } = &mut replacement {
+        *discard = true;
+    }
+    s.control(None, &replacement, json!({})).unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(s.status("A", &kept).unwrap(), MessageStatus::Queued);
+    assert_eq!(s.status("B", &lost).unwrap(), MessageStatus::Unknown);
+    assert_eq!(s.status("A", &lost).unwrap(), MessageStatus::Expired);
+    let next = offer(&mut s, "A", "y", 3).unwrap().staged.unwrap();
+    settle(&mut s);
+    assert_eq!(s.status("A", &next).unwrap(), MessageStatus::Published);
+}
+
+#[test]
+fn smaller_byte_limits_apply_to_the_remaining_output_hub_and_input_queues() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let limits = Limits { queue_bytes: 1, hub_bytes: 1, ..small() };
+    let smaller = Change::Configure { base: 1, configuration: json!({}), limits: limits.clone() };
+    let check = |s: &mut Store, place: &str| {
+        let preview = s.obstacles_with_limits(&fixture(), &limits).unwrap();
+        assert!(preview.iter().any(|m| m.contains(place)), "{place}: {preview:?}");
+        assert!(matches!(s.control(None, &smaller, json!({})), Err(StoreError::Refused(_))));
+        assert_eq!(s.cfg(), 1);
+    };
+    offer(&mut s, "A", "x", 1).unwrap();
+    offer(&mut s, "A", "x", 2).unwrap();
+    check(&mut s, "A.x");
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    check(&mut s, "H");
+    settle(&mut s);
+    consume(&mut s, "C", "p");
+    check(&mut s, "D.p");
+    consume(&mut s, "D", "p");
+    // One message is always allowed, even when it is larger than the limit.
+    s.control(None, &smaller, json!({})).unwrap();
+    s.audit().unwrap();
+}
+
+#[test]
+fn new_byte_limits_apply_while_processes_stop_and_release_on_cancel() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let limits = Limits { queue_bytes: 1, hub_bytes: 1, ..small() };
+    assert!(s.prepare_change(&fixture(), &limits, false).unwrap().is_empty());
+    offer(&mut s, "A", "x", 1).unwrap();
+    assert_eq!(code(offer(&mut s, "A", "x", 2)), ErrorCode::WouldBlock);
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    offer(&mut s, "A", "x", 2).unwrap();
+    assert_eq!(step(&mut s, "A"), "idle");
+    settle(&mut s);
+    assert_eq!(s.levels().unwrap().hubs["H"].items, 1);
+    s.unseal();
+    settle(&mut s);
+    assert_eq!(s.levels().unwrap().hubs["H"].items, 0);
+}
+
+#[test]
+fn an_input_keeps_its_only_waiting_head_when_another_source_is_added() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "y", 1).unwrap();
+    settle(&mut s);
+    let first = s.head("C", "q").unwrap().unwrap();
+    s.remember_head("C", "q", &first.token).unwrap();
+    let (_, add) = change(&s, |g| {
+        g["hubs"]["Earlier"] = json!({"from":["A.x"],"to":["C.q"],"capacity":2});
+    });
+    s.control(None, &add, json!({})).unwrap();
+    offer(&mut s, "A", "x", 2).unwrap();
+    settle(&mut s);
+    drop(s);
+
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(s.head("C", "q").unwrap().unwrap().message, message(2));
+    let saved = s.peeked_head("C", "q").unwrap().expect("the first message was already shown");
+    assert_eq!(saved.token, first.token);
+    let take = Commit { take: Some(first.token.clone()), ..next(&s, "C") };
+    s.commit("C", &take).unwrap();
+    assert!(s.peeked_head("C", "q").unwrap().is_none());
+    assert_eq!(consume(&mut s, "C", "q").message, message(2));
+    s.audit().unwrap();
+}
+
+#[test]
+fn a_new_reader_cannot_receive_messages_already_in_the_outbox() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    let (graph, mut add) = change(&s, |g| {
+        g["ports"]["E"] = json!({"in":["p"], "out":[]});
+        g["hubs"]["H"]["to"] = json!(["C.p", "D.p", "E.p"]);
+    });
+    let attempt = s.control(None, &add, json!({}));
+    if attempt.is_ok() {
+        settle(&mut s);
+        assert!(
+            s.head("E", "p").unwrap().is_none(),
+            "the new reader got a message sent before it was connected"
+        );
+    }
+    assert!(matches!(attempt, Err(StoreError::Refused(_))));
+    assert!(s.obstacles(&graph).unwrap().iter().any(|m| m.contains("A.x")));
+    if let Change::Reconnect { discard, .. } = &mut add {
+        *discard = true;
+    }
+    // Discard cannot take the waiting message away from the original readers.
+    assert!(matches!(s.control(None, &add, json!({})), Err(StoreError::Refused(_))));
+    assert_eq!(s.cfg(), 1);
+    assert!(!s.drain(&graph).unwrap().is_empty());
+    assert_eq!(code(offer(&mut s, "A", "x", 2)), ErrorCode::WouldBlock);
+    assert_eq!(code(offer(&mut s, "B", "x", 3)), ErrorCode::WouldBlock);
+    offer(&mut s, "A", "y", 4).unwrap();
+    settle(&mut s);
+    assert!(s.drain(&graph).unwrap().is_empty());
+    assert_eq!(code(offer(&mut s, "B", "x", 5)), ErrorCode::WouldBlock);
+    let done = s.control(None, &add, json!({})).unwrap();
+    assert_eq!(done.result["discarded"], 0);
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    s.start_generation("E").unwrap();
+    assert!(s.head("E", "p").unwrap().is_none());
+    for reader in ["C", "D"] {
+        assert_eq!(consume(&mut s, reader, "p").message, message(1));
+    }
+    offer(&mut s, "B", "x", 6).unwrap();
+    settle(&mut s);
+    assert_eq!(consume(&mut s, "E", "p").message, message(6));
+    s.audit().unwrap();
+}
+
+#[test]
+fn replacing_every_reader_with_discard_does_not_replay_the_outbox() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let receipt = offer(&mut s, "A", "x", 1).unwrap().staged.unwrap();
+    offer(&mut s, "A", "x", 2).unwrap();
+    let (_, mut replace) = change(&s, |g| {
+        g["ports"]["E"] = json!({"in":["p"], "out":[]});
+        g["hubs"]["H"]["to"] = json!(["E.p"]);
+    });
+    assert!(matches!(s.control(None, &replace, json!({})), Err(StoreError::Refused(_))));
+    if let Change::Reconnect { discard, limits, .. } = &mut replace {
+        limits.queue_items = 1;
+        *discard = true;
+    }
+    let result = s.control(None, &replace, json!({})).unwrap();
+    assert_eq!(result.result["discarded"], 4, "two messages for each of two removed readers");
+    settle(&mut s);
+    assert!(s.head("E", "p").unwrap().is_none());
+    assert_eq!(s.status("A", &receipt).unwrap(), dolly_store::MessageStatus::Expired);
+    s.audit().unwrap();
 }

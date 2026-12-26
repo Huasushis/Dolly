@@ -18,6 +18,8 @@ assert.deepEqual([meter, tally, second], ["Meter", "Tally", "Tally2"]);
 const out = { side: "out", address: "Meter.v" };
 const input = (name) => ({ side: "in", address: `${name}.x` });
 
+const initial = arrange(draft);
+assert.ok(initial.Meter[0] + BOX.width < initial.Tally[0], "ports face each other before connecting");
 const hub = draft.connect(input(tally), out);
 assert.deepEqual(draft.template.hubs[hub], { from: ["Meter.v"], to: ["Tally.x"], capacity: 16 });
 assert.equal(draft.connect(out, input(tally)), hub, "connecting twice changes nothing");
@@ -46,6 +48,12 @@ const before = JSON.stringify(draft.template);
 assert.throws(() => draft.change((d) => { d.label = "half"; throw new Error("no"); }));
 assert.equal(JSON.stringify(draft.template), before);
 
+// Removing A must not delete the budget of a different module named A-B.
+const separate = new Draft({ modules: { A: { package: "meter" }, "A-B": { package: "tally" } },
+  feedback: [{ members: ["A-B"], budget: 7 }] }, given.packages);
+separate.remove("A");
+assert.deepEqual(separate.template.feedback, [{ members: ["A-B"], budget: 7 }]);
+
 // ----- releases -----
 
 const two = [{ ...given.packages.find((p) => p.name === "meter"), release: "1.10.0" },
@@ -58,6 +66,13 @@ assert.equal(releases.isChanged, false);
 // ----- components and places -----
 
 const copies = new Draft(given.template, given.packages);
+const versions = new Draft(given.template, two, {
+  "A-Meter": { package: "meter", release: "1.9.0" },
+  "B-Meter": { package: "meter", release: "1.9.0" },
+});
+assert.equal(versions.pinned().components.counter.modules.Meter.release, "1.9.0");
+versions.kept["B-Meter"].release = "1.10.0";
+assert.equal(versions.pinned().components.counter.modules.Meter.release, undefined);
 const boxes = Object.fromEntries(copies.boxes().map((b) => [b.name, b]));
 assert.deepEqual(boxes.A.members, ["A-Meter", "A-Sum"]);
 assert.deepEqual([boxes.A.in, boxes.A.out], [[], ["values"]]);

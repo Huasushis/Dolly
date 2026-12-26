@@ -103,13 +103,16 @@ The inner object always has the same parts:
 | Part | Meaning |
 |---|---|
 | `instance` | Name or identity of the instance |
-| `op` | Only for changes, and then required: an identifier you choose. The same request with the same identifier acts once, and is answered with the stored result |
+| `op` | Only for changes, and then required: an identifier you choose. The manager answers repeated requests with the saved result while it is retained. See [retention and retries](instances.md#repeating-a-command-safely) |
 | `seq` | Only for changes: refuse if the instance is not in the state with this number any more |
 | `args` | The fields listed below |
 
 A change is answered with `op`, `by`, `state`, `result` and `request`. `state` is `applied`,
-`rejected`, `unknown`, or for `start`, `stop` and `restart` also `applying`, `blocked` and
-`superseded`, if another command followed. Look it up again with `operation`.
+`rejected` or `unknown`. Starting, stopping and restarting an instance can also report
+`applying`, `blocked` or `superseded` if another command followed. Restarting a module
+can report `blocked` with the reason no replacement started. Look up the saved result
+with `operation`. See [pausing exchanges](instances.md#pausing-exchanges) and
+[module generations](instances.md#when-a-module-fails) for the receipt fields.
 
 Three **rights** exist, each including those before: `look`, `operate` and `own`. The
 socket belongs to your user and has all of them. A session of the web console has

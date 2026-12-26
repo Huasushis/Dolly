@@ -6,7 +6,7 @@ import { BYTES, Module } from "./dolly-module.mjs";
 
 const json = ["text", "json"];
 const module = new Module({
-  inputs: { echo: json, hold: json, release: json, slow: json, later: json, kinds: json,
+  inputs: { echo: json, echoed: json, hold: json, release: json, slow: json, later: json, kinds: json,
     store: [...json, BYTES] },
   outputs: {
     echoed: json, held: json, done: json, rung: json, seen: [...json, "image/png"], extra: json,
@@ -27,12 +27,14 @@ module.onStop((step) => {
   step.state.stops++;
 });
 
-module.onMessage("echo", { sends: "echoed" }, (step) => {
+function echo(step) {
   console.log("a line that must not damage the protocol");
   process.stdout.write("neither must this\n");
   step.state.echoes++;
   step.send("echoed", { v: step.message.data.v, n: step.state.echoes });
-});
+}
+module.onMessage("echo", { sends: "echoed" }, echo);
+module.onMessage("echoed", { sends: "echoed" }, echo);
 
 module.onMessage("hold", { sends: "held" }, (step) => {
   if (step.state.released === 0) return step.keep();

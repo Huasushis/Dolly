@@ -19,7 +19,7 @@ VALUES = [None, 0, -7, 1.5, "", "text", [], [1, [2]], {}, {"b": 1, "a": {"é": N
 
 
 def heads(d, module, port):
-    """Subscriptions with a waiting message, starting after the last consumed one."""
+    """Candidates before a client sees a message. Session tests cover repeated peek."""
     address = f"{module}.{port}"
     hubs = sorted(h for h, z in d.g["hubs"].items() if address in z["to"])
     last = (d.one("select h from consumed where port=?", address) or [""])[0]
@@ -128,11 +128,13 @@ def history(rng, folder, number, calls, expected):
         elif kind < .98:
             record({"do": "start", "m": m}, d.restart(m))
         else:
+            before = {name: d.meta(name) for name in names}
             d.close()
             d = Ledger(path, g, items)
-            with d.db:
-                d.sql("update m set turn=''")  # not stored by the store
             d.sql("pragma synchronous=off")
+            # An adapter used to erase the reference's last move here.
+            assert d.db.total_changes == 0, "reopening wrote to the reference database"
+            assert before == {name: d.meta(name) for name in names}, "reference state changed on reopen"
             record({"do": "reopen"}, "ok")
     d.audit()
     d.close()

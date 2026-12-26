@@ -249,6 +249,18 @@ pub struct Status {
     pub reference: String,
 }
 
+/// What the host can still confirm about a message sent by this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Queued,
+    Published,
+    /// The host no longer knows whether the message was published.
+    Expired,
+    /// Not a message this module sent.
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Wake {

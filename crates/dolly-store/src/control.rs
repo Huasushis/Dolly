@@ -123,6 +123,40 @@ impl Store {
         Ok(Some((read(row.get(0)?)?, read(row.get(1)?)?)))
     }
 
+    /// Replace an acceptance with the observed result. A delayed observation
+    /// must never overwrite a finished operation or a reused identifier.
+    pub fn finish_operation(
+        &mut self,
+        operation: &Operation,
+        accepted: &Value,
+        result: &Value,
+    ) -> Result<()> {
+        if accepted["pending"] != true || result["pending"] == true {
+            return refuse("only a pending operation can be completed");
+        }
+        let sql = "UPDATE operation SET result = ?4
+                   WHERE id = ?1 AND request = ?2 AND result = ?3";
+        let parameters = (
+            &operation.id,
+            dolly_json::canonical(&operation.request),
+            dolly_json::canonical(accepted),
+            dolly_json::canonical(result),
+        );
+        self.transact(Flush::Now, |w, _| {
+            if w.run(sql, parameters)? == 1 {
+                Ok(())
+            } else {
+                refuse("the accepted operation is no longer current")
+            }
+        })
+    }
+
+    /// Which modules are allowed to exchange messages, even when they have
+    /// nothing to send or receive at the moment.
+    pub fn unpaused(&self) -> impl Iterator<Item = &str> {
+        self.mirror.modules.iter().filter(|(_, m)| !m.paused).map(|(n, _)| n.as_str())
+    }
+
     /// Carries out a change and stores its result in the same transaction.
     pub fn control(
         &mut self,
@@ -177,34 +211,41 @@ impl Store {
             }
             Change::Configure { base, configuration, limits } => {
                 self.check_base(*base, limits)?;
-                self.transact(Flush::Now, |w, _| {
-                    write_configuration(w, base + 1, configuration, limits)?;
-                    record(w, operation, &result)
+                self.check_queues(&self.plan, limits)?;
+                self.with_limits(limits, |store| {
+                    store.transact(Flush::Now, |w, _| {
+                        write_configuration(w, base + 1, configuration, limits)?;
+                        record(w, operation, &result)
+                    })
                 })?;
                 self.cfg = base + 1;
                 self.configuration = configuration.clone();
-                self.limits = limits.clone();
+                self.unseal();
             }
             Change::Reconnect { base, configuration, limits, graph, identities, discard } => {
                 self.check_base(*base, limits)?;
+                let plan = compile(graph)?;
+                self.check_queues(&plan, limits)?;
                 let mut result = result;
                 if *discard {
-                    let left = self.left_over(&compile(graph)?);
-                    result["discarded"] = left.iter().map(|(_, n)| n).sum::<u64>().into();
+                    let left = self.left_over(graph, &plan);
+                    result["discarded"] =
+                        left.into_iter().filter_map(|(_, n)| n).sum::<u64>().into();
                 }
-                self.reconnect(graph, identities, *discard, |w| {
-                    write_configuration(w, base + 1, configuration, limits)?;
-                    record(w, operation, &result)
+                self.with_limits(limits, |store| {
+                    store.reconnect(graph, plan, identities, *discard, |w| {
+                        write_configuration(w, base + 1, configuration, limits)?;
+                        record(w, operation, &result)
+                    })
                 })?;
                 self.cfg = base + 1;
                 self.configuration = configuration.clone();
-                self.limits = limits.clone();
                 return Ok(Outcome { result, repeated: false });
             }
             Change::Request { module, action, values, within } => {
                 self.check_request(module, values)?;
                 let number = self.next_action()?;
-                let expires = within.map(|s| wall_clock() + s);
+                let expires = within.map(crate::action::expiry).transpose()?;
                 let (name, values) = (action.clone(), values.clone());
                 let request = Requested { number, name, values, expires };
                 let mut result = result;
@@ -227,16 +268,120 @@ impl Store {
         limits.validate().map_err(StoreError::Refused)
     }
 
+    /// SQLite sets the page limit on the connection, outside the transaction.
+    /// Restore it explicitly if the change fails.
+    fn with_limits(
+        &mut self,
+        limits: &Limits,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let resize = self.limits.store_bytes != limits.store_bytes;
+        if resize {
+            load::set_page_limit(&self.db, limits.store_bytes)?;
+        }
+        if let Err(error) = change(self) {
+            if resize {
+                load::set_page_limit(&self.db, self.limits.store_bytes)?;
+            }
+            return Err(error);
+        }
+        self.limits = limits.clone();
+        Ok(())
+    }
+
+    // An outbox can stay only on its original route, with at least one
+    // original reader. Use the same rule for checking limits and committing.
+    fn keeps_outbox(&self, plan: &Plan, port: &str) -> bool {
+        let Some(route) = self.plan.routes.get(port) else { return false };
+        plan.routes.get(port) == Some(route)
+            && route.iter().any(|hub| {
+                self.graph.hubs[hub]
+                    .to
+                    .iter()
+                    .any(|reader| plan.sources.get(reader).is_some_and(|hubs| hubs.contains(hub)))
+            })
+    }
+
+    /// The new limits must fit the queues that survive the change.
+    fn check_queues(&self, plan: &Plan, limits: &Limits) -> Result<()> {
+        let reasons = self.queue_obstacles(plan, limits);
+        if reasons.is_empty() { Ok(()) } else { refuse(reasons.join("; ")) }
+    }
+
+    pub(super) fn queue_obstacles(&self, plan: &Plan, limits: &Limits) -> Vec<String> {
+        let mut reasons = Vec::new();
+        // Any single message may occupy an otherwise empty queue.
+        let too_large = |items: u64, bytes: u64| {
+            items > limits.queue_items || (items > 1 && bytes > limits.queue_bytes)
+        };
+        for (port, output) in &self.mirror.outputs {
+            if too_large(output.queue.len() as u64, output.bytes) && self.keeps_outbox(plan, port) {
+                reasons.push(format!("{port} exceeds the queue limit"));
+            }
+        }
+        for (port, sources) in &self.mirror.subscriptions {
+            for (hub, reader) in sources {
+                if too_large(reader.items(), reader.bytes)
+                    && plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub))
+                {
+                    reasons.push(format!("{port} exceeds the queue limit for messages from {hub}"));
+                }
+            }
+        }
+        // A removed reader no longer holds messages on the hub. New readers
+        // begin at the current end, so only retained subscriptions count.
+        for (name, state) in &self.mirror.hubs {
+            let received = self.graph.hubs[name]
+                .to
+                .iter()
+                .filter(|port| plan.sources.get(*port).is_some_and(|hubs| hubs.contains(name)))
+                .map(|port| self.mirror.subscriptions[port][name].received)
+                .min()
+                .unwrap_or(state.head);
+            if state.head - received > 1 {
+                let bytes: u64 = state
+                    .items
+                    .iter()
+                    .skip((received - state.base) as usize)
+                    .map(|i| i.bytes)
+                    .sum();
+                if bytes > limits.hub_bytes {
+                    reasons.push(format!("hub {name} exceeds the byte limit"));
+                }
+            }
+        }
+        reasons
+    }
+
     /// Names everything that still holds messages and would be affected by
     /// switching to `graph`. The switch is possible when the list is empty.
     pub fn obstacles(&self, graph: &Graph) -> Result<Vec<String>> {
-        let left = self.left_over(&compile(graph)?);
-        Ok(left.into_iter().map(|(text, _)| text).chain(self.too_full(graph)).collect())
+        self.obstacles_with_limits(graph, &self.limits)
     }
 
-    /// Messages that have no place in other connections, with their number. A
-    /// message counts once for every reader.
-    fn left_over(&self, plan: &Plan) -> Vec<(String, u64)> {
+    /// Also include queues too large for a proposed change of limits.
+    pub fn obstacles_with_limits(&self, graph: &Graph, limits: &Limits) -> Result<Vec<String>> {
+        let plan = compile(graph)?;
+        let (mut reasons, _) = self.remaining(graph, &plan, false);
+        reasons.extend(self.queue_obstacles(&plan, limits));
+        Ok(reasons)
+    }
+
+    fn gains_reader(&self, graph: &Graph, name: &str) -> bool {
+        graph.hubs.get(name).is_some_and(|hub| {
+            hub.to.iter().any(|port| {
+                !self
+                    .mirror
+                    .subscriptions
+                    .get(port)
+                    .is_some_and(|sources| sources.contains_key(name))
+            })
+        })
+    }
+
+    /// Messages affected by rewiring, with the count lost on explicit discard.
+    /// No count means that a reader staying on the hub still needs the message.
+    fn left_over(&self, graph: &Graph, plan: &Plan) -> Vec<(String, Option<u64>)> {
         let mut found = Vec::new();
         let keeps = |port: &String, hub: &String| {
             plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub))
@@ -246,43 +391,111 @@ impl Store {
             let route = self.plan.routes.get(port);
             // They were sent while these readers were connected, so it does not
             // matter that they are not on the hub yet.
-            let losing = route.into_iter().flatten().map(|hub| {
-                self.graph.hubs[hub].to.iter().filter(|reader| !keeps(reader, hub)).count() as u64
-            });
-            let losing: u64 = losing.sum();
+            let mut losing = 0;
+            let mut staying = false;
+            let mut gaining = false;
+            for hub in route.into_iter().flatten() {
+                gaining |= self.gains_reader(graph, hub);
+                for reader in &self.graph.hubs[hub].to {
+                    if keeps(reader, hub) {
+                        staying = true;
+                    } else {
+                        losing += 1;
+                    }
+                }
+            }
             let moved = plan.routes.get(port) != route;
-            if moved || losing > 0 {
+            if !moved && gaining && staying {
+                // Publishing after the switch would also deliver old data to
+                // the new subscriber, even though the hub name did not change.
+                found.push((
+                    format!("{port} must publish {number} messages before adding readers"),
+                    None,
+                ));
+            } else if moved || losing > 0 {
                 let lost = if moved { number } else { number * losing };
-                found.push((format!("{port} has {number} unpublished messages"), lost));
+                found.push((format!("{port} has {number} unpublished messages"), Some(lost)));
             }
         }
         for (port, sources) in &self.mirror.subscriptions {
             for (hub, s) in sources {
                 let left = self.mirror.hubs[hub].head - s.consumed;
                 if !keeps(port, hub) && left > 0 {
-                    found.push((format!("{port} has {left} unread messages from {hub}"), left));
+                    found.push((
+                        format!("{port} has {left} unread messages from {hub}"),
+                        Some(left),
+                    ));
                 }
             }
         }
         found
     }
 
-    /// Hubs that hold more than they may in `graph`. Discarding would not help:
-    /// which messages would that be?
-    fn too_full(&self, graph: &Graph) -> Vec<String> {
-        let mut found = Vec::new();
-        for (name, hub) in graph.hubs.iter().filter(|(n, _)| self.graph.hubs.contains_key(*n)) {
-            let waiting = self.mirror.waiting(&self.graph, name).items;
-            if waiting > hub.capacity {
-                found.push(format!("{name} holds {waiting} messages, more than the new capacity"));
+    /// What prevents the change, and which readers must keep working to allow it.
+    fn remaining(
+        &self,
+        graph: &Graph,
+        plan: &Plan,
+        discard: bool,
+    ) -> (Vec<String>, BTreeSet<String>) {
+        let mut reasons = Vec::new();
+        let mut busy = BTreeSet::new();
+        for (text, lost) in self.left_over(graph, plan) {
+            if !discard || lost.is_none() {
+                reasons.push(text);
             }
         }
-        found
+        if !discard {
+            for (name, port) in self.lost_readers(graph) {
+                if self.mirror.hubs[name].head > self.mirror.subscriptions[port][name].consumed {
+                    busy.insert(split_address(port).0.to_string());
+                }
+            }
+        }
+        let removing = self.mirror.modules.keys().any(|m| !graph.ports.contains_key(m));
+        for (name, hub) in &graph.hubs {
+            let Some(state) = self.mirror.hubs.get(name) else { continue };
+            // A publication needs its sender's identity until the last reader
+            // consumes it. Discard never skips messages for a reader that stays.
+            let mut last = None;
+            if removing {
+                last = state
+                    .items
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, item)| !graph.ports.contains_key(item.module.as_ref()));
+            }
+            for port in &hub.to {
+                let Some(reader) = self.mirror.subscriptions.get(port).and_then(|s| s.get(name))
+                else {
+                    continue;
+                };
+                let waiting = state.head - reader.received;
+                if let Some((offset, item)) = last
+                    && reader.consumed < state.base + offset as u64 + 1
+                {
+                    reasons.push(format!(
+                        "{port} must consume the messages from {} on {name} before the sender is removed",
+                        item.module
+                    ));
+                } else if waiting > hub.capacity {
+                    reasons.push(format!(
+                        "{port} has {waiting} messages waiting on {name}, more than the new capacity"
+                    ));
+                } else {
+                    continue;
+                }
+                busy.insert(split_address(port).0.to_string());
+            }
+        }
+        (reasons, busy)
     }
 
     fn reconnect(
         &mut self,
         graph: &Graph,
+        new_plan: Plan,
         identities: &BTreeMap<String, String>,
         discard: bool,
         also: impl FnOnce(&Writer) -> Result<()>,
@@ -301,18 +514,29 @@ impl Store {
                 return refuse(format!("module {name} cannot change its identity"));
             }
         }
-        let obstacles = if discard { self.too_full(graph) } else { self.obstacles(graph)? };
+        let (obstacles, _) = self.remaining(graph, &new_plan, discard);
         if !obstacles.is_empty() {
             return refuse(format!("messages must be consumed first: {}", obstacles.join("; ")));
         }
-        let new_plan = compile(graph)?;
         let old_graph = self.graph.clone();
-        let old_routes = self.plan.routes.clone();
+        let discard_outputs: BTreeSet<_> = self
+            .mirror
+            .outputs
+            .iter()
+            .filter(|(port, output)| {
+                !output.queue.is_empty() && !self.keeps_outbox(&new_plan, port)
+            })
+            .map(|(port, _)| port.clone())
+            .collect();
         let old_loops: BTreeSet<_> =
             self.plan.loops.iter().map(|l| (l.members.clone(), l.budget)).collect();
-        self.transact(Flush::Now, |w, mirror| {
+        let updated = self.transact(Flush::Now, |w, mirror| {
             for name in old_graph.ports.keys().filter(|n| !graph.ports.contains_key(*n)) {
                 w.one("DELETE FROM module WHERE name = ?1", [name])?;
+                w.run(
+                    "DELETE FROM meta WHERE key IN ('last_move/' || ?1, 'expired_through/' || ?1)",
+                    [name],
+                )?;
                 w.run("DELETE FROM holder WHERE module = ?1", [name])?;
                 w.run(
                     "UPDATE action SET state = 'cancelled', finished = ?2
@@ -322,7 +546,20 @@ impl Store {
             }
             // Only if something is discarded. Otherwise these are empty.
             for (port, output) in &mirror.outputs {
-                if !output.queue.is_empty() && new_plan.routes.get(port) != old_routes.get(port) {
+                if let Some((last, _)) = output.queue.back()
+                    && discard_outputs.contains(port)
+                {
+                    // An absent outbox entry no longer proves publication.
+                    // Bound the history to one expiry position per sender.
+                    let module = split_address(port).0;
+                    if identities.contains_key(module) {
+                        w.run(
+                            "INSERT INTO meta VALUES ('expired_through/' || ?1, ?2)
+                               ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                               WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+                            (module, last.to_string()),
+                        )?;
+                    }
                     w.run("DELETE FROM outbox WHERE port = ?1", [port])?;
                 }
             }
@@ -340,16 +577,35 @@ impl Store {
                 if kept.is_none() {
                     // Only something left if it is discarded.
                     w.run("DELETE FROM delivery WHERE hub = ?1", [name])?;
+                    // Tokens name a sequence on a hub and input. A later hub
+                    // with the same name must never reuse those positions.
+                    if mirror.hubs[name].head > 0 {
+                        w.one(
+                            "INSERT INTO meta VALUES ('hub_head/' || ?1, ?2)",
+                            (name, mirror.hubs[name].head.to_string()),
+                        )?;
+                    }
                     w.one("DELETE FROM hub WHERE name = ?1", [name])?;
                 }
             }
             for (name, hub) in &graph.hubs {
                 let old = old_graph.hubs.get(name);
-                if old.is_none() {
-                    w.one("INSERT INTO hub VALUES (?1, 0)", [name])?;
-                }
+                let head = match mirror.hubs.get(name) {
+                    Some(state) => state.head as i64,
+                    None => {
+                        let sql = "SELECT coalesce((SELECT value FROM meta
+                                   WHERE key = 'hub_head/' || ?1), '0')";
+                        let saved: String = w.transaction.query_row(sql, [name], |r| r.get(0))?;
+                        let head =
+                            saved.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+                                StoreError::Corrupt(format!("invalid head for {name}"))
+                            })?;
+                        w.one("INSERT INTO hub VALUES (?1, ?2)", (name, head))?;
+                        w.run("DELETE FROM meta WHERE key = 'hub_head/' || ?1", [name])?;
+                        head
+                    }
+                };
                 // A new reader starts after everything published before.
-                let head = mirror.hubs.get(name).map_or(0, |h| h.head) as i64;
                 for port in hub.to.iter().filter(|p| !old.is_some_and(|h| h.to.contains(p))) {
                     let sql = "INSERT INTO subscription VALUES (?1, ?2, ?3, ?3)";
                     w.one(sql, (name, port, head))?;
@@ -358,6 +614,24 @@ impl Store {
             for (port, hub) in &mirror.last_source {
                 if !new_plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub)) {
                     w.one("DELETE FROM last_source WHERE port = ?1", [port])?;
+                }
+            }
+            for (port, hub) in &mirror.peeked_source {
+                if !new_plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub)) {
+                    w.one("DELETE FROM meta WHERE key = 'peeked_source/' || ?1", [port])?;
+                }
+            }
+            // With a single source the head was unambiguous, so a client
+            // could already have seen it without a separate database write.
+            // Keep that head when an additional source first becomes eligible.
+            for (port, sources) in &mirror.subscriptions {
+                if sources.len() == 1
+                    && !mirror.peeked_source.contains_key(port)
+                    && let Some((hub, source)) = sources.first_key_value()
+                    && source.items() > 0
+                    && new_plan.sources.get(port).is_some_and(|h| h.len() > 1 && h.contains(hub))
+                {
+                    w.one("INSERT INTO meta VALUES ('peeked_source/' || ?1, ?2)", (port, hub))?;
                 }
             }
             for (members, budget) in &old_loops {
@@ -401,15 +675,17 @@ impl Store {
             }
             let text = serde_json::to_string(graph).expect("a graph serializes");
             w.one("UPDATE meta SET value = ?1 WHERE key = 'graph'", [text])?;
-            also(w)
+            also(w)?;
+            // A failed reload must roll back the change as well. Otherwise
+            // the running instance keeps the old view of a new database.
+            load::mirror(&w.transaction, graph, &new_plan)
         })?;
-        self.mirror = load::mirror(&self.db, graph, &new_plan)?;
+        self.mirror = updated;
         self.moves = exchange::moves(graph);
         self.graph = graph.clone();
         self.plan = new_plan;
-        self.last_move.clear();
         self.arrivals.clear();
-        self.sealed.clear();
+        self.unseal();
         Ok(())
     }
 
@@ -421,16 +697,35 @@ impl Store {
     /// A module that still has to consume such messages may keep sending the
     /// results, unless it is part of a circle of such modules.
     pub fn drain(&mut self, graph: &Graph) -> Result<Vec<String>> {
-        let mut busy: BTreeSet<&str> = BTreeSet::new();
-        for (name, port) in self.lost_readers(graph) {
-            if self.mirror.hubs[name].head > self.mirror.subscriptions[port][name].consumed {
-                busy.insert(split_address(port).0);
-            }
+        self.prepare_change(graph, &self.limits.clone(), false)
+    }
+
+    /// Check queues before suspending processes. While they exit, prevent
+    /// new messages from invalidating the check, even with discard enabled.
+    pub fn prepare_change(
+        &mut self,
+        graph: &Graph,
+        limits: &Limits,
+        discard: bool,
+    ) -> Result<Vec<String>> {
+        let plan = compile(graph)?;
+        let (obstacles, busy) = self.remaining(graph, &plan, discard);
+        if discard && !obstacles.is_empty() {
+            return refuse(format!("messages must be consumed first: {}", obstacles.join("; ")));
         }
         let mut sealed = self.changed_outputs(graph)?;
         sealed.retain(|port| !busy.contains(split_address(port).0));
+        if obstacles.is_empty() {
+            self.check_queues(&plan, limits)?;
+            self.pending_queue_limits = Some(Limits {
+                queue_items: limits.queue_items.min(self.limits.queue_items),
+                queue_bytes: limits.queue_bytes.min(self.limits.queue_bytes),
+                hub_bytes: limits.hub_bytes.min(self.limits.hub_bytes),
+                store_bytes: self.limits.store_bytes,
+            });
+        }
         self.sealed = sealed;
-        self.obstacles(graph)
+        Ok(obstacles)
     }
 
     /// Pairs of a hub and an input that reads from it now, but not in `graph`.
@@ -452,7 +747,7 @@ impl Store {
         let losing: BTreeSet<&str> = self.lost_readers(graph).map(|(hub, _)| hub).collect();
         for (name, hub) in &self.graph.hubs {
             let smaller = graph.hubs.get(name).is_some_and(|h| h.capacity < hub.capacity);
-            if smaller || losing.contains(name.as_str()) {
+            if smaller || losing.contains(name.as_str()) || self.gains_reader(graph, name) {
                 found.extend(hub.from.iter().cloned());
             }
         }
@@ -462,6 +757,7 @@ impl Store {
     /// Gives up a change that [`drain`](Self::drain) prepared.
     pub fn unseal(&mut self) {
         self.sealed.clear();
+        self.pending_queue_limits = None;
     }
 }
 

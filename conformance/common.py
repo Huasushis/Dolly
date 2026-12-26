@@ -1,8 +1,10 @@
 """Shared helpers for the comparison scripts."""
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,8 +55,10 @@ def random_graph(rng):
     for h in hubs.values():
         for u in h["from"]:
             edges[u.split(".")[0]].update(v.split(".")[0] for v in h["to"])
+    # The model returns a set. Its iteration order depends on the Python
+    # process, so sort before assigning budgets or removing a permission.
     g["feedback"] = [{"members": list(c), "budget": rng.randint(1, 9)}
-                     for c in model.components(edges)]
+                     for c in sorted(model.components(edges))]
     if rng.random() < .15 and g["feedback"]:
         g["feedback"].pop()
     if rng.random() < .1:
@@ -68,3 +72,23 @@ def report(kind, name, output):
     if os.environ.get("GITHUB_ACTIONS"):
         text = output[-3000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
         print(f"::{kind} title={name}::{text}", flush=True)
+
+
+@contextlib.contextmanager
+def service_directory():
+    """Unix sockets have to live under dolly-services. Remove only what we created."""
+    parent = Path(f"/run/user/{os.getuid()}/dolly-services")
+    try:
+        parent.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        if parent.is_symlink() or not parent.is_dir():
+            raise
+        created = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="check-", dir=parent) as directory:
+            yield Path(directory)
+    finally:
+        if created:
+            with contextlib.suppress(OSError):
+                parent.rmdir()

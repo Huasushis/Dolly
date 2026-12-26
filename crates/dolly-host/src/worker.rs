@@ -21,7 +21,7 @@ use dolly_config::{Deployment, Library};
 use dolly_store::{Change, Operation, Store, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +100,46 @@ struct ControlRequest {
     reply: oneshot::Sender<std::result::Result<Value, Refusal>>,
 }
 
+struct ProcessChange {
+    operation: Operation,
+    accepted: Value,
+    generation: u64,
+    restart: bool,
+    reply: Option<oneshot::Sender<std::result::Result<Value, Refusal>>>,
+}
+
+impl ProcessChange {
+    /// Only the supervisor knows whether it received the directive before
+    /// another event (such as a crash) replaced the target process.
+    fn observed(&self, status: ModuleStatus) -> Option<Value> {
+        if !status.directive_received {
+            return None;
+        }
+        let mut result = json!({
+            "module": self.accepted["module"], "previousGen": self.generation,
+            "epoch": self.accepted["epoch"], "phase": status.phase,
+        });
+        match (self.restart, status.phase) {
+            (false, Phase::Quarantined) => {
+                result["gen"] = self.generation.into();
+                result["reason"] = "quarantined by an operator".into();
+            }
+            (true, Phase::Asleep) => result["reason"] = "waiting for input".into(),
+            (true, Phase::Quarantined) => {
+                result["reason"] = status.last_error.unwrap_or_else(|| "quarantined".into()).into();
+            }
+            (true, Phase::Starting | Phase::Ready | Phase::Finished)
+                if status.generation > self.generation
+                    && (status.pid.is_some() || status.phase == Phase::Finished) =>
+            {
+                result["gen"] = status.generation.into();
+            }
+            _ => return None,
+        }
+        Some(result)
+    }
+}
+
 struct Worker {
     instance: Instance,
     library: Library,
@@ -119,6 +159,7 @@ struct Worker {
     /// The supervisors.
     tasks: JoinSet<()>,
     reconfiguration: Option<Reconfiguration>,
+    process_changes: BTreeMap<String, ProcessChange>,
     /// Final results are waited for by whoever asked for the stop.
     stopping: Option<StopReason>,
 }
@@ -148,14 +189,19 @@ pub async fn run(
     }
     let plan = check_plan(&configuration, &store, &library)?;
     let bindings = options.deployment.bind(&plan, &library)?;
-    let method = Method {
-        confine: if options.unconfined { None } else { Some(confine::check()?) },
-        groups: if options.delegated { Groups::take()? } else { None },
-    };
+    grants::check_services(&bindings, !options.unconfined)?;
+    // The confinement check starts a helper. Keep it in the worker's
+    // subgroup so it cannot delay enabling controllers in the parent.
+    let groups = if options.delegated { Groups::take()? } else { None };
+    let confine = if options.unconfined { None } else { Some(confine::check()?) };
+    let method = Method { confine, groups };
     let protected = [instance.root.as_path(), library.root()];
     let nothing = BTreeMap::new();
     let given = grants::prepare(bindings, &protected, method.groups.as_ref(), &nothing)?;
     // Everything that can be refused was checked. From here on data changes.
+    for member in configuration.members.values() {
+        instance::prepare_cache(&instance.root, &member.mid)?;
+    }
     let listener = client::listen(&client::worker_socket(&instance.root))
         .map_err(|e| crate::HostError(format!("cannot open the control socket: {e}")))?;
     let cfg = store.cfg();
@@ -177,6 +223,7 @@ pub async fn run(
         echo_logs: options.echo_logs,
         tasks: JoinSet::new(),
         reconfiguration: None,
+        process_changes: BTreeMap::new(),
         stopping: None,
     };
     for (name, module) in &configuration.modules {
@@ -188,7 +235,7 @@ pub async fn run(
             connected: connected(&plan.graph, name),
             given: worker.given[name].clone(),
         };
-        worker.supervise(name, assignment)?;
+        worker.supervise(name, assignment);
     }
 
     let (requests, mut inbox) = mpsc::channel::<ControlRequest>(16);
@@ -197,7 +244,14 @@ pub async fn run(
         async move {
             let (reply, answer) = oneshot::channel();
             let gone = || refuse("STOPPING", "the worker is stopping");
+            let process_change = matches!(op.as_str(), "restart-module" | "quarantine-module");
             match requests.send(ControlRequest { op, parameters, reply }).await {
+                // The worker continues observing the command after a timeout
+                // or a lost connection. The caller can ask for its receipt.
+                Ok(()) if process_change => match tokio::time::timeout(STOP_GRACE, answer).await {
+                    Ok(Ok(result)) => result,
+                    _ => refuse("UNKNOWN", "the module change has not been confirmed"),
+                },
                 Ok(()) => answer.await.unwrap_or_else(|_| gone()),
                 Err(_) => gone(),
             }
@@ -214,6 +268,7 @@ pub async fn run(
         tokio::pin!(progress);
         progress.as_mut().enable();
         worker.advance().await;
+        worker.check_process_changes().await;
         if ready.is_some() && worker.has_started() {
             (ready.take().expect("checked"))(&epoch);
         }
@@ -286,6 +341,9 @@ fn check_plan(
 ) -> Result<dolly_config::Plan> {
     let plan =
         configuration.template.compile(library, store.graph().rev, &configuration.modules)?;
+    if &plan.limits != store.limits() {
+        return fail("the stored limits do not match the instance template");
+    }
     if plan.graph != *store.graph() || plan.modules != configuration.modules {
         return fail(
             "the installed packages no longer produce the stored configuration; \
@@ -309,14 +367,12 @@ fn status_of(s: &Supervised) -> ModuleStatus {
 
 impl Worker {
     /// Starts to look after a module that is part of the current configuration.
-    fn supervise(&mut self, name: &str, assigned: Assignment) -> Result<()> {
+    fn supervise(&mut self, name: &str, assigned: Assignment) {
         let mid = self.configuration.members[name].mid.clone();
         let root = &self.instance.root;
         let log = ModuleLog::new(&root.join("state/logs"), name, self.echo_logs);
         let log = Arc::new(log);
         let cache = root.join("state/cache").join(&mid);
-        std::fs::create_dir_all(&cache)
-            .map_err(|e| crate::HostError(format!("{}: {e}", cache.display())))?;
         let on_demand = assigned.is_on_demand();
         let status = Arc::new(Mutex::new(ModuleStatus::new(on_demand)));
         let (directives, inbox) = mpsc::unbounded_channel();
@@ -341,7 +397,6 @@ impl Worker {
         self.tasks.spawn(supervisor.run());
         let supervised = Supervised { status, directives, log, on_demand, seat, reach };
         self.supervised.insert(name.to_string(), supervised);
-        Ok(())
     }
 
     fn has_started(&self) -> bool {
@@ -365,7 +420,7 @@ impl Worker {
     /// looked at twice, because the engine may act while the first look is
     /// going on.
     async fn is_idle(&self) -> bool {
-        if self.reconfiguration.is_some() {
+        if self.reconfiguration.is_some() || !self.process_changes.is_empty() {
             return false;
         }
         let look = || -> Option<Vec<u64>> {
@@ -413,13 +468,50 @@ impl Worker {
     }
 
     async fn answer(&mut self, request: ControlRequest) {
+        let module = request.parameters["args"]["module"].as_str().map(String::from);
         match self.handle(&request.op, request.parameters).await {
             Ok(Some(value)) => drop(request.reply.send(Ok(value))),
-            Ok(None) => {
-                let r = self.reconfiguration.as_mut().expect("nothing else takes longer");
+            Ok(None) if request.op == "configure" => {
+                let r = self.reconfiguration.as_mut().expect("accepted");
                 r.reply = Some(request.reply);
             }
+            Ok(None) => {
+                let name = module.expect("validated module");
+                self.process_changes.get_mut(&name).expect("accepted").reply = Some(request.reply);
+            }
             Err(refusal) => drop(request.reply.send(Err(refusal))),
+        }
+    }
+
+    /// Wait between control requests so other modules, probes and stop
+    /// requests keep making progress during a slow restart.
+    async fn check_process_changes(&mut self) {
+        let mut done = Vec::new();
+        for (name, change) in &self.process_changes {
+            let module = &self.supervised[name];
+            let status = status_of(module);
+            let replaced = !status.directive_received
+                && module.seat.view.borrow().generation != change.generation;
+            let result = change.observed(status);
+            if result.is_some() || module.directives.is_closed() || replaced {
+                done.push((name.clone(), result));
+            }
+        }
+        for (name, result) in done {
+            let change = self.process_changes.remove(&name).expect("still pending");
+            let Some(reply) = change.reply else { continue };
+            let answer = if let Some(result) = result {
+                let saved = self
+                    .on_store(move |e| {
+                        e.store().finish_operation(&change.operation, &change.accepted, &result)?;
+                        Ok(result)
+                    })
+                    .await;
+                saved.or_else(|_| refuse("UNKNOWN", "could not save the observed module change"))
+            } else {
+                refuse("UNKNOWN", "the supervisor could not confirm the module change")
+            };
+            let _ = reply.send(answer);
         }
     }
 
@@ -601,6 +693,9 @@ impl Worker {
             if known != request {
                 return refuse("OP_CONFLICT", "this operation id was used for another request");
             }
+            if result["pending"] == true {
+                return refuse("UNKNOWN", "the module change has not been confirmed");
+            }
             return Ok(Some(result));
         }
         if asked.epoch != self.epoch {
@@ -609,9 +704,13 @@ impl Worker {
         if self.stopping.is_some() && op != "stop" {
             return refuse("STOPPING", "the worker is stopping");
         }
-        let concurrent = matches!(op, "configure" | "restart-module" | "quarantine-module");
+        let concurrent =
+            matches!(op, "configure" | "restart-module" | "quarantine-module" | "action");
         if concurrent && self.reconfiguration.is_some() {
             return refuse("NOT_NOW", "the configuration is being changed");
+        }
+        if op == "configure" && !self.process_changes.is_empty() {
+            return refuse("NOT_NOW", "a module process is being changed");
         }
         let operation = Operation { id: asked.op, request };
         let result = match op {
@@ -620,8 +719,27 @@ impl Worker {
                 let modules =
                     m.modules.unwrap_or_else(|| self.supervised.keys().cloned().collect());
                 let paused = op == "pause";
-                let result = json!({"modules": modules, "paused": paused});
-                self.record(operation, Change::Pause { modules, paused }, result).await
+                let epoch = self.epoch.clone();
+                // The writer has flushed the preceding exchanges. No new one
+                // can intervene between counting them and saving this receipt.
+                self.on_store(move |e| {
+                    let last = e.counters().published + e.counters().received;
+                    let mut allowed: BTreeSet<_> = e.store().unpaused().map(String::from).collect();
+                    for module in &modules {
+                        if paused {
+                            allowed.remove(module);
+                        } else {
+                            allowed.insert(module.clone());
+                        }
+                    }
+                    let result = json!({
+                        "modules": modules, "paused": paused, "epoch": epoch,
+                        "lastExchange": last, "exchangeAllowed": allowed, "privateAllowed": true,
+                    });
+                    let change = Change::Pause { modules, paused };
+                    e.control(Some(&operation), &change, result).map(|o| o.result)
+                })
+                .await
             }
             "refill" => {
                 let r: Refill = control::parse(asked.args)?;
@@ -638,16 +756,34 @@ impl Worker {
                 if current != m.generation {
                     return refuse("OLD_RUN", format!("the module has generation {current}"));
                 }
-                let directives = s.directives.clone();
-                let result = json!({"module": m.module, "gen": current});
-                let result = self.record(operation, Change::Note, result).await?;
-                let restart = op == "restart-module";
-                let _ = directives.send(if restart {
-                    Directive::Restart
-                } else {
-                    Directive::Quarantine
+                if self.process_changes.contains_key(&m.module) {
+                    return refuse("NOT_NOW", "another process change is already in progress");
+                }
+                let accepted = json!({
+                    "module": m.module, "previousGen": current, "epoch": self.epoch, "pending": true,
                 });
-                Ok(result)
+                self.record(operation.clone(), Change::Note, accepted.clone()).await?;
+                s.status.lock().expect("no panic while held").directive_received = false;
+                let restart = op == "restart-module";
+                let directive = if restart {
+                    Directive::Restart(current)
+                } else {
+                    Directive::Quarantine(current)
+                };
+                if s.directives.send(directive).is_err() {
+                    return refuse("UNKNOWN", "the module supervisor has ended");
+                }
+                self.process_changes.insert(
+                    m.module,
+                    ProcessChange {
+                        operation,
+                        accepted,
+                        generation: current,
+                        restart,
+                        reply: None,
+                    },
+                );
+                return Ok(None);
             }
             "configure" => {
                 self.reconfigure(operation, control::parse(asked.args)?).await?;

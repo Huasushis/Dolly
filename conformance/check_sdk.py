@@ -33,38 +33,93 @@ def assemble(language, directory):
     return package
 
 
-def run(package):
-    command = [str(DOLLY), "--json", "module", "test", str(package)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+def check_result(package, result, expected):
+    """A command must account for each requested case exactly once."""
     try:
         cases = json.loads(result.stdout)
     except ValueError:
-        raise SystemExit(f"{package.name}: {result.stderr or result.stdout}") from None
+        print(f"{package.name}: {result.stderr or result.stdout or 'no result'}")
+        return False
+    if not isinstance(cases, list) or not all(
+            isinstance(c, dict) and isinstance(c.get("case"), str)
+            and isinstance(c.get("passed"), bool) for c in cases):
+        print(f"{package.name}: invalid case results")
+        return False
+    found = sorted(c["case"] for c in cases)
+    if not expected or found != sorted(expected):
+        print(f"{package.name}: expected {sorted(expected)}, got {found}")
+        return False
     failed = [c for c in cases if not c["passed"]]
     for c in failed:
-        print(f"{package.name}/{c['case']}: step {c['step']}: {c['message']}")
-        print("\n".join(f"    | {line}" for line in c["log"][-15:]))
+        print(f"{package.name}/{c['case']}: step {c.get('step')}: {c.get('message')}")
+        print("\n".join(f"    | {line}" for line in c.get("log", [])[-15:]))
+    if result.returncode:
+        print(f"{package.name}: exited with {result.returncode}: {result.stderr}")
     print(f"{package.name}: {len(cases) - len(failed)} of {len(cases)} cases passed")
-    return not failed
+    return not failed and result.returncode == 0
+
+
+def run(package):
+    directory = SDK / "cases" if package.name in ("python", "node", "rust") else package / "tests"
+    expected = [file.stem for file in directory.glob("*.json")]
+    command = [str(DOLLY), "--json", "module", "test", str(package)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    return check_result(package, result, expected)
 
 
 def scaffold(language, directory):
-    """A new package, created as a module author would. The Rust one uses the
-    library from this directory instead of the published one."""
+    """Build the unmodified package that a module author gets."""
     package = directory / f"new-{language}"
     subprocess.run([DOLLY, "module", "new", package, "--language", language], check=True,
                    stdout=subprocess.DEVNULL)
     if language != "rust":
         return package
-    manifest = package / "Cargo.toml"
-    published = 'git = "https://github.com/Huasushis/Dolly"'
-    text = manifest.read_text()
-    assert published in text, text
-    manifest.write_text(text.replace(published, f"path = {json.dumps(str(ROOT / 'sdk/rust'))}"))
+    for name in ("Cargo.toml", "src/lib.rs", "src/connection.rs"):
+        assert (package / "sdk" / name).read_bytes() == (ROOT / "sdk/rust" / name).read_bytes()
     environment = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target/scaffold")}
     subprocess.run(["sh", package / "build.sh"], check=True, env=environment,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return package / "package"
+
+
+def upgrade_examples(root):
+    """A fresh install and an upgrade must both work with the shipped packages."""
+    def ask(*args):
+        command = [DOLLY, "--home", root / "home", "--json", *args]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, (args, done.stdout, done.stderr)
+        return json.loads(done.stdout)
+
+    # Model an existing library without requiring Git history in the checkout.
+    names = ("clock", "meter", "tally", "wordcount")
+    current = [ROOT / "examples/packages" / name for name in names]
+    previous = []
+    for package in current:
+        copy = shutil.copytree(package, root / "old" / package.name)
+        file = copy / "dolly-package.json"
+        manifest = json.loads(file.read_text())
+        manifest.update(release="1.0.0", summary="Earlier example")
+        file.write_text(json.dumps(manifest))
+        previous.append(copy)
+    old = ask("package", "install", *previous)
+    template = ROOT / "examples/templates/two-meters.json"
+    existing, fresh = root / "existing", root / "fresh"
+    ask("init", existing, template)
+    ask("run", existing, "--until-idle", "--deadline", "20", "--quiet")
+    new = ask("package", "install", *current)
+    versions = {(p["package"], p["release"]): p["digest"] for p in old + new}
+    assert len(versions) == 2 * len(current)
+    assert {(p["package"], p["release"]): p["digest"] for p in ask("package", "list")} == versions
+    ask("init", fresh, template)
+    latest = {p["package"]: p["release"] for p in new}
+    for instance, totals in [(existing, (30, 75)), (fresh, (10, 25))]:
+        ask("run", instance, "--until-idle", "--deadline", "20", "--quiet")
+        modules = ask("inspect", instance)["modules"]
+        for m in modules.values():
+            expected = "1.0.0" if instance == existing else latest[m["package"]]
+            assert m["release"] == expected, m
+        assert (modules["U"]["state"], modules["V"]["state"]) == totals, modules
+    print("examples: upgrading preserves the old releases and the existing instance's state")
 
 
 if __name__ == "__main__":
@@ -77,6 +132,7 @@ if __name__ == "__main__":
             if copy.exists() and copy.read_bytes() != original.read_bytes():
                 raise SystemExit(f"{copy} differs from {original}")
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
+        upgrade_examples(Path(directory) / "upgrade")
         packages = [assemble(language, Path(directory)) for language in ("python", "node", "rust")]
         new = [scaffold(language, Path(directory)) for language in ("python", "node", "rust")]
         ok = all(list(pool.map(run, packages + new + examples)))

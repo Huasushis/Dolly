@@ -11,14 +11,17 @@ use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
 /// before and after a failure.
-const ACTIONS: [&str; 15] = [
+const ACTIONS: [&str; 18] = [
     "commit",
     "publish",
     "receive",
+    "peek",
     "consume",
     "pause",
+    "confirm restart",
     "reconnect",
     "request",
+    "acknowledge",
     "carry out",
     "expire",
     "begin attachment",
@@ -33,8 +36,14 @@ const ACTIONS: [&str; 15] = [
 fn prepare(dir: &Scratch, action: &str) -> Store {
     let mut s = create(dir, &branching(), &small());
     match action {
-        "carry out" | "expire" => {
-            let within = (action == "expire").then_some(0);
+        "confirm restart" => {
+            let (op, pending) = restart();
+            s.control(Some(&op), &Change::Note, pending).unwrap();
+            assert_eq!(s.start_generation("A").unwrap(), 2);
+            return s;
+        }
+        "carry out" | "expire" | "acknowledge" => {
+            let within = (action != "carry out").then_some(0);
             request(&mut s, within).unwrap();
             return s;
         }
@@ -62,6 +71,9 @@ fn prepare(dir: &Scratch, action: &str) -> Store {
     if action != "publish" {
         assert_eq!(step(&mut s, "A"), "T/A.x");
     }
+    if action == "peek" {
+        settle(&mut s);
+    }
     if action == "consume" || action == "reconnect" {
         settle(&mut s);
         consume(&mut s, "D", "p");
@@ -71,6 +83,11 @@ fn prepare(dir: &Scratch, action: &str) -> Store {
         consume(&mut s, "C", "p");
     }
     s
+}
+
+fn restart() -> (Operation, serde_json::Value) {
+    let op = Operation { id: "op".into(), request: json!({"module": "A", "gen": 1}) };
+    (op, json!({"module": "A", "pending": true, "previousGen": 1}))
 }
 
 fn request(s: &mut Store, within: Option<u64>) -> Result<(), StoreError> {
@@ -92,7 +109,16 @@ fn send_attachment(s: &mut Store) -> Result<(), StoreError> {
 fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
     match action {
         "commit" => offer(s, "A", "x", 2).map(drop),
+        "confirm restart" => {
+            let (op, pending) = restart();
+            let observed = json!({"module": "A", "previousGen": 1, "gen": 2, "phase": "ready"});
+            s.finish_operation(&op, &pending, &observed)
+        }
         "request" => request(s, None),
+        "acknowledge" => {
+            let token = s.action("C").unwrap().token.clone();
+            s.acknowledge_action("C", &token).map(drop)
+        }
         "carry out" => {
             let token = s.action("C").unwrap().token.clone();
             let c = Commit { take: Some(token), ..next(s, "C") };
@@ -114,6 +140,10 @@ fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
         "generation" => s.start_generation("A").map(drop),
         "publish" => s.exchange("A", 1).map(drop),
         "receive" => s.exchange("C", 1).map(drop),
+        "peek" => {
+            let head = s.head("C", "q")?.unwrap();
+            s.remember_head("C", "q", &head.token)
+        }
         // The last reader: removes the delivery and the message, and answers.
         "consume" => {
             let token = s.head("C", "p")?.unwrap().token.clone();
@@ -180,6 +210,51 @@ fn contents(path: &Path) -> String {
         }
     }
     all
+}
+
+#[test]
+fn the_saved_source_changes_only_when_consumption_commits() {
+    let dir = Scratch::new();
+    let mut s = prepare(&dir, "peek");
+    perform(&mut s, "peek").unwrap();
+    let first = s.peeked_head("C", "q").unwrap().unwrap();
+    // A repeated peek needs no transaction.
+    s.inject(Some(Fault { step: 0, abort: false }));
+    s.remember_head("C", "q", &first.token).unwrap();
+    let take = Commit { take: Some(first.token.clone()), ..next(&s, "C") };
+    for step in 0.. {
+        s.inject(Some(Fault { step, abort: false }));
+        match s.commit("C", &take) {
+            Err(StoreError::Injected) => {
+                s.audit().unwrap();
+                assert_eq!(s.peeked_head("C", "q").unwrap().as_ref(), Some(&first));
+            }
+            Ok(_) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    s.audit().unwrap();
+    assert!(s.peeked_head("C", "q").unwrap().is_none());
+}
+
+#[test]
+fn a_failed_exchange_does_not_advance_the_stored_turn() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    for port in ["x", "y"] {
+        for value in [1, 2] {
+            offer(&mut s, "A", port, value).unwrap();
+        }
+    }
+    assert_eq!(step(&mut s, "A"), "T/A.x");
+    // Both outputs lead to one hub. Fail just before committing the next turn.
+    s.inject(Some(Fault { step: s.last_steps() - 1, abort: false }));
+    assert!(matches!(s.exchange("A", 1), Err(StoreError::Injected)));
+    s.audit().unwrap();
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(step(&mut s, "A"), "T/A.y");
+    s.audit().unwrap();
 }
 
 #[test]

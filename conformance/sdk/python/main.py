@@ -8,8 +8,8 @@ import dolly_module
 
 JSON = ["text", "json"]
 module = dolly_module.Module(
-    inputs={"echo": JSON, "hold": JSON, "release": JSON, "slow": JSON, "later": JSON, "kinds": JSON,
-            "store": [*JSON, dolly_module.BYTES]},
+    inputs={"echo": JSON, "echoed": JSON, "hold": JSON, "release": JSON, "slow": JSON,
+            "later": JSON, "kinds": JSON, "store": [*JSON, dolly_module.BYTES]},
     outputs={
         "echoed": JSON, "held": JSON, "done": JSON, "rung": JSON,
         "seen": [*JSON, "image/png"], "extra": JSON, "stored": [*JSON, dolly_module.BYTES],
@@ -33,6 +33,7 @@ def stop(step):
 
 
 @module.on_message("echo", sends="echoed")
+@module.on_message("echoed", sends="echoed")
 def echo(step):
     print("a line that must not damage the protocol")
     step.state["echoes"] += 1

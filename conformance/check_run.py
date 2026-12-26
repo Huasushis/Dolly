@@ -9,7 +9,6 @@ import asyncio
 import json
 import os
 import random
-import shutil
 import signal
 import subprocess
 import sys
@@ -18,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import ROOT, build_binary
+from common import ROOT, build_binary, service_directory
 
 TEMPLATE = json.loads((ROOT / "examples/templates/two-meters.json").read_text())
 
@@ -73,6 +72,18 @@ class Site:
 def states(report):
     return [m["state"]["total"] if isinstance(m["state"], dict) else m["state"]
             for m in report["modules"].values()]
+
+
+def check_totals(report):
+    """Both meters commit one step per message. Each tally reads both meters."""
+    left, right, upper, lower = states(report)
+    assert left % 2 == right % 3 == 0, (left, right)
+    total = sum(range(2, left + 1, 2)) + sum(range(3, right + 1, 3))
+    assert (upper, lower) == (2 * total, 5 * total), (left, right, upper, lower)
+    count = left // 2 + right // 3
+    expected = {"L": left // 2, "R": right // 3, "U": count, "V": count}
+    assert {n: m["v"] for n, m in report["modules"].items()} == expected, report
+    return count
 
 
 def module_processes(root):
@@ -139,13 +150,13 @@ def foreign_clients(site):
             report = inner.settle(root)
             assert states(report) == expected, report
             assert {m["phase"] for m in report["modules"].values()} == {"finished"}, report
-    return "reference clients in Python and Node.js, two runs each"
+    return "Python and Node.js reference clients with a startup adapter for goal, two runs each"
 
 
 # ----- killed hosts -----
 
 def killed_hosts(site):
-    """Kills the host at random moments. No message is lost or counted twice."""
+    """Kill the host at random moments and check the final totals and counts."""
     site.examples()
     template = json.loads(json.dumps(TEMPLATE))
     template["defaults"]["meter"] = {"count": 0}
@@ -162,11 +173,9 @@ def killed_hosts(site):
     template["defaults"]["meter"] = {"count": 1}
     (site.root / "next.json").write_text(json.dumps(template))
     site.dolly("apply", root, site.root / "next.json", "--base", 1)
-    left, right, upper, lower = states(site.settle(root))
-    total = sum(range(2, left + 1, 2)) + sum(range(3, right + 1, 3))
-    assert (upper, lower) == (2 * total, 5 * total), (left, right, upper, lower)
+    count = check_totals(site.settle(root))
     assert not module_processes(root)
-    return f"{rounds} killed hosts, {left // 2 + right // 3} messages counted exactly once"
+    return f"{rounds} killed hosts, both totals and counts agree for {count} messages"
 
 
 def survivor(site):
@@ -213,7 +222,8 @@ def left_behind(site):
 class Service:
     """Answers `SCALE/1` with a number, on this machine only."""
 
-    def __init__(self, number, answer=None):
+    def __init__(self, number, answer=None, *, first_answer=None):
+        self.first_answer = first_answer
         self.answer = answer or f"SCALE/1 {number}\n".encode()
         self.calls = 0
         self.asked = asyncio.Event()
@@ -224,9 +234,10 @@ class Service:
         try:
             if await reader.readline() == b"SCALE/1\n":
                 self.calls += 1
+                answer = self.first_answer if self.calls == 1 and self.first_answer else self.answer
                 self.asked.set()
                 await self.open.wait()
-                writer.write(self.answer)
+                writer.write(answer)
                 await writer.drain()
         except ConnectionError:
             pass
@@ -248,9 +259,23 @@ async def services(site):
     a, b = site.init("a", TEMPLATE), site.init("b", TEMPLATE)
     settle = lambda *p, **k: asyncio.to_thread(site.settle, *p, **k)
 
+    # Tally checks the scale service before its first input.
+    idle = site.init("unused", {"format": 1, "label": "Waiting for input",
+                                "modules": {"U": TEMPLATE["modules"]["U"]}})
+    wrong_protocol = Service(0, b"OTHER/1 3\n")
+    try:
+        deployment = site.deployment("unused", await wrong_protocol.listen())
+        report = await settle(idle, "--deploy", deployment, check=False)
+        upper = report["modules"]["U"]
+        assert upper["phase"] == "quarantined" and upper["v"] == 0, report
+        assert wrong_protocol.calls == upper["gen"] > 0
+    finally:
+        wrong_protocol.close()
+
     # Two instances at once, the same role bound to different ports. One
     # service does not answer yet; everything that does not need it goes on.
-    slow, other = Service(3), Service(7)
+    # The startup result cannot stand in for either request made while counting.
+    slow, other = Service(3), Service(7, first_answer=b"SCALE/1 2\n")
     slow.open.clear()
     place = await slow.listen()
     waiting = asyncio.create_task(settle(a, "--deploy", site.deployment("a", place)))
@@ -264,11 +289,23 @@ async def services(site):
         if status["modules"]["V"]["v"] == 2:
             break
     assert status["modules"]["V"]["v"] == 2 and status["modules"]["U"]["v"] == 0, status
+    assert status["modules"]["U"]["phase"] == "starting", status
     assert not waiting.done()
     slow.open.set()
     assert states(await waiting) == [2, 3, 15, 25]
-    assert slow.calls == other.calls == 2
+    assert slow.calls == other.calls == 3  # one startup check, two messages
     slow.close(), other.close()
+
+    # A correct startup reply cannot guarantee that the service stays healthy.
+    changing = Service(0, b"OTHER/1 3\n", first_answer=b"SCALE/1 3\n")
+    try:
+        file = site.deployment("changed", await changing.listen())
+        report = await settle(a, "--deploy", file, check=False)
+        upper = report["modules"]["U"]
+        assert (upper["phase"], upper["v"], upper["state"]) == ("quarantined", 2, 15), report
+        assert changing.calls >= 2 and upper["unread"] >= 2
+    finally:
+        changing.close()
 
     # On the same port: nobody, then someone else, then one that never answers.
     # The messages stay with U, and V is not affected.
@@ -302,18 +339,18 @@ async def services(site):
     try:
         place = await six.listen("::1")
     except OSError as e:
-        ipv6 = f"IPv6 skipped: {e.strerror}"
+        print(f"SKIPPED IPv6: {e.strerror}", flush=True)
+        ipv6 = ""
     else:
         c = site.init("c", TEMPLATE)
         assert states(await settle(c, "--deploy", site.deployment("c", place)))[2] == 45
         six.close()
-        ipv6 = "IPv6"
+        ipv6 = ", IPv6"
     runtime = Path(f"/run/user/{os.getuid()}")
     if not runtime.is_dir():
-        return f"slow, absent, wrong and silent services, recovery, {ipv6}, Unix socket skipped"
-    directory = runtime / "dolly-services" / f"check-{os.getpid()}"
-    directory.mkdir(parents=True, mode=0o700)
-    try:
+        print(f"SKIPPED Unix socket: {runtime} is unavailable", flush=True)
+        return f"service handshake at startup, slow, absent, wrong and silent services, recovery{ipv6}"
+    with service_directory() as directory:
         local = Service(11)
         path = directory / "factor.sock"
         server = await asyncio.start_unix_server(local.reply, path)
@@ -321,11 +358,8 @@ async def services(site):
         deployment = site.deployment("d", {"kind": "unix", "path": str(path)})
         assert states(await settle(d, "--deploy", deployment))[2] == 55
         server.close()
-    finally:
-        shutil.rmtree(directory)
-        if not any(directory.parent.iterdir()):
-            directory.parent.rmdir()
-    return f"slow, absent, wrong and silent services, recovery, {ipv6}, Unix socket"
+        await server.wait_closed()
+    return f"service handshake at startup, slow, absent, wrong and silent services, recovery{ipv6}, Unix socket"
 
 
 # Asks a running instance for its status over the control socket.

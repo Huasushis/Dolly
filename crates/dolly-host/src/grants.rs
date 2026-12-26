@@ -18,6 +18,23 @@ pub struct Prepared {
     pub reach: Services,
 }
 
+/// The system call filter disallows Unix sockets for confined modules that
+/// share the host network, including sockets used to reach a named service.
+pub(crate) fn check_services(bindings: &Bindings, confined: bool) -> Result<()> {
+    for (module, grants) in bindings {
+        if confined
+            && grants.network
+            && let Some((role, _)) = grants.services.iter().find(|(_, s)| s.path.is_some())
+        {
+            return fail(format!(
+                "module {module} cannot use the Unix socket of service {role} while confined \
+                 with unrestricted network access"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `protected` are directories that belong to Dolly itself. What modules have
 /// been given `before` is given again where nothing has changed, so that a
 /// listener keeps the connections that wait at it.

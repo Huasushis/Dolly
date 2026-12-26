@@ -77,6 +77,67 @@ fn states(report: &Report) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn only_unconfined_modules_can_combine_shared_network_and_unix_services() {
+    let mut site = Site::new(&[("client", json!({"in": [], "out": []}), "")]);
+    let file = site.path("client/dolly-package.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // The module never starts. An unsupported combination must fail before then.
+    manifest["run"]["start"] = json!("on-demand");
+    manifest["network"] = json!(true);
+    manifest["services"] = json!({"local": {"protocol": "test", "required": false}});
+    fs::write(file, manifest.to_string()).unwrap();
+    site.library = Library::in_place(&[&site.path("client")]).unwrap();
+    let template = json!({"format": 1, "label": "test", "modules": {
+        "M": {"package": "client", "label": "M"}
+    }});
+    let root = site.init("a", template.clone());
+    let deployment = json!({
+        "format": 1, "network": ["M"],
+        "services": {"test": {"kind": "unix", "protocol": "test",
+            "path": "/run/dolly-services/test.sock", "timeout_ms": 500}},
+        "bindings": {"M": {"local": "test"}}
+    });
+    for unconfined in [false, true] {
+        let options = Options {
+            deployment: serde_json::from_value(deployment.clone()).unwrap(),
+            until_idle: true,
+            unconfined,
+            ..Options::default()
+        };
+        let opened = Instance::open(&root).unwrap();
+        let never = std::future::pending();
+        let result = worker::run(opened, site.library.clone(), options, never, |_| ()).await;
+        if unconfined {
+            assert_eq!(result.unwrap().modules["M"].phase, Phase::Asleep);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("module M") && error.contains("local"), "{error}");
+        }
+    }
+
+    let options = Options {
+        deployment: serde_json::from_value(json!({"format": 1, "network": ["M"]})).unwrap(),
+        deadline: Some(Duration::from_secs(15)),
+        ..Options::default()
+    };
+    let (ready, started) = oneshot::channel();
+    let opened = Instance::open(&root).unwrap();
+    let run = worker::run(opened, site.library.clone(), options, std::future::pending(), |epoch| {
+        ready.send(epoch.to_owned()).unwrap()
+    });
+    let talk = async {
+        let epoch = started.await.unwrap();
+        let socket = worker_socket(&root);
+        let args = json!({"base": 1, "template": template, "deployment": deployment});
+        assert_eq!(ask(&socket, "plan", args.clone()).await, Err("REFUSED".into()));
+        let request = json!({"op":"configure", "epoch":epoch, "args":args});
+        assert_eq!(ask(&socket, "configure", request).await, Err("REFUSED".into()));
+        ask(&socket, "stop", json!({"op":"stop", "epoch":epoch, "args":{}})).await.unwrap();
+    };
+    assert_eq!(tokio::join!(run, talk).0.unwrap().cfg, 1);
+}
+
+#[tokio::test]
 async fn data_survives_restarts_and_is_not_copied_to_a_clone() {
     let site = Site::new(&[]);
     let a = site.init("a", two_meters());
@@ -243,7 +304,7 @@ async fn an_operator_can_change_a_running_instance() {
         let change = |id: &str, args: Value| json!({"op": id, "epoch": epoch, "args": args});
 
         // Pausing stops exchanges completely, resuming continues them.
-        ask(s, "pause", change("o1", json!({}))).await.unwrap();
+        let paused = ask(s, "pause", change("o1", json!({}))).await.unwrap();
         let positions = || async {
             let status = ask(s, "status", json!({})).await.unwrap();
             (status["levels"]["positions"]["H"].as_u64().unwrap(), status)
@@ -253,13 +314,21 @@ async fn an_operator_can_change_a_running_instance() {
         let (after, status) = positions().await;
         assert_eq!(before, after);
         assert_eq!(status["paused"], json!(["L", "R", "U", "V"]));
-        ask(s, "resume", change("o2", json!({}))).await.unwrap();
+        let counters = &status["counters"];
+        let last = counters["published"].as_u64().unwrap() + counters["received"].as_u64().unwrap();
+        assert_eq!(paused["lastExchange"], last);
+        assert_eq!(paused["exchangeAllowed"], json!([]));
+        let partial = ask(s, "resume", change("o2", json!({"modules":["L"]}))).await.unwrap();
+        assert_eq!(partial["lastExchange"], last);
+        assert_eq!(partial["exchangeAllowed"], json!(["L"]));
+        ask(s, "resume", change("all", json!({}))).await.unwrap();
         while positions().await.0 <= after {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // Repeating an operation returns the stored result; reusing its id fails.
         let repeated = ask(s, "pause", change("o1", json!({}))).await.unwrap();
+        assert_eq!(repeated, paused);
         assert_eq!(repeated["paused"], true);
         assert_eq!(positions().await.1["paused"], json!([]));
         assert_eq!(ask(s, "resume", change("o1", json!({}))).await, Err("OP_CONFLICT".into()));
@@ -274,7 +343,10 @@ async fn an_operator_can_change_a_running_instance() {
         let wrong = change("o4", json!({"module": "U", "gen": generation + 1}));
         assert_eq!(ask(s, "restart-module", wrong).await, Err("OLD_RUN".into()));
         let right = change("o5", json!({"module": "U", "gen": generation}));
-        ask(s, "restart-module", right).await.unwrap();
+        let replaced = ask(s, "restart-module", right.clone()).await.unwrap();
+        assert_eq!(replaced["previousGen"], generation);
+        assert_eq!(replaced["gen"], generation + 1);
+        assert_eq!(ask(s, "restart-module", right).await.unwrap(), replaced);
         loop {
             let u = positions().await.1["modules"]["U"].clone();
             if u["gen"] == generation + 1 && u["phase"] == "ready" {
@@ -689,4 +761,181 @@ async fn who_waits_for_whom_is_visible() {
         ask(s, "stop", json!({"op": "s", "epoch": epoch, "args": {}})).await.unwrap();
     })
     .await;
+}
+
+#[test]
+fn planning_reports_changes_to_the_label_and_queue_limits() {
+    let site = Site::new(&[]);
+    let mut template = two_meters();
+    let root = site.init("a", template.clone());
+    let opened = Instance::open(&root).unwrap();
+    let store = opened.store().unwrap();
+    let plan = |t: Value| {
+        instance::propose(&store, &serde_json::from_value(t).unwrap(), &site.library).unwrap()
+    };
+    assert!(plan(template.clone()).is_empty());
+    template["label"] = json!("another label");
+    let changed = plan(template.clone());
+    assert!(!changed.is_empty());
+    assert_eq!(json!(changed)["label"]["after"], "another label");
+    template = two_meters();
+    template["limits"] = json!({"queueItems": 20});
+    let changed = plan(template);
+    assert!(!changed.is_empty());
+    assert_eq!(json!(changed)["limits"]["before"]["queueItems"], 8);
+    assert_eq!(json!(changed)["limits"]["after"]["queueItems"], 20);
+}
+
+#[tokio::test]
+async fn a_missing_cache_directory_is_detected_before_replacing_a_module() {
+    let site = Site::new(&[]);
+    let mut template = two_meters();
+    let root = site.init("a", template.clone());
+    let cache = root.join("state/cache");
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let change = |id: &str, args: Value| json!({"op": id, "epoch": epoch, "args": args});
+        let saved = cache.with_file_name("saved-cache");
+        fs::rename(&cache, &saved).unwrap();
+        fs::write(&cache, "not a directory").unwrap();
+        template["modules"]["W"] = json!({"package": "tally", "label": "W"});
+        template["modules"]["L"]["set"]["step"] = json!(11);
+        let args = json!({"base": 1, "template": template, "connections": true});
+        let result = ask(&socket, "configure", change("add", args)).await;
+        fs::remove_file(&cache).unwrap();
+        fs::rename(&saved, &cache).unwrap();
+        assert_eq!(result, Err("REFUSED".into()));
+        let status = ask(&socket, "status", json!({})).await.unwrap();
+        assert_eq!(status["cfg"], 1);
+        assert_eq!(status["modules"]["L"]["gen"], 1);
+        ask(&socket, "stop", change("stop", json!({}))).await.unwrap();
+    })
+    .await;
+    assert_eq!(report.cfg, 1);
+}
+
+#[tokio::test]
+async fn a_second_restart_cannot_end_the_next_generation() {
+    let program = r#"
+import dolly_module, time
+from pathlib import Path
+module = dolly_module.Module()
+
+@module.on_stop
+def finish(step):
+    while not Path("continue").exists():
+        time.sleep(0.01)
+
+module.run()
+"#;
+    let site = Site::new(&[("slow", json!({"in": [], "out": []}), program)]);
+    let root = site.init(
+        "a",
+        json!({"format": 1, "label": "x", "modules": {
+            "M": {"package": "slow", "label": "M"}
+        }}),
+    );
+    let member = fs::read_dir(root.join("state/modules")).unwrap().next().unwrap().unwrap();
+    let proceed = member.path().join("data/continue");
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let restart = |id: &str| json!({"op":id,"epoch":epoch,"args":{"module":"M","gen":1}});
+        let first = ask(&socket, "restart-module", restart("first"));
+        let meanwhile = async {
+            let pending = loop {
+                let saved = ask(&socket, "operation", json!({"op":"first"})).await.unwrap();
+                if saved["found"] == true {
+                    break saved["result"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(pending["pending"], true);
+            assert!(pending.get("gen").is_none());
+            let response = ask(&socket, "restart-module", restart("second")).await;
+            fs::write(proceed, "").unwrap();
+            response
+        };
+        let (first, second) = tokio::join!(first, meanwhile);
+        assert_eq!(first.unwrap()["gen"], 2);
+        let status = until(&socket, |s| {
+            s["modules"]["M"]["gen"] == 2 && s["modules"]["M"]["phase"] == "ready"
+        })
+        .await;
+        assert_eq!(status["modules"]["M"]["gen"], 2);
+        assert!(matches!(second.as_ref().err().map(String::as_str), Some("NOT_NOW" | "OLD_RUN")));
+        ask(&socket, "stop", json!({"op":"end", "epoch":epoch, "args":{}})).await.unwrap();
+    })
+    .await;
+    assert_eq!(report.modules["M"].generation, 2);
+}
+
+#[test]
+fn an_upgrade_must_understand_actions_that_are_still_waiting() {
+    let site = Site::new(&[]);
+    let template = two_meters();
+    let root = site.init("a", template.clone());
+    let opened = Instance::open(&root).unwrap();
+    let mut store = opened.store().unwrap();
+    // The previous release accepted this action. The selected package no longer does.
+    let pending = dolly_store::Change::Request {
+        module: "U".into(),
+        action: "obsolete".into(),
+        values: json!({}),
+        within: None,
+    };
+    store.control(None, &pending, json!({})).unwrap();
+    let plan =
+        |value| instance::propose(&store, &serde_json::from_value(value).unwrap(), &site.library);
+    let error = plan(template.clone()).expect_err("the action would never run");
+    assert!(error.to_string().contains("waiting action obsolete"));
+    let mut removed = template;
+    removed["modules"].as_object_mut().unwrap().remove("U");
+    removed["hubs"]["H"]["to"] = json!(["V.x"]);
+    assert_eq!(plan(removed).unwrap().removed, ["U"]);
+}
+
+#[tokio::test]
+async fn lowering_the_meter_limit_below_the_count_does_not_restart_sending() {
+    let site = Site::new(&[]);
+    let mut template = two_meters();
+    template["modules"]["L"]["set"]["count"] = json!(3);
+    let root = site.init("a", template.clone());
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let change = |id: &str, args: Value| json!({"op":id,"epoch":epoch,"args":args});
+        until(&socket, |s| consumed(s, "U") == 4 && consumed(s, "V") == 4).await;
+        template["modules"]["L"]["set"]["count"] = json!(1);
+        let args = json!({"base": 1, "template": template});
+        ask(&socket, "configure", change("lower", args)).await.unwrap();
+        let now = until(&socket, |s| {
+            let left = &s["modules"]["L"];
+            left["gen"] == 2 && (left["doing"] == "idle" || consumed(s, "L") > 3)
+        })
+        .await;
+        assert_eq!(consumed(&now, "L"), 3);
+        ask(&socket, "stop", change("end", json!({}))).await.unwrap();
+    })
+    .await;
+    assert_eq!(states(&report), [6, 3, 30, 75]);
+}
+
+#[tokio::test]
+async fn inconsistent_saved_limits_are_refused_before_starting_processes() {
+    let site = Site::new(&[]);
+    let root = site.init("a", two_meters());
+    let opened = Instance::open(&root).unwrap();
+    {
+        let mut store = opened.store().unwrap();
+        let mut limits = store.limits().clone();
+        limits.queue_items += 1;
+        let inconsistent = dolly_store::Change::Configure {
+            base: 1,
+            configuration: store.configuration().clone(),
+            limits,
+        };
+        store.control(None, &inconsistent, json!({})).unwrap();
+    }
+    let options =
+        Options { until_idle: true, deadline: Some(Duration::from_secs(15)), ..Options::default() };
+    let result = worker::run(opened, site.library, options, std::future::pending(), |_| ()).await;
+    assert!(result.unwrap_err().to_string().contains("limits"));
+    let reopened = Instance::open(&root).unwrap();
+    assert_eq!(reopened.store().unwrap().snapshot("L").unwrap().generation, 0);
 }

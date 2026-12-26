@@ -59,13 +59,35 @@ A module can have 64 open connections to each service.
 | `services` | Address and protocol of each service, by a name you choose |
 | `bindings` | Module, then role, then service: `{"U": {"scale": "factor"}}` |
 
-Dolly checks that every required role is bound, that roles and services speak
-the same protocol, and that the kind of address fits the zone. It does not check
-that the service answers. If a module cannot reach it, the module fails, is
-started again, and appears in `dolly instance status`. It is not given a
-different address instead. The status also counts for each service how many
-connections were made, and why others failed: `notFound` for an unknown name,
-`refused` if nobody listens there, `timedOut`, and `failed` for anything else.
+Dolly checks that each required role is bound, the declared protocol names
+match and the address fits the zone. Planning does not contact a service.
+
+## Checking a service at startup
+
+The calling module knows its service protocol. It should perform a read-only
+exchange from its own network before introducing itself to Dolly with
+[`hello`](protocol.md#hello). A successful connection alone cannot identify
+the service. Only the module can check its replies and authenticate it.
+
+For example, [tally](../examples/packages/tally/main.mjs) sends a single
+`SCALE/1` line when the `scale` role is bound. It expects the same protocol
+name and an integer factor between 1 and 1,000. It waits at most the smaller
+of `timeout_ms` and 15 seconds, leaving time for the host's 20-second
+startup deadline. While it waits the module is starting. A wrong answer
+prevents it from becoming ready even when no messages are waiting.
+This example checks the reply format without authenticating the peer.
+
+Each message still gets a fresh factor. A failed lookup leaves the message
+waiting. Dolly restarts the module with the same binding. Repeated failures
+lead to quarantine. Other modules can continue. With no binding, tally uses
+its configured factor and makes no network request.
+
+For connections forwarded by Dolly, `dolly instance status` also counts
+connections and reports the last connection failure. Possible reasons are
+`notFound` for an unknown name, `refused` if nobody listens there,
+`timedOut`, and `failed` for anything else. A service that accepts a
+connection and then gives an invalid answer can still appear in the
+connection count. Check the module's log for application errors.
 
 Every module sees only its own services.
 

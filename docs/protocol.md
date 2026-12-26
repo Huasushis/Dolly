@@ -215,9 +215,15 @@ was saved already returns its result and changes nothing.
 |---|---|
 | `queued` | Saved, not on the hub yet |
 | `published` | On the hub or beyond. Receivers get it, or have it already |
+| `expired` | The host no longer confirms publication. The message might have been delivered |
 | `unknown` | This module sent no such message |
 
-`expired` is reserved, and this host never answers it.
+A reference remains valid for the lifetime of the module. If an operator
+discards unpublished messages while changing connections, publication
+receipts expire through the last discarded step of each affected sender.
+Messages still in an output queue continue to report `queued`. Once they
+leave it, the same expiry rule applies. A later step keeps its own receipt.
+An expired receipt alone is no reason to repeat a send.
 
 ### `wait`
 

@@ -1,7 +1,7 @@
 // The page of one instance.
 import {
   button, bytes, change, confirm, count, explain, fieldControl, h, labelled, look, mayOperate, meters, note,
-  operationControl, repeat, run, setText, short, state, table, when,
+  operationControl, parseDocument, repeat, run, setText, short, state, table, when,
 } from "./page.js";
 import { t } from "./text.js";
 import { Draft, health, instanceHealth, modulesOf } from "./draft.js";
@@ -25,51 +25,67 @@ export function instancePage(name, tab, app) {
   const facts = h("span", { class: "quiet" });
   const trouble = h("p", { class: "card trouble", hidden: true });
   const buttons = h("div", { class: "row" });
-  const nav = h("nav", { class: "tabs", "aria-label": t("Instance {0}", name) }, Object.entries(TABS)
+  // The first status can add a line above the tabs on narrow screens.
+  // Do not offer a click target until its position is known.
+  const nav = h("nav", { class: "tabs", hidden: true, "aria-label": t("Instance {0}", name) }, Object.entries(TABS)
     .filter(([key]) => mayOperate() || key !== "operations")
     .map(([key, [title]]) => h("a", { href: `#/instance/${name}/${key}`, "aria-current": key === (TABS[tab] ? tab : "overview") ? "page" : undefined }, t(title))));
   const content = h("div", { class: "content" });
   const element = h("div", {}, h("header", { class: "title" }, h("h1", {}, name), sign, facts, buttons), trouble, nav, content);
 
   const act = (operation, args = {}, text) => (event) => run(event, async () => {
-    const receipt = await change(operation, { instance: name, args });
-    note(receipt.state === "applying" ? t("Accepted. The instance is working on it.") : (text ?? t("Done.")));
+    const { iid, seq } = context.status;
+    const receipt = await change(operation, { instance: iid, seq, args });
+    const result = receipt.result;
+    if (receipt.state === "applying") {
+      note(t("Accepted. The instance is working on it."));
+    } else if (operation === "restart-module" && result?.gen && result.previousGen != null) {
+      note(t("{0} started process {1}.", result.module, result.gen));
+    } else if (operation === "pause" && result?.lastExchange != null) {
+      note(t("Paused after {0} exchanges. Modules allowed to exchange messages: {1}.",
+        result.lastExchange, result.exchangeAllowed.join(", ") || t("none")));
+    } else {
+      note(text ?? t("Done."));
+    }
     await refresh();
     return receipt;
   });
   const context = { name, app, act, status: undefined, cleanup: [], refresh: () => refresh() };
 
   const offered = [];
-  const offer = (label, action, when) => {
-    const b = button(label, action, { hidden: true });
+  const offer = (label, action, when, symbol, style) => {
+    const b = button(label, action, { hidden: true, symbol, class: style });
     offered.push([b, when]);
     buttons.append(b);
   };
   if (mayOperate()) {
     const runs = (s) => s.observed?.state === "running";
-    offer(t("Start"), act("start"), (s) => s.wanted === "stopped" || s.blocked);
-    offer(t("Pause"), act("pause"), (s) => runs(s) && !s.worker?.paused?.length);
-    offer(t("Continue"), act("resume"), (s) => runs(s) && s.worker?.paused?.length);
-    offer(t("Restart"), act("restart"), (s) => s.wanted === "running" && runs(s));
-    offer(t("Stop"), act("stop"), (s) => s.wanted === "running");
+    offer(t("Start"), act("start"), (s) => s.wanted === "stopped" || s.blocked, "start", "positive");
+    offer(t("Pause"), act("pause"), (s) => runs(s) && !s.worker?.paused?.length, "pause");
+    offer(t("Continue"), act("resume"), (s) => runs(s) && s.worker?.paused?.length, "start", "positive");
+    offer(t("Restart"), act("restart"), (s) => s.wanted === "running" && runs(s), "restart");
+    offer(t("Stop"), act("stop"), (s) => s.wanted === "running", "stop", "danger");
     offer(t("Forget"), async (event) => {
       const question = t("The manager forgets {0}. Its directory stays, and it can be registered again.", name);
       if (await confirm(question, t("Forget")) && (await act("forget")(event))) location.hash = "#/";
-    }, (s) => s.wanted === "stopped" && s.observed?.state === "stopped");
+    }, (s) => s.wanted === "stopped" && s.observed?.state === "stopped", "remove", "danger");
   }
 
   let part;
   const refresh = async (signal) => {
     let status;
     try {
-      status = await look("status", { instance: name }, signal);
+      status = await look("status", { instance: context.status?.iid ?? name }, signal);
     } catch (error) {
       if (signal?.aborted) return;
       sign.show("critical", error.code === "NOT_FOUND" ? t("unknown") : t("no answer"));
       setText(facts, explain(error));
+      nav.hidden = false;
       return;
     }
+    // Keep the page bound to the instance we opened, even if its name is reused.
     context.status = status;
+    context.instance = status.iid;
     const [kind, word] = instanceHealth(status);
     sign.show(kind, t(word));
     setText(facts, [status.worker?.label, status.since && t("since {0}", when(status.since)),
@@ -79,6 +95,7 @@ export function instancePage(name, tab, app) {
     trouble.hidden = !reason;
     setText(trouble, reason ?? "");
     for (const [b, when] of offered) b.hidden = !when(status);
+    nav.hidden = false;
     part ??= make(context, content);
     part?.update?.(status);
   };
@@ -91,7 +108,7 @@ export function instancePage(name, tab, app) {
 
 // ----- overview -----
 
-function overview({ name, act, cleanup }, content) {
+function overview({ name, instance, act, cleanup }, content) {
   const tile = (label) => {
     const value = h("strong", {}, "–");
     const element = h("div", { class: "tile" }, h("span", {}, label), value);
@@ -118,21 +135,24 @@ function overview({ name, act, cleanup }, content) {
     { title: t("Saved steps"), class: "number", text: ([, m]) => count(m.v) },
     { title: t("Inputs with messages"), text: ([, m]) => m.ready.join(", ") },
     { title: t("Memory"), class: "number", text: ([, m]) => (m.usage ? bytes(m.usage.memoryBytes) : "") },
-    { title: t("Metrics"), text: ([, m]) => Object.values(m.metrics ?? {}).filter((x) => x.value !== null)
+    { title: t("Metrics"), class: "wrap", text: ([, m]) => Object.values(m.metrics ?? {}).filter((x) => x.value !== null)
       .map((x) => `${x.summary}: ${count(x.value)}`).join("; ") },
-    { title: t("Last problem"), text: ([, m]) => m.error ?? "" },
-    ...(changeable ? [{ title: "", make: ([m]) => h("div", { class: "row" },
-      button(t("New process"), act("restart-module", { module: m })),
-      button(t("Isolate"), async (event) => {
-        const question = t("{0} is ended and stays ended until it gets a new process. Messages for it wait.", m);
-        if (await confirm(question, t("Isolate"))) await act("quarantine-module", { module: m })(event);
-      })) }] : []),
+    { title: t("Last problem"), class: "problem", text: ([, m]) => m.error ?? "" },
+    ...(changeable ? [{ title: t("Controls"), class: "controls", make: ([m, { gen }]) => {
+      const target = gen ? { module: m, gen } : { module: m };
+      return h("div", { class: "row" },
+        button(t("New process"), act("restart-module", target), { symbol: "restart" }),
+        button(t("Isolate"), async (event) => {
+          const question = t("{0} is ended and stays ended until it gets a new process. Messages for it wait.", m);
+          if (await confirm(question, t("Isolate"))) await act("quarantine-module", target)(event);
+        }));
+    } }] : []),
   ], { empty: t("The instance is not running.") });
   const queues = meters();
   const loops = table([
     { title: t("Loop"), text: ([members]) => members.join(", ") },
     { title: t("May still send"), class: "number", text: ([, left]) => count(left) },
-    ...(changeable ? [{ title: "", make: ([members]) => {
+    ...(changeable ? [{ title: t("Controls"), class: "controls", make: ([members]) => {
       const budget = h("input", { type: "number", min: 1, max: 1_000_000, value: 1000, "aria-label": t("New budget") });
       return h("div", { class: "row" }, budget, button(t("Refill"), (event) => {
         if (budget.reportValidity()) act("refill", { budget: budget.valueAsNumber, members })(event);
@@ -172,7 +192,7 @@ function overview({ name, act, cleanup }, content) {
   const update = async (status) => {
     const w = status.worker;
     const all = Object.entries(modulesOf(status));
-    modules.update(all, ([m]) => m);
+    modules.update(all, ([m, info]) => JSON.stringify([m, info.gen]));
     if (!w) {
       queues.update([], () => "");
       waits.replaceChildren();
@@ -183,7 +203,7 @@ function overview({ name, act, cleanup }, content) {
     measure(w);
     if (known !== `${w.epoch} ${w.cfg}`) {
       known = `${w.epoch} ${w.cfg}`;
-      graph = await look("graph", { instance: name }).catch(() => undefined);
+      graph = await look("graph", { instance }).catch(() => undefined);
     }
     const row = (title, limit) => ([key, level]) => ({ name: `${title} ${key}`, used: level.items, bytes: level.bytes, limit: limit(key) });
     const { outputs, hubs, inputs } = w.levels;
@@ -216,7 +236,7 @@ function overview({ name, act, cleanup }, content) {
 
 const draftKey = (iid) => `dolly-draft-${iid}`;
 
-function connections({ name, app, cleanup, refresh }, content) {
+function connections({ instance, app, cleanup, refresh }, content) {
   let e;
   let version;
   let iid;
@@ -228,14 +248,14 @@ function connections({ name, app, cleanup, refresh }, content) {
     setText(unsaved, e.draft.isChanged ? t("The draft differs from version {0}. Nothing has happened yet.", version) : "");
   };
   const current = async () => {
-    const now = await look("configuration", { instance: name });
+    const now = await look("configuration", { instance });
     version = now.cfg;
     return new Draft(now.template, app.packages, now.modules);
   };
   const open = async () => {
-    const [draft, { places }] = await Promise.all([current(), look("layout", { instance: name })]);
+    const [draft, { places }] = await Promise.all([current(), look("layout", { instance })]);
     const kept = JSON.parse(sessionStorage.getItem(draftKey(iid)) ?? "null");
-    if (kept) {
+    if (operate && kept) {
       version = kept.version;
       draft.change((d) => {
         for (const key of Object.keys(d)) delete d[key];
@@ -246,10 +266,10 @@ function connections({ name, app, cleanup, refresh }, content) {
       draft, places, editable: operate,
       on: {
         change: () => { store(); panel.clear(); },
-        place: (p) => { if (operate) change("arrange", { instance: name, args: { places: p } }).catch((error) => note(explain(error), "critical")); },
+        place: (p) => { if (operate) change("arrange", { instance, args: { places: p } }).catch((error) => note(explain(error), "critical")); },
       },
     });
-    store();
+    if (operate) store();
     content.replaceChildren(e.element, unsaved, ...(operate ? [panel.element] : []));
     latest && e.showStatus(latest);
   };
@@ -259,7 +279,7 @@ function connections({ name, app, cleanup, refresh }, content) {
     store();
   };
   const panel = changePanel({
-    instance: name, title: t("Show what this changes"), args: () => ({ template: e.draft.template }), base: () => version,
+    instance, title: t("Show what this changes"), args: () => ({ template: e.draft.template }), base: () => version,
     done: async () => { await reload(); await refresh(); },
     tools: button(t("Discard the draft"), (event) => run(event, async () => { panel.clear(); await reload(); })),
   });
@@ -280,29 +300,43 @@ function connections({ name, app, cleanup, refresh }, content) {
 
 // ----- logs -----
 
-function logs({ name, status, cleanup }, content) {
+function logs({ instance, status, cleanup }, content) {
   const wanted = decodeURIComponent(location.hash.split("?")[1] ?? "");
-  const names = Object.keys(status.worker?.modules ?? {});
-  const module = h("select", {}, names.map((m) => h("option", { value: m, selected: m === wanted }, m)));
+  const module = h("select");
+  let request = 0;
   const lines = h("select", {}, [50, 200, 1000].map((n) => h("option", { value: n, selected: n === 200 }, String(n))));
   const follow = h("input", { type: "checkbox", checked: true });
   const text = h("pre", { class: "log", tabindex: 0, "aria-label": t("Diagnostic output") });
-  const load = async () => {
+  const again = async () => {
+    const current = ++request;
     if (!module.value) { setText(text, t("The instance is not running.")); return; }
-    const answer = await look("log", { instance: name, args: { module: module.value, lines: Number(lines.value) } });
-    setText(text, answer.lines.join("\n") || t("There is no output."));
-    if (follow.checked) text.scrollTop = text.scrollHeight;
+    try {
+      const answer = await look("log", { instance, args: { module: module.value, lines: Number(lines.value) } });
+      if (current !== request) return;
+      setText(text, answer.lines.join("\n") || t("There is no output."));
+      if (follow.checked) text.scrollTop = text.scrollHeight;
+    } catch (error) {
+      if (current === request) setText(text, explain(error));
+    }
   };
-  const again = () => load().catch((error) => setText(text, explain(error)));
   module.addEventListener("change", again);
   lines.addEventListener("change", again);
+  const update = (now, refresh = true) => {
+    const names = Object.keys(now.worker?.modules ?? {});
+    if (names.join() === [...module.options].map((o) => o.value).join()) return;
+    const previous = module.value || wanted;
+    module.replaceChildren(...names.map((m) => h("option", { value: m, selected: m === previous }, m)));
+    if (refresh) again();
+  };
+  update(status, false);
   cleanup.push(repeat(2, async () => { if (follow.checked) await again(); }));
   content.replaceChildren(h("div", { class: "row filters" }, labelled(t("Module"), module), labelled(t("Lines"), lines), labelled(t("Follow"), follow)), text);
+  return { update };
 }
 
 // ----- actions -----
 
-function actions({ name, status, act, cleanup }, content) {
+function actions({ instance, status, act, cleanup }, content) {
   const forms = h("div", { class: "cards" });
   const requests = table([
     { title: "№", class: "number", text: (r) => r.number },
@@ -318,10 +352,10 @@ function actions({ name, status, act, cleanup }, content) {
     { title: t("Requested"), text: (r) => when(r.requested) },
     { title: t("Finished"), text: (r) => when(r.finished) },
   ], { empty: t("Nobody has asked for anything yet.") });
-  const runs = status.observed?.state === "running";
+  let runs = status.observed?.state === "running";
   let shown;
   const load = async () => {
-    const answer = await look("actions", { instance: name });
+    const answer = await look("actions", { instance });
     requests.update(answer.requests, (r) => r.number);
     if (shown === JSON.stringify(answer.offered)) return;
     shown = JSON.stringify(answer.offered);
@@ -339,19 +373,26 @@ function actions({ name, status, act, cleanup }, content) {
   };
   cleanup.push(repeat(2, load));
   content.replaceChildren(forms, h("h2", {}, t("Requests")), requests);
+  return {
+    update: (now) => {
+      if (runs === (now.observed?.state === "running")) return;
+      runs = now.observed?.state === "running";
+      for (const b of forms.querySelectorAll("button")) b.disabled = !runs;
+    },
+  };
 }
 
 // ----- history -----
 
-function history({ name, app, refresh }, content) {
+function history({ instance, app, refresh }, content) {
   const shown = h("div");
   let version;
   const panel = changePanel({
-    instance: name, args: () => ({ version }),
+    instance, args: () => ({ version }),
     done: async () => { await load(); await refresh(); },
   });
   const show = async (cfg) => {
-    const { template } = await look("configuration", { instance: name, args: { version: cfg } });
+    const { template } = await look("configuration", { instance, args: { version: cfg } });
     const { element } = editor({ draft: new Draft(template, app.packages), editable: false });
     shown.replaceChildren(h("h2", {}, t("Version {0}", cfg)), element);
   };
@@ -359,12 +400,12 @@ function history({ name, app, refresh }, content) {
     { title: t("Version"), class: "number", text: (c) => c.cfg },
     { title: t("Since"), text: (c) => when(c.at) },
     { title: t("Label"), text: (c) => c.label },
-    { title: "", make: (c) => h("div", { class: "row" },
+    { title: t("Controls"), class: "controls", make: (c) => h("div", { class: "row" },
       button(t("Show"), (event) => run(event, () => show(c.cfg))),
       mayOperate() && button(t("Go back to it"), (event) => run(event, async () => { version = c.cfg; await panel.plan(); }))) },
   ]);
   const load = async () => {
-    const { configurations } = await look("history", { instance: name });
+    const { configurations } = await look("history", { instance });
     list.update(configurations, (c) => c.cfg);
   };
   content.replaceChildren(h("p", { class: "quiet" }, t("To go back means a new version that is equal to the old one. The state of the modules stays as it is.")), list, panel.element, shown);
@@ -373,21 +414,22 @@ function history({ name, app, refresh }, content) {
 
 // ----- deployment -----
 
-function deployment({ name, status, act, refresh }, content) {
+function deployment({ instance, status, act, refresh }, content) {
   const text = h("textarea", { class: "json", rows: 20, spellcheck: "false", value: status.deployment ? JSON.stringify(status.deployment, null, 2) : "", disabled: !mayOperate() });
   const read = () => {
     if (text.value.trim() === "") return null;
     try {
-      return JSON.parse(text.value);
+      return parseDocument(text.value);
     } catch (error) {
       throw new Error(t("This is not JSON: {0}", error.message), { cause: error });
     }
   };
   // Nothing given means nothing changes, so an empty one has to be said.
   const panel = changePanel({
-    instance: name, title: t("Show what this changes"), args: () => ({ deploy: read() ?? { format: 1 } }), done: refresh,
+    instance, title: t("Show what this changes"), args: () => ({ deploy: read() ?? { format: 1 } }), done: refresh,
     tools: button(t("Only store it for the next start"), (event) => run(event, () => act("deploy", { deploy: read() })())),
   });
+  text.addEventListener("input", panel.clear);
   content.replaceChildren(
     h("p", {}, t("Modules can only use what they are given here: services, folders, secrets, listeners and networks. Without it they have their own directories and nothing else.")),
     labelled(t("Deployment file as JSON"), text), ...(mayOperate() ? [panel.element] : []));
@@ -403,7 +445,7 @@ export function eventTable(instance, cleanup) {
     { title: t("Time"), text: (e) => when(e.at) },
     { title: t("What"), text: (e) => t(e.kind) },
     { title: t("Who"), text: (e) => e.by || t("the manager") },
-    { title: t("Details"), class: "wrap", text: (e) => (e.detail === null ? "" : typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail)) },
+    { title: t("Details"), class: "wrap path", text: (e) => (e.detail === null ? "" : typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail)) },
   ]);
   cleanup.push(repeat(2, async (signal) => {
     const { events } = await look("events", { ...(instance && { instance }), args: after === undefined ? {} : { after } }, signal);
@@ -415,8 +457,8 @@ export function eventTable(instance, cleanup) {
   return list;
 }
 
-function events({ name, cleanup }, content) {
-  content.replaceChildren(eventTable(name, cleanup));
+function events({ instance, cleanup }, content) {
+  content.replaceChildren(eventTable(instance, cleanup));
 }
 
 // ----- all operations -----

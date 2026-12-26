@@ -1,6 +1,6 @@
 // Editing a draft, and carrying out a change in two steps: first everybody
 // sees what it means, then it happens.
-import { button, change, confirm, fieldControl, h, labelled, look, note, run, state, when } from "./page.js";
+import { button, change, confirm, fieldControl, h, icon, labelled, look, note, parseDocument, run, state, when } from "./page.js";
 import { t } from "./text.js";
 import { BUDGET, Draft, arrange, splitAddress } from "./draft.js";
 import { graphView } from "./graph.js";
@@ -20,11 +20,16 @@ export function editor({ draft, places = {}, editable, on = {} }) {
   let round = 0;
 
   const refresh = () => {
-    view.show(draft);
+    view.show(draft, places);
+    undo.disabled = !draft.past.length;
     showSide();
     showJson();
     clearTimeout(checking);
-    checking = setTimeout(check, 250);
+    if (editable) {
+      const asked = ++round;
+      verdict.replaceChildren(state("busy", t("The draft is being checked.")));
+      checking = setTimeout(() => check(asked), 250);
+    }
   };
   const changed = () => {
     refresh();
@@ -41,14 +46,16 @@ export function editor({ draft, places = {}, editable, on = {} }) {
 
   // ----- is it right? -----
 
-  const check = async () => {
-    if (!editable) return;
-    const asked = (round += 1);
+  const check = async (asked) => {
+    if (!draft.boxes().length) {
+      verdict.replaceChildren(state("quiet", t("Add a module to start drawing.")));
+      return;
+    }
     let answer;
     try {
       answer = await look("validate", { args: { template: draft.pinned() } });
     } catch (error) {
-      answer = { valid: false, problem: error.message, loops: [] };
+      answer = { valid: false, problem: error.message };
     }
     if (asked !== round) return;
     // The manager names the loops only if something is wrong.
@@ -69,10 +76,10 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     f();
     view.choose();
     changed();
-  }, { class: "danger" });
+  }, { class: "danger", symbol: "remove" });
 
   const labelControl = (name, label) => {
-    const control = h("input", { type: "text", maxlength: 64, required: true, value: label, disabled: !editable });
+    const control = h("input", { type: "text", maxlength: 80, required: true, value: label, disabled: !editable });
     control.addEventListener("change", () => {
       if (control.reportValidity()) { draft.setLabel(name, control.value); changed(); }
     });
@@ -124,7 +131,7 @@ export function editor({ draft, places = {}, editable, on = {} }) {
   const modulesOn = (addresses) => [...new Set(addresses.map((a) => splitAddress(a)[0]))].join(", ");
   const hubSide = (name) => {
     const hub = draft.section("hubs")[name];
-    const capacity = h("input", { type: "number", min: 1, max: 1_000_000, required: true, value: hub.capacity, disabled: !editable });
+    const capacity = h("input", { type: "number", min: 1, max: 65_536, required: true, value: hub.capacity, disabled: !editable });
     capacity.addEventListener("change", () => {
       if (capacity.reportValidity()) { draft.setCapacity(name, capacity.valueAsNumber); changed(); }
     });
@@ -145,7 +152,7 @@ export function editor({ draft, places = {}, editable, on = {} }) {
   };
 
   const templateSide = () => {
-    const label = h("input", { type: "text", maxlength: 64, required: true, value: draft.template.label, disabled: !editable });
+    const label = h("input", { type: "text", maxlength: 80, required: true, value: draft.template.label, disabled: !editable });
     label.addEventListener("change", () => {
       if (label.reportValidity()) { draft.change((d) => { d.label = label.value; }); changed(); }
     });
@@ -161,7 +168,7 @@ export function editor({ draft, places = {}, editable, on = {} }) {
           editable && button(t("Remove"), () => { draft.dropBudget(f.members); changed(); }));
       }),
       h("p", { class: "quiet" }, editable
-        ? t("Choose a module or hub to change it. To connect, drag from an output to an input or hub, or choose one after the other.")
+        ? t("Choose a module or hub to change it.")
         : t("Choose a module or hub to see its settings.")),
     ];
   };
@@ -180,21 +187,24 @@ export function editor({ draft, places = {}, editable, on = {} }) {
 
   const showJson = () => { json.value = JSON.stringify(draft.template, null, 2); };
   json.disabled = !editable;
-  const useJson = () => {
+  const useJson = (event) => run(event, async () => {
     try {
-      const template = JSON.parse(json.value);
+      const source = json.value;
+      const asked = round;
+      const template = parseDocument(source);
       if (template === null || typeof template !== "object" || Array.isArray(template)) throw new Error(t("A template is a JSON object."));
       const next = new Draft(template, draft.packages, draft.kept);
-      arrange(next); // fails if parts have a wrong shape
-      draft.change((d) => {
-        for (const key of Object.keys(d)) delete d[key];
-        Object.assign(d, template);
-      });
+      const answer = await look("validate", { args: { template } });
+      if (asked !== round || source !== json.value) return;
+      if (answer.malformed) throw new Error(answer.problem);
+      arrange(next);
+      draft.change(() => { draft.template = template; });
+      view.choose();
       changed();
     } catch (error) {
       note(t("This is not a template: {0}", error.message), "critical");
     }
-  };
+  });
 
   // ----- tools -----
 
@@ -210,30 +220,35 @@ export function editor({ draft, places = {}, editable, on = {} }) {
       changed();
       view.choose(draft.section("modules")[name] ? "module" : "copy", name);
     });
-    return select;
+    return h("label", { class: "add" }, icon("add"), select);
   };
   const packages = () => [...new Map(draft.packages.map((p) => [p.name, `${p.name}: ${p.summary}`])).entries()];
   const components = () => Object.keys(draft.section("components")).map((c) => [c, c]);
+  const undo = button(t("Undo"), () => { draft.undo(); changed(); }, { symbol: "undo" });
   const tools = h("div", { class: "row tools" },
     editable && adder(t("Add a module…"), packages, (p) => draft.addModule(p)),
     editable && components().length > 0 && adder(t("Add a copy of a component…"), components, (c) => draft.addCopy(c)),
-    editable && button(t("Undo"), () => { draft.undo(); changed(); }),
-    button(t("Arrange"), () => view.rearrange()),
-    button("−", () => view.zoomOut(), { "aria-label": t("Smaller") }),
-    button("+", () => view.zoomIn(), { "aria-label": t("Larger") }),
-    view.hint);
+    editable && undo,
+    button(t("Arrange"), () => view.rearrange(), { symbol: "arrange" }),
+    h("div", { class: "row zoom" },
+      button("−", () => view.zoomOut(), { "aria-label": t("Smaller") }), view.scale,
+      button("+", () => view.zoomIn(), { "aria-label": t("Larger") }),
+      button(t("Fit"), view.fit, { symbol: "fit" })));
 
-  const element = h("div", { class: "editor" }, tools,
-    h("div", { class: "split" }, view.element, side), verdict,
+  const guide = h("div", { class: "guide" },
+    h("span", { class: "legend in" }, t("Input")), h("span", { class: "legend out" }, t("Output")), view.hint);
+  const element = h("div", { class: "editor" },
+    h("div", { class: "workspace" }, tools,
+      h("div", { class: "split" }, h("div", { class: "drawing" }, view.element, guide), side)),
+    editable && verdict,
     h("details", { class: "source" }, h("summary", {}, t("Template as JSON")), json,
       editable && button(t("Use this text"), useJson)));
-  view.show(draft, places);
   refresh();
   return {
     element,
     showStatus: view.showStatus,
     get draft() { return draft; },
-    load: (next) => { draft = next; refresh(); },
+    load: (next, layout = places) => { draft = next; places = layout; view.choose(); refresh(); },
   };
 }
 
@@ -245,9 +260,23 @@ function effects(proposal) {
   const add = (key, kind, text, all = proposal[key]) => {
     if (all?.length) lines.push(h("li", {}, state(kind, text), h("strong", {}, all.join(", "))));
   };
-  add("added", "good", t("New modules:"));
+  const versions = (names) => names.map((name) => {
+    const info = proposal.packages?.[name];
+    return info ? name + " · " + info.package + " " + info.release : name;
+  });
+  if (proposal.label) {
+    const { before, after } = proposal.label;
+    lines.push(h("li", {}, state("good", t("Label")), h("strong", {}, before + " → " + after)));
+  }
+  if (proposal.limits) {
+    const { before, after } = proposal.limits;
+    const differences = Object.keys(after).filter((key) => before[key] !== after[key])
+      .map((key) => h("li", {}, key + " " + before[key] + " → " + after[key]));
+    lines.push(h("li", {}, state("warning", t("Limits")), h("ul", { class: "diff" }, differences)));
+  }
+  add("added", "good", t("New modules:"), versions(proposal.added));
   add("removed", "critical", t("Removed modules, which lose their state:"));
-  add("releases", "warning", t("Modules that change to another release:"));
+  add("releases", "warning", t("Modules that change to another release:"), versions(proposal.releases));
   add("modules", "good", t("Modules with other settings or labels:"));
   add("replaced", "warning", t("Modules that get a new process:"));
   add("closed", "warning", t("Outputs that accept nothing until their messages are consumed:"));
@@ -276,9 +305,13 @@ function effects(proposal) {
  */
 export function changePanel({ instance, title, args, base, done, tools }) {
   const place = h("div", { class: "plan" });
-  const clear = () => place.replaceChildren();
+  let revision = 0;
+  const clear = () => { revision += 1; place.replaceChildren(); };
   const plan = async () => {
+    clear();
+    const request = revision;
     const planned = await look("plan", { instance, args: args() });
+    if (request !== revision) return;
     const { proposal } = planned;
     if (base && base() !== proposal.base) {
       place.replaceChildren(state("critical", t("Somebody else has changed this instance: it is at version {0}, the draft was made for version {1}. Start again from the current configuration.", proposal.base, base())));
@@ -309,6 +342,6 @@ export function changePanel({ instance, title, args, base, done, tools }) {
         h("span", { class: "quiet" }, t("Valid until {0}", when(planned.expiresAt))))));
     apply.scrollIntoView({ block: "nearest" });
   };
-  const element = h("div", {}, h("div", { class: "row" }, title && button(title, (event) => run(event, plan), { class: "primary" }), tools), place);
+  const element = h("div", {}, h("div", { class: "row" }, title && button(title, (event) => run(event, plan), { class: "primary", symbol: "compare" }), tools), place);
   return { element, plan, clear };
 }

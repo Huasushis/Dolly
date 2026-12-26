@@ -26,8 +26,8 @@
 //! # Durability
 //!
 //! A module is told that a commit succeeded only after the data was flushed to
-//! the storage device. Publish and receive are not flushed on their own. They
-//! survive the end of any process, and a loss of power undoes them only
+//! the storage device. The host also flushes exchanges before showing them.
+//! A loss of power undoes unflushed transactions only
 //! together with everything later, so the file is always one consistent
 //! earlier moment and no confirmed commit is lost.
 
@@ -181,14 +181,7 @@ pub struct Snapshot {
     pub writable: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageStatus {
-    /// Waiting in the private queue of the sender.
-    Queued,
-    Published,
-    /// Not a message this module sent.
-    Unknown,
-}
+pub use dolly_wire::protocol::MessageStatus;
 
 /// Fill level of one queue, for operators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -295,6 +288,12 @@ struct Mirror {
     budgets: Vec<u64>,
     /// Hub that each input with several sources consumed from last.
     last_source: BTreeMap<String, String>,
+    /// Source already shown to the module by peek, until consumption.
+    peeked_source: BTreeMap<String, String>,
+    /// Last successful exchange per module, including across restarts.
+    last_move: BTreeMap<String, String>,
+    /// Publication receipts up to this version expired on discard.
+    expired_through: BTreeMap<String, u64>,
     /// Number of `delivery` rows that refer to a message.
     references: HashMap<(Arc<str>, u64), usize>,
     /// Waiting requests of operators, oldest first. Without empty queues.
@@ -404,7 +403,7 @@ pub struct Store {
     flush: Flush,
     /// Commits of modules are flushed by `flush` instead of one by one.
     deferred: bool,
-    /// A commit was made that may not have reached the storage device.
+    /// A commit or exchange may not have reached the storage device.
     unflushed: bool,
     /// The write-ahead log, for flushing it.
     log: Option<File>,
@@ -418,17 +417,21 @@ pub struct Store {
     mirror: Mirror,
     /// Possible moves of each module as the names used for rotation.
     moves: BTreeMap<String, Vec<exchange::Move>>,
-    /// Last successful move of each module. Not stored: after a restart the
-    /// rotation begins anew.
-    last_move: BTreeMap<String, String>,
     arrivals: HashMap<(String, String), Arc<Arrival>>,
     /// Outputs that accept nothing, because their connections are about to
     /// change. Not stored: a restart ends the attempt.
     sealed: BTreeSet<String>,
+    /// From the last successful check until commit or cancellation, queues
+    /// must fit both limits and sealed outputs must not publish.
+    pending_queue_limits: Option<Limits>,
     steps: Steps,
 }
 
 impl Store {
+    fn queue_limits(&self) -> &Limits {
+        self.pending_queue_limits.as_ref().unwrap_or(&self.limits)
+    }
+
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
@@ -519,7 +522,8 @@ impl Store {
         Ok(pages * number("PRAGMA page_size")?)
     }
 
-    fn is_full(&self) -> Result<bool> {
+    /// Whether the instance has reached its storage limit for new messages.
+    pub fn is_full(&self) -> Result<bool> {
         Ok(self.used_bytes()? >= self.limits.store_bytes)
     }
 
@@ -627,6 +631,9 @@ impl Store {
                 return Ok(MessageStatus::Queued);
             }
         }
+        if self.mirror.expired_through.get(module).is_some_and(|v| version <= *v) {
+            return Ok(MessageStatus::Expired);
+        }
         Ok(MessageStatus::Published)
     }
 
@@ -644,6 +651,16 @@ impl Store {
         let after = sources.keys().filter(|h| h.as_str() > last && waiting(h));
         let before = sources.keys().filter(|h| h.as_str() <= last && waiting(h));
         let Some(hub) = after.chain(before).next().cloned() else {
+            return Ok(None);
+        };
+        self.arrival(&hub, &port).map(Some)
+    }
+
+    /// The choice already shown to a module. Reading a candidate with
+    /// `head` alone does not make that choice final.
+    pub fn peeked_head(&mut self, module: &str, input: &str) -> Result<Option<Arc<Arrival>>> {
+        let port = format!("{module}.{input}");
+        let Some(hub) = self.mirror.peeked_source.get(&port).cloned() else {
             return Ok(None);
         };
         self.arrival(&hub, &port).map(Some)
@@ -690,10 +707,8 @@ impl Store {
                 return bad(format!("hub {name} holds {waiting} of {}", hub.capacity));
             }
         }
-        let inputs = self.mirror.subscriptions.values().flat_map(|s| s.values().map(|x| x.items()));
-        let outputs = self.mirror.outputs.values().map(|o| o.queue.len() as u64);
-        if inputs.chain(outputs).any(|n| n > self.limits.queue_items) {
-            return bad("a private queue exceeds its limit".into());
+        if let Some(problem) = self.queue_obstacles(&self.plan, &self.limits).into_iter().next() {
+            return bad(problem);
         }
         Ok(())
     }

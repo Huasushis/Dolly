@@ -55,6 +55,9 @@ pub struct ModuleStatus {
     /// There is no process, and there will be none until the worker says so.
     #[serde(skip)]
     pub suspended: bool,
+    /// The supervisor received the operator's command for the intended generation.
+    #[serde(skip)]
+    pub(crate) directive_received: bool,
 }
 
 impl ModuleStatus {
@@ -66,6 +69,7 @@ impl ModuleStatus {
             failures: 0,
             last_error: None,
             suspended: false,
+            directive_received: false,
         }
     }
 }
@@ -90,9 +94,9 @@ impl Assignment {
 
 pub enum Directive {
     /// End the current process, if any, and start a new one.
-    Restart,
+    Restart(u64),
     /// End the current process and keep the module stopped.
-    Quarantine,
+    Quarantine(u64),
     Assign(Box<Assignment>),
     /// End the current process and do not start another one.
     Suspend,
@@ -263,8 +267,18 @@ impl Supervisor {
                 directive = self.directives.recv() => match directive {
                     None => return Intent::Stop,
                     Some(directive) => match directive {
-                    Directive::Restart => return Intent::Restart,
-                    Directive::Quarantine => return Intent::Quarantine,
+                    Directive::Restart(generation) | Directive::Quarantine(generation) => {
+                        // A crash can replace the process between accepting a
+                        // command and reading it here.
+                        if generation == self.seat.view.borrow().generation {
+                            self.status.lock().expect("no panic while held").directive_received = true;
+                            return if matches!(directive, Directive::Restart(_)) {
+                                Intent::Restart
+                            } else {
+                                Intent::Quarantine
+                            };
+                        }
+                    }
                     Directive::Suspend => return Intent::Suspend,
                     Directive::Assign(new) => self.assigned = *new,
                     Directive::Continue { .. } => {}
@@ -329,7 +343,7 @@ impl Supervisor {
         self.enter(phase, |s| s.pid = None);
         loop {
             match self.asked().await {
-                Intent::Quarantine => self.enter(Phase::Quarantined, |_| ()),
+                Intent::Quarantine => self.enter(Phase::Quarantined, |_| {}),
                 Intent::Suspend if self.suspend().await => break,
                 Intent::Suspend if !self.is_over() => {}
                 Intent::Suspend | Intent::Restart | Intent::Stop => break,

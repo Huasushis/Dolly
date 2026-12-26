@@ -1,7 +1,7 @@
 //! Publish and receive: the two moves between a module's private queues and
 //! the hubs.
 
-use crate::{Flush, Item, Result, Store, StoreError};
+use crate::{Flush, Item, Mirror, Result, Store, StoreError, Writer};
 use dolly_graph::Graph;
 use dolly_wire::{ErrorCode, Rejection};
 use std::collections::BTreeMap;
@@ -72,10 +72,27 @@ pub(crate) fn moves(graph: &Graph) -> BTreeMap<String, Vec<Move>> {
     all
 }
 
+impl Mirror {
+    /// Save the choice in the same transaction as the exchange. Outputs with
+    /// only one possible move need no further writes after the first turn.
+    fn save_turn(&self, w: &Writer, module: &str, name: &str) -> Result<()> {
+        if self.last_move.get(module).is_none_or(|last| last != name) {
+            w.one(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_move/' || ?1, ?2)",
+                (module, name),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     fn is_possible(&self, kind: &Kind) -> bool {
         match kind {
             Kind::Publish { port } => {
+                if self.pending_queue_limits.is_some() && self.sealed.contains(port) {
+                    return false;
+                }
                 let Some((_, bytes)) = self.mirror.outputs[port].queue.front() else {
                     return false;
                 };
@@ -89,9 +106,10 @@ impl Store {
                 let s = &self.mirror.subscriptions[port][hub];
                 let state = &self.mirror.hubs[hub];
                 s.received < state.head
-                    && s.items() < self.limits.queue_items
+                    && s.items() < self.queue_limits().queue_items
                     && (s.items() == 0
-                        || s.bytes + state.item(s.received + 1).bytes <= self.limits.queue_bytes)
+                        || s.bytes + state.item(s.received + 1).bytes
+                            <= self.queue_limits().queue_bytes)
             }
         }
     }
@@ -100,7 +118,7 @@ impl Store {
     pub(crate) fn has_room(&self, hub: &str, bytes: u64) -> bool {
         let waiting = self.mirror.waiting(&self.graph, hub);
         waiting.items < self.graph.hubs[hub].capacity
-            && (waiting.items == 0 || waiting.bytes + bytes <= self.limits.hub_bytes)
+            && (waiting.items == 0 || waiting.bytes + bytes <= self.queue_limits().hub_bytes)
     }
 
     /// Whether an exchange for this module would do something.
@@ -120,7 +138,7 @@ impl Store {
         if current.paused {
             return Ok(Exchange::Paused);
         }
-        let last = self.last_move.get(module).map_or("", String::as_str);
+        let last = self.mirror.last_move.get(module).map_or("", String::as_str);
         let possible = || self.moves[module].iter().filter(|m| self.is_possible(&m.kind));
         let Some(next) = possible().find(|m| m.name.as_str() > last).or_else(|| possible().next())
         else {
@@ -128,14 +146,15 @@ impl Store {
         };
         let Move { name, kind } = next.clone();
         let done = match kind {
-            Kind::Publish { port } => self.publish(module, port)?,
-            Kind::Receive { hub, port } => self.receive(hub, port)?,
+            Kind::Publish { port } => self.publish(module, port, &name)?,
+            Kind::Receive { hub, port } => self.receive(module, hub, port, &name)?,
         };
-        self.last_move.insert(module.to_string(), name);
+        self.mirror.last_move.insert(module.to_string(), name);
+        self.unflushed = true;
         Ok(done)
     }
 
-    fn publish(&mut self, module: &str, port: String) -> Result<Exchange> {
+    fn publish(&mut self, module: &str, port: String, name: &str) -> Result<Exchange> {
         let (version, bytes) = *self.mirror.outputs[&port].queue.front().expect("is_possible");
         let hubs = self.plan.routes[&port].clone();
         let charged = self.plan.loop_of_output.get(&port).copied();
@@ -155,7 +174,8 @@ impl Store {
                     [members],
                 )?;
             }
-            w.one("DELETE FROM outbox WHERE port = ?1 AND version = ?2", (&port, version as i64))
+            w.one("DELETE FROM outbox WHERE port = ?1 AND version = ?2", (&port, version as i64))?;
+            mirror.save_turn(w, module, name)
         })?;
         let mirror = &mut self.mirror;
         let output = mirror.outputs.get_mut(&port).expect("is_possible");
@@ -179,12 +199,13 @@ impl Store {
         Ok(Exchange::Published { port, version, hubs })
     }
 
-    fn receive(&mut self, hub: String, port: String) -> Result<Exchange> {
-        self.transact(Flush::Later, |w, _| {
+    fn receive(&mut self, module: &str, hub: String, port: String, name: &str) -> Result<Exchange> {
+        self.transact(Flush::Later, |w, mirror| {
             w.one(
                 "UPDATE subscription SET received = received + 1 WHERE hub = ?1 AND port = ?2",
                 (&hub, &port),
-            )
+            )?;
+            mirror.save_turn(w, module, name)
         })?;
         let before = self.mirror.received_by_all(&self.graph, &hub);
         let sources = self.mirror.subscriptions.get_mut(&port).expect("a checked graph");

@@ -37,6 +37,10 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub struct StoredOperation {
     pub request: Value,
+    /// Earlier managers omitted the sequence condition even when given.
+    pub records_seq: bool,
+    /// Only when this instance's receipt proves the entire operation.
+    pub worker_iid: Option<String>,
     /// Name of the operator.
     pub by: String,
     /// `accepted`, `applied`, `rejected` or `unknown`.
@@ -47,8 +51,12 @@ pub struct StoredOperation {
 #[derive(Debug, Clone)]
 pub struct StoredPlan {
     pub iid: String,
+    /// A deployment can change without changing the worker's configuration.
+    pub seq: u64,
     pub base: u64,
     pub template: Value,
+    /// The package, release and digest reviewed for each module.
+    pub packages: Value,
     /// Contents of the new deployment file, if it changes too. Null: none.
     pub deployment: Option<Value>,
 }
@@ -124,6 +132,26 @@ impl Registry {
                  COMMIT;",
             )?;
         }
+        if version < 2 {
+            // Plans made by an older manager have no proof of which deployment
+            // was reviewed. An instance starts at 1, so 0 always needs a new plan.
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE plan ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE plan ADD COLUMN packages TEXT;
+                 ALTER TABLE operation ADD COLUMN records_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE operation ADD COLUMN worker_iid TEXT;
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
         let keep = settings.keep.clone();
         db.execute("DELETE FROM operation WHERE at < ?", [now() - keep.operation_days * 86_400])?;
         db.execute("DELETE FROM plan WHERE at < ?", [now() - keep.plan_minutes * 60])?;
@@ -176,18 +204,38 @@ impl Registry {
     }
 
     pub fn remove(&self, record: &Record) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        // Registering the same directory again starts its sequence at 1.
+        self.db.execute("DELETE FROM plan WHERE iid = ?", [&record.iid])?;
         self.db.execute("DELETE FROM layout WHERE iid = ?", [&record.iid])?;
-        self.db.execute("DELETE FROM instance WHERE iid = ?", [&record.iid]).map(drop)
+        self.db.execute("DELETE FROM instance WHERE iid = ?", [&record.iid])?;
+        transaction.commit()
     }
 
-    pub fn set_deployment(&self, iid: &str, deployment: &Value) -> Result<()> {
+    fn set_deployment(&self, iid: &str, deployment: &Value) -> Result<()> {
         let sql = "UPDATE instance SET deployment = ?, seq = seq + 1 WHERE iid = ?";
         self.db.execute(sql, params![deployment.to_string(), iid]).map(drop)
     }
 
-    /// Changes what an instance should be doing. Asking for a run is also the
-    /// review that ends a block. `replace` ends the current run first.
-    pub fn intend(&self, iid: &str, up: bool, replace: bool) -> Result<u64> {
+    /// No worker can recover an intent on behalf of the manager. The receipt,
+    /// event and change of intent must therefore share a transaction.
+    pub fn intend(&self, record: &Record, by: &str, id: &str, request: &Value) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        self.record_request(by, id, &record.name, request, None)?;
+        let result = if request["cmd"] == "deploy" {
+            self.set_deployment(&record.iid, &request["args"]["deploy"])?;
+            serde_json::json!({"effective": "at the next start"})
+        } else {
+            let seq = self.change_intent(&record.iid, request)?;
+            serde_json::json!({"seq": seq})
+        };
+        self.conclude(id, "applied", &result)?;
+        transaction.commit()
+    }
+
+    fn change_intent(&self, iid: &str, request: &Value) -> Result<u64> {
+        let up = request["cmd"] != "stop";
+        let replace = request["cmd"] == "restart";
         self.db.query_row(
             "UPDATE instance SET up = ?1, seq = seq + 1, blocked = NULL, boot = ?4,
                  failures = '[]', ending = CASE WHEN ?2 THEN epoch ELSE ending END
@@ -288,13 +336,15 @@ impl Registry {
     }
 
     pub fn operation(&self, id: &str) -> Result<Option<StoredOperation>> {
-        let sql = "SELECT request, state, result, by FROM operation WHERE id = ?";
+        let sql = "SELECT request, state, result, by, records_seq, worker_iid FROM operation WHERE id = ?";
         let read = |row: &Row| {
             Ok(StoredOperation {
                 request: json(&row.get::<_, String>(0)?),
                 state: row.get(1)?,
                 result: json(&row.get::<_, String>(2)?),
                 by: row.get(3)?,
+                records_seq: row.get(4)?,
+                worker_iid: row.get(5)?,
             })
         };
         self.db.query_row(sql, [id], read).optional()
@@ -302,19 +352,51 @@ impl Registry {
 
     /// Stores a request before anything is done about it, together with the
     /// event that tells who made it.
-    pub fn accept(&self, by: &str, id: &str, instance: &str, request: &Value) -> Result<()> {
+    pub fn accept(
+        &self,
+        by: &str,
+        id: &str,
+        instance: &str,
+        request: &Value,
+        worker_iid: Option<&str>,
+    ) -> Result<()> {
         let transaction = self.db.unchecked_transaction()?;
-        let sql = "INSERT INTO operation(id, request, state, result, at, by)
-                   VALUES(?, ?, 'accepted', 'null', ?, ?)";
-        self.db.execute(sql, params![id, request.to_string(), now(), by])?;
-        let command = request["cmd"].as_str().unwrap_or_default();
-        self.event_by(by, instance, command, &serde_json::json!({"op": id}))?;
+        self.record_request(by, id, instance, request, worker_iid)?;
         transaction.commit()
+    }
+
+    fn record_request(
+        &self,
+        by: &str,
+        id: &str,
+        instance: &str,
+        request: &Value,
+        worker_iid: Option<&str>,
+    ) -> Result<()> {
+        let sql =
+            "INSERT INTO operation(id, request, state, result, at, by, records_seq, worker_iid)
+                   VALUES(?, ?, 'accepted', 'null', ?, ?, 1, ?)";
+        self.db.execute(sql, params![id, request.to_string(), now(), by, worker_iid])?;
+        let command = request["cmd"].as_str().unwrap_or_default();
+        self.event_by(by, instance, command, &serde_json::json!({"op": id}))
     }
 
     pub fn conclude(&self, id: &str, state: &str, result: &Value) -> Result<()> {
         let sql = "UPDATE operation SET state = ?, result = ? WHERE id = ?";
         self.db.execute(sql, params![state, result.to_string(), id]).map(drop)
+    }
+
+    pub fn conclude_deployment(
+        &self,
+        id: &str,
+        result: &Value,
+        iid: &str,
+        deployment: &Value,
+    ) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        self.set_deployment(iid, deployment)?;
+        self.conclude(id, "applied", result)?;
+        transaction.commit()
     }
 
     /// When a plan made now can no longer be carried out, in seconds since 1970.
@@ -324,14 +406,17 @@ impl Registry {
 
     pub fn add_plan(&self, id: &str, plan: &StoredPlan) -> Result<()> {
         self.db.execute(
-            "INSERT INTO plan(id, iid, base, template, at, deployment) VALUES(?, ?, ?, ?, ?, ?)",
+            "INSERT INTO plan(id, iid, base, template, at, deployment, seq, packages)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 plan.iid,
                 plan.base,
                 plan.template.to_string(),
                 now(),
-                plan.deployment.as_ref().map(Value::to_string)
+                plan.deployment.as_ref().map(Value::to_string),
+                plan.seq,
+                plan.packages.to_string()
             ],
         )?;
         let oldest = now() - self.keep.plan_minutes * 60;
@@ -339,13 +424,16 @@ impl Registry {
     }
 
     pub fn plan(&self, id: &str) -> Result<Option<StoredPlan>> {
-        let sql = "SELECT iid, base, template, deployment FROM plan WHERE id = ? AND at >= ?";
+        let sql = "SELECT iid, base, template, deployment, seq, packages
+                   FROM plan WHERE id = ? AND at >= ?";
         let read = |row: &Row| {
             Ok(StoredPlan {
                 iid: row.get(0)?,
                 base: row.get(1)?,
                 template: json(&row.get::<_, String>(2)?),
                 deployment: row.get::<_, Option<String>>(3)?.map(|text| json(&text)),
+                seq: row.get(4)?,
+                packages: row.get::<_, Option<String>>(5)?.map_or(Value::Null, |text| json(&text)),
             })
         };
         self.db.query_row(sql, params![id, now() - self.keep.plan_minutes * 60], read).optional()
@@ -389,7 +477,7 @@ mod tests {
             assert_eq!(r.events("a", None, 9).unwrap()[0].kind, "start");
         }
         let r = Registry::open(&file, &Settings::default()).unwrap();
-        r.accept("web 1", "o2", "a", &serde_json::json!({"cmd": "stop"})).unwrap();
+        r.accept("web 1", "o2", "a", &serde_json::json!({"cmd": "stop"}), None).unwrap();
         r.event("b", "failed", &Value::Null).unwrap();
         let events = r.events("a", None, 1).unwrap();
         assert_eq!((events[0].kind.as_str(), events[0].by.as_str()), ("stop", "web 1"));

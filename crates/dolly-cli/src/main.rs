@@ -9,6 +9,7 @@ mod scaffold;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Runs independent programs as modules that exchange messages reliably.
 ///
@@ -133,7 +134,8 @@ enum PackageCommand {
     },
     /// List installed packages.
     List,
-    /// Delete an installed release.
+    /// Delete an installed release. Check every instance first. An instance
+    /// that still uses this release will fail to start again without it.
     Remove { name: String, release: String },
 }
 
@@ -155,8 +157,8 @@ struct RunArguments {
     #[arg(long)]
     until_idle: bool,
     /// Give up and stop after this time.
-    #[arg(long, value_name = "SECONDS")]
-    deadline: Option<f64>,
+    #[arg(long, value_name = "SECONDS", value_parser = deadline)]
+    deadline: Option<Duration>,
     /// Do not copy the modules' diagnostic output to standard error.
     #[arg(long, short)]
     quiet: bool,
@@ -171,6 +173,23 @@ struct RunArguments {
     /// Systemd lets this process divide its control group.
     #[arg(long, hide = true)]
     delegated: bool,
+}
+
+fn deadline(text: &str) -> Result<Duration, &'static str> {
+    let invalid = "give a finite number of seconds between 0 and 1000000000";
+    let seconds = text.parse::<f64>().map_err(|_| invalid)?;
+    if !(0.0..=1e9).contains(&seconds) {
+        return Err(invalid);
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+#[test]
+fn a_deadline_must_be_a_finite_duration() {
+    for text in ["NaN", "inf", "-inf", "-1", "1e30"] {
+        assert!(Cli::try_parse_from(["dolly", "run", "demo", "--deadline", text]).is_err());
+    }
+    assert_eq!(deadline("0.5"), Ok(Duration::from_millis(500)));
 }
 
 fn main() -> ExitCode {
