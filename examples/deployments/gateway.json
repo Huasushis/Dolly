@@ -1,0 +1,7 @@
+{
+  "format": 1, "zone": "container", "networks": [],
+  "services": {
+    "factor": {"kind":"gateway","protocol":"scale-1","host":"host.docker.internal","port":17800,"timeout_ms":3000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}

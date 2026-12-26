@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "meter",
+  "release": "1.0.0",
+  "summary": "Sends a running total, a fixed number of times per run or without end",
+  "stateFormat": 1,
+  "run": {"runtime": "python", "entry": "main.py"},
+  "ports": {"in": [], "out": ["v"]},
+  "fields": {
+    "step": {
+      "kind": "int", "min": 1, "max": 1000, "default": 1,
+      "description": "Added to the total for every message"
+    },
+    "count": {
+      "kind": "int", "min": 0, "max": 1000000, "default": 1,
+      "description": "Messages per run of the host, or 0 for no limit"
+    }
+  }
+}

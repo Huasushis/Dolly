@@ -18,6 +18,8 @@ pub struct Operation {
 
 #[derive(Debug, Clone)]
 pub enum Change {
+    /// Only record the operation. For actions that do not touch stored data.
+    Note,
     /// Suspend or permit new exchanges of modules. Private commits continue.
     Pause { modules: Vec<String>, paused: bool },
     /// Set the remaining budget of the loop with these members.
@@ -88,6 +90,9 @@ impl Store {
             return Ok(Outcome { result, repeated: true });
         }
         match change {
+            Change::Note => {
+                self.transact(Flush::Now, |w, _| record(w, operation, &result))?;
+            }
             Change::Pause { modules, paused } => {
                 for module in modules {
                     self.module(module)?;

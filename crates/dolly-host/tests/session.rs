@@ -1,0 +1,517 @@
+//! The wire protocol, seen by a client that writes raw frames.
+
+use dolly_graph::{Graph, Hub, Ports};
+use dolly_host::engine::{self, Handle};
+use dolly_host::session::{self, End, Peer};
+use dolly_store::{Change, Limits, Store};
+use dolly_wire::frame::{Decoder, encode};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, split};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// `A.x -> H -> B.q` and `B.y -> G -> A.p`; `A.free` is not connected.
+struct World {
+    engine: Handle,
+    _directory: tempfile::TempDir,
+}
+
+fn ports(inputs: &[&str], outputs: &[&str]) -> Ports {
+    let list = |p: &[&str]| p.iter().map(|s| s.to_string()).collect();
+    Ports { inputs: list(inputs), outputs: list(outputs) }
+}
+
+fn hub(from: &str, to: &str) -> Hub {
+    Hub { from: vec![from.into()], to: vec![to.into()], capacity: 2 }
+}
+
+fn world() -> World {
+    let directory = tempfile::tempdir().unwrap();
+    let graph = Graph {
+        rev: 1,
+        ports: BTreeMap::from([
+            ("A".into(), ports(&["p"], &["x", "free"])),
+            ("B".into(), ports(&["q"], &["y"])),
+        ]),
+        hubs: BTreeMap::from([("H".into(), hub("A.x", "B.q")), ("G".into(), hub("B.y", "A.p"))]),
+        feedback: vec![dolly_graph::Feedback {
+            members: vec!["A".into(), "B".into()],
+            budget: 1000,
+        }],
+    };
+    let limits = Limits { queue_items: 2, ..Limits::default() };
+    let identities = BTreeMap::from([("A".into(), "ma".into()), ("B".into(), "mb".into())]);
+    let path = directory.path().join("local.db");
+    let store = Store::create(&path, &graph, &limits, &identities, &Value::Null).unwrap();
+    let (engine, _) = engine::start(store, None).unwrap();
+    World { engine, _directory: directory }
+}
+
+struct Client {
+    reader: ReadHalf<DuplexStream>,
+    writer: WriteHalf<DuplexStream>,
+    decoder: Decoder,
+    session: JoinHandle<End>,
+    stop: watch::Sender<bool>,
+    next: u64,
+    generation: u64,
+}
+
+impl World {
+    async fn connect(&self, module: &'static str) -> Client {
+        let generation =
+            self.engine.call(move |e| e.start_generation(module).unwrap()).await.unwrap();
+        let ports =
+            if module == "A" { ports(&["p"], &["x", "free"]) } else { ports(&["q"], &["y"]) };
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = split(theirs);
+        let (stop, stopped) = watch::channel(false);
+        let engine = self.engine.clone();
+        let session = tokio::spawn(async move {
+            let peer = Peer { module: module.into(), generation, ports };
+            session::serve(engine, peer, r, w, stopped, |_| ()).await
+        });
+        let (reader, writer) = split(ours);
+        Client { reader, writer, decoder: Decoder::new(), session, stop, next: 0, generation }
+    }
+
+    async fn ready(&self, module: &'static str) -> Client {
+        let mut c = self.connect(module).await;
+        c.hello(module, &[]).await.unwrap();
+        c
+    }
+}
+
+impl Client {
+    async fn raw(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).await.unwrap();
+    }
+
+    async fn submit(&mut self, op: &str, p: Value) -> u64 {
+        self.next += 1;
+        let frame = encode(&json!({"id": self.next, "op": op, "p": p})).unwrap();
+        self.raw(&frame).await;
+        self.next
+    }
+
+    /// The next frame, or `None` when the host closed the connection.
+    async fn frame(&mut self) -> Option<Value> {
+        let mut buffer = [0; 4096];
+        loop {
+            if let Some(value) = self.decoder.next_frame().unwrap() {
+                return Some(value);
+            }
+            let read = self.reader.read(&mut buffer);
+            match tokio::time::timeout(Duration::from_secs(10), read).await.unwrap() {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.decoder.push(&buffer[..n]),
+            }
+        }
+    }
+
+    /// One request at a time: the answer is the next frame.
+    async fn ask(&mut self, op: &str, p: Value) -> Result<Value, String> {
+        let id = self.submit(op, p).await;
+        let answer = self.frame().await.expect("connected");
+        assert_eq!(answer["id"], id, "{answer}");
+        match answer.get("ok") {
+            Some(ok) => Ok(ok.clone()),
+            None => Err(answer["error"]["code"].as_str().unwrap().to_string()),
+        }
+    }
+
+    async fn hello(&mut self, module: &str, features: &[&str]) -> Result<Value, String> {
+        let (inputs, outputs) = if module == "A" {
+            (json!({"p": ["text", "json"]}), json!({"x": ["text", "json"], "free": ["text"]}))
+        } else {
+            (json!({"q": ["text"]}), json!({"y": ["json"]}))
+        };
+        self.ask(
+            "hello",
+            json!({"major": 1, "minor": 7, "features": features, "in": inputs, "out": outputs}),
+        )
+        .await
+    }
+
+    fn command(&self, n: u64, state: Value) -> Value {
+        json!({"gen": self.generation, "rev": 1, "n": n, "state": state})
+    }
+
+    async fn send(&mut self, n: u64, out: &str, data: Value) -> Result<Value, String> {
+        let mut p = self.command(n, json!(n));
+        p["send"] = json!({"out": out, "value": {"data": data}});
+        self.ask("apply", p).await
+    }
+
+    /// Waits until `get` satisfies the condition.
+    async fn until(&mut self, condition: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let now = self.ask("get", json!({})).await.unwrap();
+            if condition(&now) {
+                return now;
+            }
+            let wait = json!({"seen": now["clock"], "timeoutMs": 5000});
+            let changed = self.ask("wait", wait).await.unwrap();
+            assert_eq!(changed["changed"], true, "nothing happened after {now}");
+        }
+    }
+
+    async fn end(self) -> End {
+        tokio::time::timeout(Duration::from_secs(10), self.session).await.unwrap().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn messages_travel_between_two_modules_in_both_directions() {
+    let w = world();
+    let (mut a, mut b) = (w.ready("A").await, w.ready("B").await);
+    let sent = a.send(1, "x", json!({"k": "w", "n": 5})).await.unwrap();
+    assert_eq!(sent["v"], 1);
+    let now = b.until(|g| g["ready"] == json!(["q"])).await;
+    assert_eq!((&now["v"], &now["state"], &now["alarm"]), (&json!(0), &Value::Null, &json!(0)));
+    let head = b.ask("peek", json!({"in": "q"})).await.unwrap();
+    // B reads text only: the number is reported as missing.
+    assert_eq!(head["data"], json!({"k": "w"}));
+    assert_eq!(head["type"], json!({"k": "text"}));
+    assert_eq!((&head["alt"], &head["missing"]), (&json!({}), &json!(["n"])));
+    let mut p = b.command(1, json!({"seen": 1}));
+    p["take"] = head["token"].clone();
+    p["send"] =
+        json!({"out": "y", "value": {"data": {"about": head["ref"]}, "type": {"about": "json"}}});
+    b.ask("apply", p.clone()).await.unwrap();
+    // The identical command again: the same answer, no second effect.
+    let staged = b.ask("apply", p.clone()).await.unwrap()["staged"].clone();
+    p["state"] = json!(0);
+    assert_eq!(b.ask("apply", p).await, Err("CONFLICT".into()));
+    assert_eq!(b.ask("peek", json!({"in": "q"})).await.unwrap()["empty"], true);
+    a.until(|g| g["ready"] == json!(["p"])).await;
+    let back = a.ask("peek", json!({"in": "p"})).await.unwrap();
+    assert_eq!(back["data"]["about"], head["ref"]);
+    assert_eq!(b.ask("status", json!({"ref": staged})).await.unwrap()["status"], "published");
+    assert_eq!(a.ask("status", json!({"ref": staged})).await.unwrap()["status"], "unknown");
+    assert_eq!(a.ask("notify", json!({})).await.unwrap()["accepted"], true);
+    a.ask("bye", json!({})).await.unwrap();
+    assert_eq!(a.end().await, End::Bye);
+}
+
+#[tokio::test]
+async fn hello_comes_first_and_must_match_the_manifest() {
+    let w = world();
+    let mut c = w.connect("A").await;
+    assert_eq!(c.ask("get", json!({})).await, Err("BAD_SHAPE".into()));
+    let answer = c.hello("A", &["events/1", "bytes/1", "other/9"]).await.unwrap();
+    assert_eq!(answer["features"], json!(["events/1"]), "bytes/1 is reserved, not offered");
+    assert_eq!((&answer["major"], &answer["minor"]), (&json!(1), &json!(0)));
+    assert_eq!((&answer["maxFrame"], &answer["gen"]), (&json!(1048576), &json!(1)));
+    assert!(matches!(c.hello("A", &[]).await, Err(e) if e == "BAD_SHAPE"));
+    assert!(c.frame().await.is_none());
+
+    let refusals = [
+        (json!({"major": 2, "minor": 0, "features": [], "in": {}, "out": {}}), "UNSUPPORTED"),
+        (json!({"major": 1, "minor": 0, "features": [], "in": {}, "out": {}}), "BAD_SHAPE"),
+        (json!({"major": 1, "minor": 0, "features": [], "in": {}, "out": {}, "x": 1}), "BAD_SHAPE"),
+    ];
+    for (hello, code) in refusals {
+        let mut c = w.connect("A").await;
+        assert_eq!(c.ask("hello", hello).await, Err(code.into()));
+        if code == "UNSUPPORTED" {
+            assert!(c.frame().await.is_none(), "another major version ends the connection");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_requests_change_nothing() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    let ok = a.command(1, json!(1));
+    let changed = |field: &str, value: Value| {
+        let mut p = ok.clone();
+        p[field] = value;
+        p
+    };
+    let message = |data: Value| json!({"out": "x", "value": data});
+    let mut stateless = ok.clone();
+    stateless.as_object_mut().unwrap().remove("state");
+    let cases = [
+        ("apply", changed("gen", json!(9)), "FENCED"),
+        ("apply", changed("rev", json!(2)), "WRONG_REV"),
+        ("apply", changed("n", json!(2)), "VERSION"),
+        ("apply", changed("take", json!("t")), "NOT_HEAD"),
+        ("apply", changed("take", Value::Null), "BAD_SHAPE"),
+        ("apply", changed("other", json!(1)), "BAD_SHAPE"),
+        ("apply", stateless, "BAD_SHAPE"),
+        ("apply", changed("state", json!("s".repeat(262_143))), "TOO_LARGE"),
+        ("apply", changed("send", json!({"out": "p", "value": {"data": {"k": 1}}})), "DENIED"),
+        (
+            "apply",
+            changed("send", json!({"out": "free", "value": {"data": {"k": "t"}}})),
+            "NO_ROUTE",
+        ),
+        (
+            "apply",
+            changed("send", json!({"out": "free", "value": {"data": {"k": 1}}})),
+            "BAD_SHAPE",
+        ),
+        ("apply", changed("send", message(json!({"data": {}}))), "BAD_SHAPE"),
+        (
+            "apply",
+            changed("send", message(json!({"data": {"k": 1}, "type": {"j": "text"}}))),
+            "BAD_SHAPE",
+        ),
+        (
+            "apply",
+            changed("send", message(json!({"data": {"k": "b"}, "type": {"k": "image/png"}}))),
+            "BAD_SHAPE",
+        ),
+        (
+            "apply",
+            changed("send", message(json!({"data": {"k": "b".repeat(262_144)}}))),
+            "TOO_LARGE",
+        ),
+        ("peek", json!({"in": "x"}), "DENIED"),
+        ("peek", json!({}), "BAD_SHAPE"),
+        ("wake", json!({}), "BAD_SHAPE"),
+        ("wake", json!({"afterMs": 86_400_001}), "BAD_SHAPE"),
+        ("wait", json!({"seen": 0, "timeoutMs": 60_001}), "BAD_SHAPE"),
+        ("get", json!({"x": 1}), "BAD_SHAPE"),
+        ("begin", json!({"size": 1}), "UNSUPPORTED"),
+    ];
+    for (op, p, code) in cases {
+        let shown = p.to_string();
+        let shown = &shown[..shown.len().min(150)];
+        assert_eq!(a.ask(op, p.clone()).await, Err(code.into()), "{op} {shown}");
+    }
+    assert_eq!(a.ask("get", json!({})).await.unwrap()["v"], 0);
+    a.ask("apply", ok).await.unwrap();
+}
+
+#[tokio::test]
+async fn damaged_streams_end_the_connection() {
+    let mut huge = (1u32 << 20 | 1).to_be_bytes().to_vec();
+    huge.extend([b' '; 8]);
+    let frame = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
+    let cases = [
+        vec![0, 0, 0, 0],
+        huge,
+        frame(b"[1]"),
+        frame(br#"{"id":1,"id":2,"op":"get","p":{}}"#),
+        frame(br#"{"id":0,"op":"get","p":{}}"#),
+        frame(br#"{"op":"get","p":{}}"#),
+        frame(b"{\"id\":1,\"op\":\"\xff\",\"p\":{}}"),
+        frame(
+            format!(r#"{{"id":1,"op":"get","p":{}1{}}}"#, "[".repeat(40), "]".repeat(40))
+                .as_bytes(),
+        ),
+    ];
+    let w = world();
+    for bytes in cases {
+        let mut c = w.connect("A").await;
+        c.raw(&bytes).await;
+        assert!(c.frame().await.is_none());
+        assert!(matches!(c.end().await, End::Failed(_)));
+    }
+    // Half a frame, then the end of the stream.
+    let Client { mut writer, reader, session, stop, .. } = w.connect("A").await;
+    writer.write_all(&[0, 0, 0, 9, b'{']).await.unwrap();
+    writer.shutdown().await.unwrap();
+    assert!(matches!(session.await.unwrap(), End::Failed(_)));
+    drop((reader, stop));
+}
+
+#[tokio::test]
+async fn frames_may_arrive_byte_by_byte_or_joined() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    let get = |id: u64| encode(&json!({"id": id, "op": "get", "p": {}})).unwrap();
+    for byte in get(100) {
+        a.raw(&[byte]).await;
+    }
+    assert_eq!(a.frame().await.unwrap()["id"], 100);
+    a.raw(&[get(101), get(102), get(103)].concat()).await;
+    for id in 101..104 {
+        assert_eq!(a.frame().await.unwrap()["id"], id);
+    }
+}
+
+#[tokio::test]
+async fn unanswered_requests_are_limited_and_do_not_block_others() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    let clock = a.ask("get", json!({})).await.unwrap()["clock"].clone();
+    let wait = json!({"seen": clock, "timeoutMs": 60_000});
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(a.submit("wait", wait.clone()).await);
+    }
+    assert_eq!(a.ask("get", json!({})).await, Err("BUSY".into()));
+    // An alarm is a change, so it ends all of them.
+    w.engine.seat("A").update(|_| ());
+    for _ in 0..8 {
+        let answer = a.frame().await.unwrap();
+        assert_eq!(answer["ok"]["changed"], true);
+        waiting.retain(|id| answer["id"] != *id);
+    }
+    assert!(waiting.is_empty());
+
+    // Two commands at once: one is refused, whichever order they are stored in.
+    let first = a.command(1, json!("first"));
+    a.submit("apply", first).await;
+    let second = a.command(2, json!("second"));
+    a.submit("apply", second).await;
+    let answers = [a.frame().await.unwrap(), a.frame().await.unwrap()];
+    assert_eq!(answers.iter().filter(|x| x["error"]["code"] == "BUSY").count(), 1, "{answers:?}");
+    assert_eq!(answers.iter().filter(|x| x["ok"]["v"] == 1).count(), 1);
+
+    // The same id twice, while the first is unanswered.
+    let clock = a.ask("get", json!({})).await.unwrap()["clock"].clone();
+    let id = a.submit("wait", json!({"seen": clock, "timeoutMs": 60_000})).await;
+    let again = encode(&json!({"id": id, "op": "get", "p": {}})).unwrap();
+    a.raw(&again).await;
+    assert!(matches!(a.end().await, End::Failed(_)));
+}
+
+#[tokio::test]
+async fn alarms_replace_each_other_and_can_be_cancelled() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    let first = a.ask("wake", json!({"afterMs": 60_000})).await.unwrap()["alarm"].clone();
+    let started = Instant::now();
+    let second = a.ask("wake", json!({"afterMs": 50})).await.unwrap()["alarm"].clone();
+    assert_eq!((first, &second), (json!(1), &json!(2)));
+    assert!(a.ask("get", json!({})).await.unwrap()["due"].is_u64());
+    let rung = a.until(|g| g["alarm"] == second).await;
+    assert!(started.elapsed() >= Duration::from_millis(49), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(rung["due"], Value::Null);
+    a.ask("wake", json!({"afterMs": 30})).await.unwrap();
+    a.ask("wake", json!({"afterMs": null})).await.unwrap();
+    let now = a.ask("get", json!({})).await.unwrap();
+    assert_eq!(now["due"], Value::Null);
+    let quiet = a.ask("wait", json!({"seen": now["clock"], "timeoutMs": 80})).await.unwrap();
+    assert_eq!(quiet["changed"], false);
+    assert_eq!(a.ask("get", json!({})).await.unwrap()["alarm"], second);
+}
+
+#[tokio::test]
+async fn bye_ends_waits_early_and_then_the_connection() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    let clock = a.ask("get", json!({})).await.unwrap()["clock"].clone();
+    let wait = a.submit("wait", json!({"seen": clock, "timeoutMs": 60_000})).await;
+    let bye = a.submit("bye", json!({})).await;
+    let started = Instant::now();
+    assert_eq!(a.frame().await.unwrap()["id"], wait);
+    assert_eq!(a.frame().await.unwrap()["id"], bye);
+    assert!(a.frame().await.is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(a.end().await, End::Bye);
+}
+
+#[tokio::test]
+async fn a_full_output_does_not_stop_the_other_direction() {
+    let w = world();
+    let (mut a, mut b) = (w.ready("A").await, w.ready("B").await);
+    // B never reads: 2 in its inbox, 2 in the hub, 2 waiting to be published.
+    let mut n = 0;
+    loop {
+        match a.send(n + 1, "x", json!({"k": "w"})).await {
+            Ok(_) => n += 1,
+            Err(code) => {
+                assert_eq!(code, "WOULD_BLOCK");
+                let now = a.ask("get", json!({})).await.unwrap();
+                if now["writable"] == json!([]) && n == 6 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert!(n <= 6);
+    }
+    // Private work and the other direction continue.
+    let p = a.command(n + 1, json!("still working"));
+    a.ask("apply", p).await.unwrap();
+    b.send(1, "y", json!({"n": 1})).await.unwrap();
+    a.until(|g| g["ready"] == json!(["p"])).await;
+    // One consumed message makes room for one more.
+    let token = b.ask("peek", json!({"in": "q"})).await.unwrap()["token"].clone();
+    let mut p = b.command(2, Value::Null);
+    p["take"] = token;
+    b.ask("apply", p).await.unwrap();
+    a.until(|g| g["writable"] == json!(["x"])).await;
+}
+
+#[tokio::test]
+async fn pausing_stops_exchanges_but_not_private_work() {
+    let w = world();
+    let (mut a, mut b) = (w.ready("A").await, w.ready("B").await);
+    let change = |paused| Change::Pause { modules: vec!["A".into()], paused };
+    w.engine.call(move |e| e.control(None, &change(true), Value::Null).unwrap()).await.unwrap();
+    a.send(1, "x", json!({"k": "1"})).await.unwrap();
+    a.send(2, "x", json!({"k": "2"})).await.unwrap();
+    let clock = b.ask("get", json!({})).await.unwrap()["clock"].clone();
+    let wait = b.ask("wait", json!({"seen": clock, "timeoutMs": 100})).await.unwrap();
+    assert_eq!(wait["changed"], false, "nothing arrives while the sender is paused");
+    w.engine.call(move |e| e.control(None, &change(false), Value::Null).unwrap()).await.unwrap();
+    for (n, k) in [(1, "1"), (2, "2")] {
+        b.until(|g| g["ready"] == json!(["q"])).await;
+        let head = b.ask("peek", json!({"in": "q"})).await.unwrap();
+        assert_eq!(head["data"]["k"], k);
+        let mut p = b.command(n, Value::Null);
+        p["take"] = head["token"].clone();
+        b.ask("apply", p).await.unwrap();
+    }
+    assert_eq!(b.ask("peek", json!({"in": "q"})).await.unwrap()["empty"], true);
+}
+
+#[tokio::test]
+async fn a_replaced_process_cannot_change_anything() {
+    let w = world();
+    let mut old = w.ready("A").await;
+    let new = w.ready("A").await;
+    let stale = old.command(1, json!("late"));
+    assert_eq!(old.ask("apply", stale).await, Err("FENCED".into()));
+    assert_eq!((old.generation, new.generation), (1, 2));
+}
+
+#[tokio::test]
+async fn notices_arrive_only_when_asked_for() {
+    let w = world();
+    let mut b = w.connect("B").await;
+    b.hello("B", &["events/1"]).await.unwrap();
+    let mut a = w.ready("A").await;
+    a.send(1, "x", json!({"k": "w"})).await.unwrap();
+    loop {
+        let notice = b.frame().await.unwrap();
+        assert_eq!(notice, json!({"event": "ready", "p": {}}));
+        if !w.engine.seat("B").view.borrow().ready.is_empty() {
+            break;
+        }
+    }
+    w.engine.seat("B").update(|v| v.stopping = true);
+    while b.frame().await.unwrap()["event"] != "stopping" {}
+    // The other end hears nothing it did not ask for.
+    w.engine.seat("A").update(|v| v.stopping = true);
+    a.ask("get", json!({})).await.unwrap();
+    a.stop.send(true).unwrap();
+    assert_eq!(a.end().await, End::Stopped);
+}
+
+#[tokio::test]
+async fn a_module_that_does_not_read_is_disconnected() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    // Never read the answers. The buffer in between holds 64 KiB.
+    let mut p = a.command(1, json!("s".repeat(200_000)));
+    p["rev"] = json!(1);
+    a.ask("apply", p).await.unwrap();
+    let started = Instant::now();
+    let get = encode(&json!({"id": 900, "op": "get", "p": {}})).unwrap();
+    while !a.session.is_finished() && started.elapsed() < Duration::from_secs(20) {
+        let write = a.writer.write_all(&get);
+        let _ = tokio::time::timeout(Duration::from_millis(100), write).await;
+    }
+    assert!(matches!(a.end().await, End::Failed(m) if m.contains("does not read")));
+}

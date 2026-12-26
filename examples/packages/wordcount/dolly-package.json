@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "wordcount",
+  "release": "1.0.0",
+  "summary": "Counts the words of several texts at the same time",
+  "stateFormat": 1,
+  "run": {"runtime": "python", "entry": "main.py", "start": "on-demand"},
+  "ports": {"in": ["text"], "out": ["count"]},
+  "fields": {
+    "parallel": {
+      "kind": "int", "min": 1, "max": 8, "default": 4,
+      "description": "Texts worked on at the same time"
+    },
+    "delayMs": {
+      "kind": "int", "min": 0, "max": 60000, "default": 0,
+      "description": "Pretend that counting takes this long"
+    }
+  }
+}

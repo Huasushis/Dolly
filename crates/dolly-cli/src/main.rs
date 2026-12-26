@@ -1,0 +1,149 @@
+//! The `dolly` command.
+
+mod commands;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// Runs independent programs as modules that exchange messages reliably.
+///
+/// Exit status: 0 on success, 1 if the command failed, 2 if it was used
+/// wrongly, 3 if an instance ran but a module did not work.
+#[derive(Parser)]
+#[command(name = "dolly", version, max_term_width = 100)]
+struct Cli {
+    /// Directory for installed packages and the manager.
+    #[arg(long, global = true, env = "DOLLY_HOME", value_name = "DIR")]
+    home: Option<PathBuf>,
+    /// Print results as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write, test and check module packages.
+    #[command(subcommand)]
+    Module(ModuleCommand),
+    /// Install and list packages.
+    #[command(subcommand)]
+    Package(PackageCommand),
+    /// Check a template, and optionally a deployment file, without running anything.
+    Plan {
+        template: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        deploy: Option<PathBuf>,
+    },
+    /// Show how the connections of two templates differ.
+    Diff { old: PathBuf, new: PathBuf },
+    /// Create an instance in a new directory.
+    Init { root: PathBuf, template: PathBuf },
+    /// Run an instance in the foreground until Ctrl+C.
+    Run(RunArguments),
+    /// Show the identity, configuration and stored data of a stopped instance.
+    Inspect { root: PathBuf },
+    /// Create a new instance with the same template, without any data.
+    Clone {
+        source: PathBuf,
+        target: PathBuf,
+        /// Label of the new instance.
+        #[arg(long)]
+        label: String,
+    },
+    /// Change a stopped instance to a new template.
+    Apply {
+        root: PathBuf,
+        template: PathBuf,
+        /// Configuration version the change is based on, see `inspect`.
+        #[arg(long, value_name = "CFG")]
+        base: u64,
+        /// Allow the change to add or remove modules and connections.
+        #[arg(long)]
+        connections: bool,
+        /// Only show what would change.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Accept an instance directory that was moved. Its original must be gone.
+    Adopt { root: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ModuleCommand {
+    /// Create a new package that already works.
+    New {
+        directory: PathBuf,
+        #[arg(long, value_enum, default_value = "python")]
+        language: Language,
+        /// Package name. The name of the directory if absent.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Check the manifest and files of a package.
+    Check { directory: PathBuf },
+    /// Run the test cases in the package's `tests` directory.
+    Test {
+        directory: PathBuf,
+        /// Run only cases whose file name contains this text.
+        #[arg(long)]
+        only: Option<String>,
+        /// Show the module's diagnostic output for passed cases too.
+        #[arg(long, short)]
+        verbose: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Language {
+    Python,
+    Node,
+    Rust,
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    /// Copy packages into the package directory. Do this only for packages you
+    /// trust: their programs run with your rights.
+    Install {
+        #[arg(required = true)]
+        directories: Vec<PathBuf>,
+    },
+    /// List installed packages.
+    List,
+    /// Delete an installed release.
+    Remove { name: String, release: String },
+}
+
+#[derive(clap::Args)]
+struct RunArguments {
+    root: PathBuf,
+    /// Where the needed services are.
+    #[arg(long, value_name = "FILE")]
+    deploy: Option<PathBuf>,
+    /// Stop when all modules are waiting and no message can move.
+    #[arg(long)]
+    until_idle: bool,
+    /// Give up and stop after this time.
+    #[arg(long, value_name = "SECONDS")]
+    deadline: Option<f64>,
+    /// Do not copy the modules' diagnostic output to standard error.
+    #[arg(long, short)]
+    quiet: bool,
+    /// Identity of this run, set by the manager.
+    #[arg(long, hide = true)]
+    epoch: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match commands::execute(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("dolly: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

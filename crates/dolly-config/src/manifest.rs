@@ -1,0 +1,218 @@
+//! `dolly-package.json`: what a module package declares about itself.
+
+use crate::{Result, check_format, check_name, ensure, fail};
+use dolly_graph::Ports;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const FILE_NAME: &str = "dolly-package.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Manifest {
+    pub format: u64,
+    pub name: String,
+    /// `major.minor.patch`.
+    pub release: String,
+    /// One line for people choosing a package.
+    #[serde(default)]
+    pub summary: String,
+    /// Version of the private state layout. Increase it when older state
+    /// cannot be read any more.
+    pub state_format: u64,
+    pub run: Run,
+    pub ports: Ports,
+    #[serde(default)]
+    pub fields: BTreeMap<String, Field>,
+    /// Services the module connects to by itself, by role.
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceNeed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub runtime: Runtime,
+    /// Program file, relative to the package directory.
+    pub entry: String,
+    #[serde(default)]
+    pub start: Start,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    /// `python3 entry`
+    Python,
+    /// `node entry`
+    Node,
+    /// The entry is an executable file.
+    Native,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Start {
+    /// The process runs as long as the instance does.
+    #[default]
+    Resident,
+    /// The process is started when a message waits and may end when done.
+    OnDemand,
+}
+
+/// A parameter that instance templates may set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "lowercase")]
+pub enum Field {
+    Int {
+        min: i64,
+        max: i64,
+        default: i64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
+    Bool {
+        default: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
+    Choice {
+        options: Vec<String>,
+        default: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
+    /// Free text. Not for passwords or keys: values are stored and shown.
+    #[serde(rename_all = "camelCase")]
+    Text {
+        max_length: u64,
+        default: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceNeed {
+    /// Name of the application protocol, such as `scale-1`. A deployment can
+    /// only bind a service that declares the same protocol.
+    pub protocol: String,
+    pub required: bool,
+}
+
+const INT_RANGE: std::ops::RangeInclusive<i64> = -(1 << 31)..=(1 << 31) - 1;
+
+impl Manifest {
+    pub fn validate(&self) -> Result<()> {
+        check_format(self.format)?;
+        check_name("package name", &self.name)?;
+        ensure(parse_release(&self.release).is_some(), || {
+            format!("release {:?} must have the form 1.2.3", self.release)
+        })?;
+        ensure(self.summary.chars().count() <= 200, || "summary exceeds 200 characters".into())?;
+        ensure((1..=65_535).contains(&self.state_format), || {
+            "stateFormat must be in 1..=65535".into()
+        })?;
+        check_entry(&self.run.entry)?;
+        for (side, ports) in [("in", &self.ports.inputs), ("out", &self.ports.outputs)] {
+            ensure(ports.len() <= 32, || format!("more than 32 ports in {side:?}"))?;
+            let mut seen = BTreeSet::new();
+            for port in ports {
+                check_name("port", port)?;
+                ensure(seen.insert(port), || format!("port {port} is listed twice in {side:?}"))?;
+            }
+        }
+        ensure(self.fields.len() <= 64, || "more than 64 fields".into())?;
+        for (name, field) in &self.fields {
+            check_name("field", name)?;
+            field.validate().map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
+        }
+        ensure(self.services.len() <= 64, || "more than 64 services".into())?;
+        for (role, need) in &self.services {
+            check_name("service role", role)?;
+            check_name("protocol", &need.protocol)?;
+        }
+        Ok(())
+    }
+}
+
+/// The program must be a plain relative path inside the package.
+fn check_entry(entry: &str) -> Result<()> {
+    let inside = !entry.is_empty()
+        && !entry.contains(['\0', '\\'])
+        && entry.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    ensure(inside, || format!("run.entry {entry:?} must be a relative path inside the package"))
+}
+
+pub fn parse_release(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split('.').map(|p| {
+        let digits = (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| p.parse().ok()).flatten()
+    });
+    let release = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(release)
+}
+
+impl Field {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Field::Int { min, max, .. } => {
+                ensure(INT_RANGE.contains(min) && INT_RANGE.contains(max) && min <= max, || {
+                    "min and max must be 32-bit integers with min <= max".into()
+                })?;
+            }
+            Field::Bool { .. } => {}
+            Field::Choice { options, .. } => {
+                let distinct: BTreeSet<_> = options.iter().collect();
+                ensure(
+                    distinct.len() == options.len() && (1..=64).contains(&options.len()),
+                    || "options must be 1 to 64 distinct names".into(),
+                )?;
+                options.iter().try_for_each(|o| check_name("option", o))?;
+            }
+            Field::Text { max_length, .. } => {
+                ensure((1..=4096).contains(max_length), || "maxLength must be in 1..=4096".into())?;
+            }
+        }
+        self.check(&self.default()).map_err(|e| crate::ConfigError(format!("default: {e}")))
+    }
+
+    pub fn default(&self) -> Value {
+        match self {
+            Field::Int { default, .. } => (*default).into(),
+            Field::Bool { default, .. } => (*default).into(),
+            Field::Choice { default, .. } | Field::Text { default, .. } => default.clone().into(),
+        }
+    }
+
+    /// Whether a value may be assigned. Types are never converted.
+    pub fn check(&self, value: &Value) -> Result<()> {
+        let ok = match self {
+            Field::Int { min, max, .. } => {
+                value.as_i64().is_some_and(|n| (*min..=*max).contains(&n))
+            }
+            Field::Bool { .. } => value.is_boolean(),
+            Field::Choice { options, .. } => {
+                value.as_str().is_some_and(|s| options.iter().any(|o| o == s))
+            }
+            Field::Text { max_length, .. } => {
+                value.as_str().is_some_and(|s| s.chars().count() as u64 <= *max_length)
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+        fail(match self {
+            Field::Int { min, max, .. } => format!("{value} is not an integer in {min}..={max}"),
+            Field::Bool { .. } => format!("{value} is not true or false"),
+            Field::Choice { options, .. } => {
+                format!("{value} is not one of {}", options.join(", "))
+            }
+            Field::Text { max_length, .. } => {
+                format!("the value is not a string of at most {max_length} characters")
+            }
+        })
+    }
+}

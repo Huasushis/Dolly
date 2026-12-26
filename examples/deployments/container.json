@@ -1,0 +1,7 @@
+{
+  "format": 1, "zone": "container", "networks": ["work"],
+  "services": {
+    "factor": {"kind":"compose","network":"work","protocol":"scale-1","host":"factor","port":7800,"timeout_ms":3000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}

@@ -1,0 +1,7 @@
+{
+  "format": 1, "zone": "host", "networks": [],
+  "services": {
+    "factor": {"kind":"unix","protocol":"scale-1","path":"/run/dolly-services/factor.sock","timeout_ms":3000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}

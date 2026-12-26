@@ -1,0 +1,7 @@
+{
+  "format": 1, "zone": "host", "networks": [],
+  "services": {
+    "factor": {"kind":"loopback","protocol":"scale-1","host":"127.0.0.1","port":17800,"timeout_ms":3000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}

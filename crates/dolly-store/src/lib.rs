@@ -193,6 +193,8 @@ pub struct Levels {
     pub outputs: BTreeMap<String, Level>,
     /// By hub: messages that some subscription has not received.
     pub hubs: BTreeMap<String, Level>,
+    /// By hub: number of messages ever published there.
+    pub positions: BTreeMap<String, u64>,
     /// By `hub/input`: received, unconsumed messages.
     pub inputs: BTreeMap<String, Level>,
     /// Remaining publications by loop members.
@@ -463,6 +465,7 @@ impl Store {
         Ok(Levels {
             outputs: m.outputs.iter().map(|(p, o)| (p.clone(), output(o))).collect(),
             hubs: m.hubs.keys().map(|h| (h.clone(), m.waiting(&self.graph, h))).collect(),
+            positions: m.hubs.iter().map(|(h, s)| (h.clone(), s.head)).collect(),
             inputs,
             loops: loops.map(|(l, b)| (l.members.clone(), *b)).collect(),
             file_bytes: self.used_bytes()?,
@@ -656,6 +659,6 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| (b as char).to_digit(16);
     let canonical = text.len() % 2 == 0 && !text.bytes().any(|b| b.is_ascii_uppercase());
     canonical.then_some(())?;
-    let pairs = text.as_bytes().chunks_exact(2);
-    pairs.map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    pairs.iter().map(|[a, b]| Some((digit(*a)? * 16 + digit(*b)?) as u8)).collect()
 }

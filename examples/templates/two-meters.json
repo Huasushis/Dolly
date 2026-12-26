@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "label": "Two meters, two tallies",
+  "defaults": {"tally": {"factor": 2}},
+  "modules": {
+    "L": {"package": "meter", "label": "Left", "set": {"step": 2}},
+    "R": {"package": "meter", "label": "Right", "set": {"step": 3}},
+    "U": {"package": "tally", "label": "Upper"},
+    "V": {"package": "tally", "label": "Lower", "set": {"factor": 5}}
+  },
+  "hubs": {
+    "H": {"from": ["L.v", "R.v"], "to": ["U.x", "V.x"], "capacity": 4}
+  }
+}

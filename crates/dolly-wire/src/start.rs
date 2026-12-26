@@ -29,6 +29,10 @@ pub struct StartConfig {
     pub state_format: u64,
     /// Version of the instance configuration the values come from.
     pub cfg: u64,
+    /// `resident`, or `on-demand` if the process may end when it has no work.
+    pub start: String,
+    /// Which of the module's own ports are connected to anything.
+    pub connected: Connected,
     /// Identity of this run of the host. All modules started by one host
     /// process see the same value; it changes when the host restarts.
     pub run: String,
@@ -37,6 +41,14 @@ pub struct StartConfig {
     pub values: BTreeMap<String, Value>,
     /// Services bound to this module, by role. Unbound optional roles are absent.
     pub services: BTreeMap<String, ServiceAddress>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Connected {
+    #[serde(rename = "in")]
+    pub inputs: Vec<String>,
+    #[serde(rename = "out")]
+    pub outputs: Vec<String>,
 }
 
 /// Where to reach a service, seen from the module process.

@@ -1,0 +1,529 @@
+/**
+ * Write a Dolly module in JavaScript.
+ *
+ * Copy this file into your package, next to your program. It needs Node.js 20
+ * or newer and nothing else.
+ *
+ *     import { Module } from "./dolly-module.mjs";
+ *
+ *     const module = new Module({ inputs: { x: ["json"] }, outputs: { y: ["json"] } });
+ *
+ *     module.onMessage("x", { sends: "y" }, (step) => {
+ *       step.state = (step.state ?? 0) + 1; // how many so far
+ *       step.send("y", { v: step.message.data.v * 2 });
+ *     });
+ *
+ *     await module.run();
+ *
+ * A handler works on one *step*. When it returns (or its promise resolves),
+ * three things are saved together or not at all: the new state, the removal
+ * of the message it was called for, and the message it sent. If the program
+ * dies first, none of them happened and the handler is called again after the
+ * restart. Handlers never overlap.
+ *
+ * The full guide is docs/module-guide.md in the Dolly repository.
+ */
+
+import fs from "node:fs";
+import { Console } from "node:console";
+
+export const VERSION = "1.0.0";
+
+const MAX_FRAME = 1 << 20;
+const MAX_WAIT_MS = 60_000;
+const MAX_IN_FLIGHT = 8;
+
+/** The host refused a request. Nothing was changed. */
+export class Refused extends Error {
+  constructor(op, { code, message = "", retry = false }) {
+    super(`${op}: ${code}: ${message}`);
+    this.name = "Refused";
+    Object.assign(this, { op, code, retry });
+  }
+}
+
+/** The connection to the host ended. */
+export class Disconnected extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "Disconnected";
+  }
+}
+
+/** Finds what JSON or the host would reject, while the caller is known. */
+function check(value, path) {
+  switch (typeof value) {
+    case "string":
+      if (!value.isWellFormed()) throw new TypeError(`${path}: not valid Unicode`);
+      return;
+    case "boolean":
+      return;
+    case "number":
+      if (!Number.isFinite(value)) throw new RangeError(`${path}: ${value} is not finite`);
+      if (Number.isInteger(value) && !Number.isSafeInteger(value) && Math.abs(value) < 1e21) {
+        throw new RangeError(`${path}: ${value} exceeds the exact integer range; use a string`);
+      }
+      return;
+    case "object":
+      if (value === null) return;
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) check(value[i], `${path}[${i}]`);
+        return;
+      }
+      if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+        throw new TypeError(`${path}: only plain objects can be saved or sent`);
+      }
+      for (const [k, v] of Object.entries(value)) {
+        check(k, `${path} key`);
+        check(v, `${path}[${JSON.stringify(k)}]`);
+      }
+      return;
+    default:
+      throw new TypeError(`${path}: ${typeof value} cannot be saved or sent`);
+  }
+}
+
+/**
+ * Requests to the host. Most modules only need `Module`. The operations are
+ * described in docs/protocol.md.
+ */
+export class Connection {
+  #writer;
+  #open = new Map();
+  #lastId = 0;
+  #closed = null;
+  #queued = [];
+  /** Called for every notice from the host. */
+  onEvent = () => {};
+
+  constructor(reader, writer) {
+    this.#writer = writer;
+    writer.on?.("error", () => {});
+    this.#read(reader);
+  }
+
+  /**
+   * Uses the pipes the host connected to this process. Afterwards
+   * `console.log` writes to the log instead of damaging the protocol.
+   */
+  static standard() {
+    globalThis.console = new Console(process.stderr, process.stderr);
+    const writer = { write: process.stdout.write.bind(process.stdout), on() {} };
+    process.stdout.on("error", () => {});
+    process.stdout.write = process.stderr.write.bind(process.stderr);
+    return new Connection(process.stdin, writer);
+  }
+
+  /** Sends a request. Resolves with the `ok` part of the answer. */
+  request(op, parameters = {}) {
+    return new Promise((resolve, reject) => {
+      this.#queued.push({ op, parameters, resolve, reject });
+      this.#send();
+    });
+  }
+
+  #send() {
+    while (this.#queued.length > 0 && (this.#closed || this.#open.size < MAX_IN_FLIGHT)) {
+      const { op, parameters, resolve, reject } = this.#queued.shift();
+      if (this.#closed) {
+        reject(this.#closed);
+        continue;
+      }
+      const id = ++this.#lastId;
+      const body = Buffer.from(JSON.stringify({ id, op, p: parameters }));
+      if (body.length > MAX_FRAME) {
+        const message = `the request has ${body.length} bytes`;
+        reject(new Refused(op, { code: "TOO_LARGE", message }));
+        continue;
+      }
+      this.#open.set(id, { op, resolve, reject });
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(body.length);
+      this.#writer.write(Buffer.concat([header, body]));
+    }
+  }
+
+  async #read(reader) {
+    let reason = "the host closed the connection";
+    try {
+      let pending = [];
+      let size = 0;
+      for await (const chunk of reader) {
+        pending.push(chunk);
+        size += chunk.length;
+        while (size >= 4) {
+          let all = pending.length === 1 ? pending[0] : Buffer.concat(pending);
+          const length = all.readUInt32BE(0);
+          if (length === 0 || length > MAX_FRAME) throw new Error("the host sent a bad frame");
+          pending = [all];
+          if (size < 4 + length) break;
+          this.#deliver(JSON.parse(all.toString("utf8", 4, 4 + length)));
+          all = all.subarray(4 + length);
+          pending = [all];
+          size = all.length;
+        }
+      }
+    } catch (error) {
+      reason = error.message;
+    }
+    this.#closed = new Disconnected(reason);
+    for (const { reject } of this.#open.values()) reject(this.#closed);
+    this.#open.clear();
+    this.#send();
+    this.onEvent("disconnected");
+  }
+
+  #deliver(frame) {
+    if ("event" in frame) {
+      this.onEvent(frame.event);
+      return;
+    }
+    const { op, resolve, reject } = this.#open.get(frame.id);
+    this.#open.delete(frame.id);
+    if ("ok" in frame) resolve(frame.ok);
+    else reject(new Refused(op, frame.error));
+    this.#send();
+  }
+}
+
+/** What a handler sees and decides. Saved as a whole when it returns. */
+export class Step {
+  #module;
+  kept = false;
+  sent = null;
+
+  constructor(module, state, message) {
+    this.#module = module;
+    /** The saved state of this module: any JSON value, `null` at first. */
+    this.state = state;
+    /**
+     * The message this step is about, or `null`:
+     * `port`, `ref` (the same after a restart, so it can serve as a key that
+     * keeps an external action from being carried out twice), `data`, `type`,
+     * `alt`, and `missing` (entries in a format this input does not accept).
+     */
+    this.message = message;
+  }
+
+  /**
+   * Sends a message when the step is saved. At most one per step. `type` names
+   * the format of entries that are neither plain text nor plain JSON. `alt`
+   * describes entries for readers that do not know their format. Nothing is
+   * sent if the output is not connected.
+   */
+  send(port, data, { type, alt } = {}) {
+    if (this.sent) throw new Error("a step can send one message; keep the rest in the state");
+    if (!Object.hasOwn(this.#module.outputs, port)) {
+      throw new RangeError(`"${port}" is not an output of this module`);
+    }
+    const value = { data };
+    if (type && Object.keys(type).length > 0) value.type = type;
+    if (alt && Object.keys(alt).length > 0) value.alt = alt;
+    check(value, "message");
+    this.sent = { out: port, value: structuredClone(value) };
+  }
+
+  /** Leaves the message waiting. The handler is called for it again after
+   * something else changed. */
+  keep() {
+    this.kept = true;
+  }
+}
+
+/**
+ * Connects handlers to the host and runs them one at a time.
+ *
+ * `inputs` and `outputs` list the ports from the package manifest with the
+ * formats read or sent there. The two built-in formats are `text` for strings
+ * and `json` for everything else.
+ */
+export class Module {
+  #sources = [];
+  #nextSource = 0;
+  #starting = [];
+  #ending = [];
+  #soon = [];
+  #timers = [];
+  #alarmAt = null;
+  #background = 0;
+  #stopping = false;
+  #waiting = null;
+  #notifyLocal = () => {};
+  #fixed;
+
+  constructor({ inputs = {}, outputs = {}, connection, config } = {}) {
+    if (!config) {
+      const number = process.env.DOLLY_CONFIG_FD;
+      if (number === undefined) {
+        console.error("This program is a Dolly module. Start it with: dolly module test");
+        process.exit(1);
+      }
+      config = JSON.parse(fs.readFileSync(Number(number), "utf8"));
+      fs.closeSync(Number(number));
+    }
+    /** The whole startup configuration. */
+    this.config = config;
+    /** Name of this module in its instance. */
+    this.name = config.module;
+    /** Parameters, by field name. */
+    this.values = config.values;
+    /** Addresses of bound services, by role. */
+    this.services = config.services;
+    this.inputs = inputs;
+    this.outputs = outputs;
+    this.connection = connection ?? Connection.standard();
+  }
+
+  // ----- what can cause a step -----
+
+  /**
+   * Calls the handler for the first waiting message of an input. If the
+   * handler sends to an output, name it in `sends`. It is then only called
+   * while that output has room, and other handlers continue in the meantime.
+   */
+  onMessage(port, options, handler) {
+    if (typeof options === "function") [options, handler] = [{}, options];
+    if (!Object.hasOwn(this.inputs, port)) {
+      throw new RangeError(`"${port}" is not an input of this module`);
+    }
+    this.#register(port, options.sends, handler);
+  }
+
+  /** Calls the handler while an output has room. If it does not send anything
+   * it is called again after something changed. */
+  onWritable(port, handler) {
+    this.#register(undefined, port, handler);
+  }
+
+  #register(port, sends, handler) {
+    if (sends !== undefined && !Object.hasOwn(this.outputs, sends)) {
+      throw new RangeError(`"${sends}" is not an output of this module`);
+    }
+    // `tried` is the control counter at which the handler had nothing to do.
+    this.#sources.push({ port, sends, handler, tried: null });
+  }
+
+  /** Calls the handler once per process, before any other. */
+  onStart(handler) {
+    this.#starting.push(handler);
+  }
+
+  /** Calls the handler before an orderly end. Not called after a crash. */
+  onStop(handler) {
+    this.#ending.push(handler);
+  }
+
+  /** Calls the handler repeatedly. Calls that are overdue are not made up for. */
+  every(seconds, handler) {
+    this.#timers.push({ at: performance.now() + seconds * 1000, handler, period: seconds * 1000 });
+  }
+
+  /** Calls the handler once, later. Forgotten when the process ends: to
+   * survive a restart, keep the time in the state and use `onStart`. */
+  callLater(seconds, handler) {
+    this.#timers.push({ at: performance.now() + seconds * 1000, handler, period: null });
+    this.#notifyLocal();
+  }
+
+  /** Calls the handler as one of the next steps. */
+  callSoon(handler) {
+    this.#soon.push(handler);
+    this.#notifyLocal();
+  }
+
+  /**
+   * Lets `work()` run while the module continues, then calls
+   * `then(step, { value })` or `then(step, { error })`. Unfinished work is lost
+   * when the process ends: record what has to be repeated in the state before,
+   * and start it again in `onStart`.
+   */
+  inBackground(work, then) {
+    this.#background++;
+    const finished = (result) => {
+      this.#background--;
+      this.callSoon((step) => then(step, result));
+    };
+    Promise.resolve()
+      .then(work)
+      .then((value) => finished({ value }), (error) => finished({ error }));
+  }
+
+  /** Whether an input or output is connected to anything in this instance. */
+  connected(port) {
+    const ends = this.config.connected;
+    return ends.in.includes(port) || ends.out.includes(port);
+  }
+
+  /** Ends `run` after the current step. */
+  stop() {
+    this.#stopping = true;
+    this.#notifyLocal();
+  }
+
+  // ----- the loop -----
+
+  /** Runs until the host stops the module. */
+  async run() {
+    this.connection.onEvent = (name) => {
+      if (name === "stopping" || name === "disconnected") this.stop();
+    };
+    const answer = await this.connection.request("hello", {
+      major: 1, minor: 0, features: ["events/1"], in: this.inputs, out: this.outputs,
+    });
+    this.#fixed = { gen: answer.gen, rev: answer.rev };
+    for (const handler of this.#starting) {
+      await this.#step(await this.connection.request("get"), handler);
+    }
+    // An on-demand module ends after this time without work.
+    const linger = this.config.start === "on-demand" ? 5000 : null;
+    let idleSince = performance.now();
+    while (!this.#stopping) {
+      const now = await this.connection.request("get");
+      if (await this.#runOne(now)) {
+        idleSince = performance.now();
+        continue;
+      }
+      let limit = null;
+      if (linger !== null && this.#timers.length === 0 && this.#background === 0) {
+        limit = idleSince + linger;
+        if (performance.now() >= limit) break;
+      }
+      await this.#sleep(now.clock, limit);
+    }
+    for (const handler of this.#ending) {
+      await this.#step(await this.connection.request("get"), handler);
+    }
+    await this.connection.request("bye");
+    process.stdin.destroy();
+  }
+
+  /** Performs at most one step. Every cause gets its turn. */
+  async #runOne(now) {
+    const causes = this.#sources.length + 2;
+    for (let offset = 0; offset < causes; offset++) {
+      const i = (this.#nextSource + offset) % causes;
+      let done;
+      if (i < this.#sources.length) {
+        done = await this.#trySource(this.#sources[i], now);
+      } else if (i === this.#sources.length) {
+        done = this.#soon.length > 0 && (await this.#step(now, this.#soon.shift()));
+      } else {
+        done = await this.#runTimer(now);
+      }
+      if (done) {
+        this.#nextSource = i + 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #trySource(source, now) {
+    const { port, sends, handler } = source;
+    if (source.tried === now.clock) return false;
+    if (sends !== undefined && !now.writable.includes(sends)) {
+      if (port === undefined || this.connected(sends)) return false;
+    }
+    if (port === undefined) return this.#step(now, handler, null, undefined, source);
+    if (!now.ready.includes(port)) return false;
+    const head = await this.connection.request("peek", { in: port });
+    const { token, ref, data, type, alt, missing } = head;
+    return this.#step(now, handler, { port, ref, data, type, alt, missing }, token, source);
+  }
+
+  async #runTimer(now) {
+    this.#timers.sort((a, b) => a.at - b.at);
+    const first = this.#timers[0];
+    if (!first || first.at > performance.now()) return false;
+    this.#timers.shift();
+    if (first.period !== null) {
+      this.#timers.push({ ...first, at: performance.now() + first.period });
+    }
+    return this.#step(now, first.handler);
+  }
+
+  async #step(now, handler, message = null, token, source) {
+    const before = JSON.stringify(now.state);
+    const step = new Step(this, now.state, message);
+    await handler(step);
+    if (step.state === undefined) step.state = null;
+    check(step.state, "state");
+    const command = { ...this.#fixed, n: now.v + 1, state: step.state };
+    if (token !== undefined && !step.kept) command.take = token;
+    if (step.sent && this.connected(step.sent.out)) command.send = step.sent;
+    const moves = "take" in command || "send" in command;
+    const saves = moves || JSON.stringify(step.state) !== before;
+    // Do not call again until something other than this step changed.
+    if (source && !moves) source.tried = now.clock + Number(saves);
+    if (saves) await this.#save(command);
+    return true;
+  }
+
+  /** Repeats the identical command until it is stored. Gives up when the
+   * module is told to stop: the step then never happened. */
+  async #save(command) {
+    for (let pause = 10; ; ) {
+      try {
+        await this.connection.request("apply", command);
+        return;
+      } catch (error) {
+        if (!(error instanceof Refused) || !error.retry) throw error;
+        if (this.#stopping) return;
+        if (error.code === "WOULD_BLOCK") {
+          const now = await this.connection.request("get");
+          if (!now.writable.includes(command.send.out)) {
+            await this.#waitForChange(now.clock, null, () => this.#stopping);
+          }
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, pause));
+          pause = Math.min(pause * 2, 1000);
+        }
+      }
+    }
+  }
+
+  async #sleep(clock, limit) {
+    let wanted = this.#timers.length > 0 ? Math.min(...this.#timers.map((t) => t.at)) : null;
+    // A pending alarm tells the host that this module is not idle.
+    if (wanted === null && this.#background > 0) {
+      wanted = this.#alarmAt ?? performance.now() + 3_600_000;
+    }
+    if (wanted !== this.#alarmAt) {
+      let afterMs = null;
+      if (wanted !== null) {
+        afterMs = Math.min(Math.max(0, Math.ceil(wanted - performance.now())), 86_400_000);
+      }
+      await this.connection.request("wake", { afterMs });
+      this.#alarmAt = wanted;
+    }
+    await this.#waitForChange(clock, limit, () => this.#stopping || this.#soon.length > 0);
+    if (wanted !== null && performance.now() >= wanted) this.#alarmAt = null;
+  }
+
+  /** Returns when the host's counter differs from `clock`, when `local` holds,
+   * or at `limit`. */
+  async #waitForChange(clock, limit, local) {
+    if (!this.#waiting) {
+      const waiting = { done: false };
+      waiting.answer = this.connection
+        .request("wait", { seen: clock, timeoutMs: MAX_WAIT_MS })
+        .finally(() => (waiting.done = true));
+      this.#waiting = waiting;
+    }
+    const waiting = this.#waiting;
+    if (!waiting.done && !local()) {
+      let timer;
+      const woken = new Promise((resolve) => {
+        this.#notifyLocal = resolve;
+        if (limit !== null) timer = setTimeout(resolve, Math.max(0, limit - performance.now()));
+      });
+      await Promise.race([waiting.answer.catch(() => {}), woken]);
+      clearTimeout(timer);
+      this.#notifyLocal = () => {};
+    }
+    if (waiting.done) {
+      this.#waiting = null;
+      await waiting.answer;
+    }
+  }
+}

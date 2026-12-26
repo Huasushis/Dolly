@@ -32,11 +32,15 @@ pub enum Exchange {
     Idle,
     Published {
         port: String,
-        hubs: Vec<String>,
+        /// The commit that queued the message.
+        version: u64,
+        /// Hubs and the position the message got there.
+        hubs: Vec<(String, u64)>,
     },
     Received {
         hub: String,
         port: String,
+        sequence: u64,
         /// Every subscription has now received one more message, so the
         /// writers of the hub gained a free place.
         freed: bool,
@@ -164,7 +168,12 @@ impl Store {
         if let Some(l) = charged {
             mirror.budgets[l] -= 1;
         }
-        Ok(Exchange::Published { port, hubs })
+        let positions = hubs.into_iter().map(|h| {
+            let head = mirror.hubs[&h].head;
+            (h, head)
+        });
+        let hubs = positions.collect();
+        Ok(Exchange::Published { port, version, hubs })
     }
 
     fn receive(&mut self, hub: String, port: String) -> Result<Exchange> {
@@ -179,7 +188,8 @@ impl Store {
         let subscription = sources.get_mut(&hub).expect("a checked graph");
         subscription.received += 1;
         subscription.bytes += self.mirror.hubs[&hub].item(subscription.received).bytes;
+        let sequence = subscription.received;
         let freed = self.mirror.received_by_all(&self.graph, &hub) > before;
-        Ok(Exchange::Received { hub, port, freed })
+        Ok(Exchange::Received { hub, port, sequence, freed })
     }
 }

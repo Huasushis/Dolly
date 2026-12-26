@@ -1,0 +1,27 @@
+[package]
+name = "dolly-host"
+description = "Runs one Dolly instance: storage, scheduling and module processes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dolly-config.workspace = true
+dolly-graph.workspace = true
+dolly-json.workspace = true
+dolly-schedule.workspace = true
+dolly-store.workspace = true
+dolly-wire.workspace = true
+getrandom = "0.4"
+rustix = { version = "1.1", features = ["fs", "process", "mm", "pipe", "net", "thread"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.55", features = ["rt", "io-util", "macros", "net", "process", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

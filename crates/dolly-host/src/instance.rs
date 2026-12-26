@@ -1,0 +1,435 @@
+//! The directory of an instance: creation, locking, identity, configuration.
+//!
+//! ```text
+//! ROOT/instance.json          identity, written once
+//! ROOT/state/local.db         all data and the configuration, see dolly-store
+//! ROOT/state/modules/ID/data  working directory of one module
+//! ROOT/state/cache/ID         temporary files of one module, may be deleted
+//! ROOT/state/logs/            diagnostic output of the modules
+//! ROOT/run/worker.sock        control socket of the running worker
+//! ```
+//!
+//! The lock is held on the directory itself, so renaming files inside cannot
+//! release it. The identity file records which directory it belongs to. A
+//! copied directory is therefore not mistaken for the original; use `clone`
+//! to make a second instance and `adopt` after moving one.
+
+use crate::{HostError, Result, fail, new_id};
+use dolly_config::{Library, Plan, ResolvedModule, Template, check_label};
+use dolly_graph::Difference;
+use dolly_store::{Change, Operation, Store};
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const IDENTITY_FILE: &str = "instance.json";
+
+/// File system identifier and inode number, as text because both may exceed
+/// the integers that JSON represents exactly.
+type Place = String;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub format: u64,
+    /// This instance.
+    pub iid: String,
+    /// Its data. Differs from `iid` so that data can be told from its owner.
+    pub volume: String,
+    root: Place,
+    state: Place,
+}
+
+/// What is stored as the configuration of an instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Configuration {
+    pub template: Template,
+    pub modules: BTreeMap<String, ResolvedModule>,
+    pub members: BTreeMap<String, Member>,
+}
+
+/// The installed copy of a module: its identity and its data directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub mid: String,
+    directory: Place,
+}
+
+/// An instance directory that this process has locked.
+#[derive(Debug)]
+pub struct Instance {
+    pub root: PathBuf,
+    pub identity: Identity,
+    _lock: OwnedFd,
+}
+
+/// The difference between the current and a proposed configuration.
+#[derive(Debug, Clone, Serialize)]
+pub struct Proposal {
+    /// Configuration version the comparison is based on.
+    pub base: u64,
+    /// Modules whose parameters, release or label change.
+    pub modules: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// Changed connections, if any. They can only change while stopped.
+    pub connections: Option<Difference>,
+    /// Waiting messages that have to be consumed before the connections change.
+    pub obstacles: Vec<String>,
+    #[serde(skip)]
+    plan: Plan,
+    #[serde(skip)]
+    template: Template,
+}
+
+impl Proposal {
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.connections.is_none()
+    }
+}
+
+fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
+    result.map_err(|e| HostError(format!("{}: {e}", path.display())))
+}
+
+fn sync(path: &Path) -> Result<()> {
+    io(path, fs::File::open(path).and_then(|f| f.sync_all()))
+}
+
+fn make_directory(path: &Path) -> Result<()> {
+    io(path, fs::DirBuilder::new().mode(0o700).create(path))
+}
+
+/// Checks that `path` is a directory only its owner can use, and identifies it.
+/// The file system identifier is used instead of the device number, because
+/// device numbers may change when the machine restarts.
+fn place(path: &Path) -> Result<Place> {
+    let meta = io(path, fs::symlink_metadata(path))?;
+    let private = meta.is_dir()
+        && meta.uid() == rustix::process::geteuid().as_raw()
+        && meta.mode() & 0o077 == 0;
+    if !private {
+        return fail(format!("{}: must be a directory accessible only to you", path.display()));
+    }
+    let system = io(path, rustix::fs::statvfs(path).map_err(Into::into))?;
+    Ok(format!("{:016x}-{}", system.f_fsid, meta.ino()))
+}
+
+/// Replaces a file so that readers see the old or the new content.
+fn replace(path: &Path, content: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("new");
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    };
+    io(path, write())?;
+    sync(path.parent().expect("a file has a directory"))
+}
+
+impl Configuration {
+    pub fn read(store: &Store) -> Result<Configuration> {
+        serde_json::from_value(store.configuration().clone())
+            .map_err(|e| HostError(format!("the stored configuration is not readable: {e}")))
+    }
+
+    fn write(&self) -> Value {
+        serde_json::to_value(self).expect("a configuration serializes")
+    }
+
+    pub fn identities(&self) -> BTreeMap<String, String> {
+        self.members.iter().map(|(name, m)| (name.clone(), m.mid.clone())).collect()
+    }
+}
+
+pub fn data_directory(root: &Path, mid: &str) -> PathBuf {
+    root.join("state/modules").join(mid).join("data")
+}
+
+fn add_member(root: &Path) -> Result<Member> {
+    let mid = new_id("m");
+    let directory = data_directory(root, &mid);
+    let parent = directory.parent().expect("has a parent").to_path_buf();
+    make_directory(&parent)?;
+    make_directory(&directory)?;
+    sync(&parent)?;
+    sync(parent.parent().expect("has a parent"))?;
+    Ok(Member { mid, directory: place(&directory)? })
+}
+
+/// Creates a new instance in a directory that must not exist yet.
+pub fn init(root: &Path, template: &Template, library: &Library) -> Result<Value> {
+    let plan = template.compile(library, 1, &BTreeMap::new())?;
+    make_directory(root)?;
+    let built = build(root, template, &plan);
+    if built.is_err() {
+        // Nothing has used the directory yet, and this call created it.
+        let _ = fs::remove_dir_all(root);
+    }
+    built
+}
+
+fn build(root: &Path, template: &Template, plan: &Plan) -> Result<Value> {
+    for directory in ["state", "state/modules", "state/cache", "state/logs", "run"] {
+        make_directory(&root.join(directory))?;
+    }
+    let mut members = BTreeMap::new();
+    for name in plan.modules.keys() {
+        members.insert(name.clone(), add_member(root)?);
+    }
+    let configuration =
+        Configuration { template: template.clone(), modules: plan.modules.clone(), members };
+    let store = Store::create(
+        &root.join("state/local.db"),
+        &plan.graph,
+        &plan.limits,
+        &configuration.identities(),
+        &configuration.write(),
+    )?;
+    drop(store);
+    sync(&root.join("state"))?;
+    let identity = Identity {
+        format: 1,
+        iid: new_id("i"),
+        volume: new_id("d"),
+        root: place(root)?,
+        state: place(&root.join("state"))?,
+    };
+    // Written last: a directory without it is not an instance.
+    replace(&root.join(IDENTITY_FILE), &serde_json::to_vec_pretty(&identity).expect("serializes"))?;
+    if let Some(parent) = root.canonicalize().ok().as_deref().and_then(Path::parent) {
+        sync(parent)?;
+    }
+    Ok(json!({
+        "iid": identity.iid, "cfg": 1, "label": template.label,
+        "modules": configuration.members.iter().map(|(n, m)| (n.clone(), json!(m.mid)))
+            .collect::<serde_json::Map<_, _>>(),
+    }))
+}
+
+/// Creates a new instance with the same template. Identities, data, waiting
+/// messages and service bindings are not copied.
+pub fn clone(source: &Path, target: &Path, label: &str, library: &Library) -> Result<Value> {
+    check_label(label)?;
+    let template = {
+        let source = Instance::open(source)?;
+        let mut configuration = Configuration::read(&source.store()?)?;
+        // Keep the exact releases, or a copy could behave differently.
+        for (name, entry) in &mut configuration.template.modules {
+            entry.release = Some(configuration.modules[name].release.clone());
+        }
+        configuration.template
+    };
+    init(target, &Template { label: label.to_string(), ..template }, library)
+}
+
+/// Accepts a directory that was moved to a new place. The caller confirms
+/// that the original no longer exists; otherwise two instances would claim the
+/// same identity.
+pub fn adopt(root: &Path) -> Result<Identity> {
+    let (mut identity, lock) = lock(root)?;
+    let instance = Instance { root: root.to_path_buf(), identity: identity.clone(), _lock: lock };
+    let mut store = Store::open(&root.join("state/local.db"))?;
+    let mut configuration = Configuration::read(&store)?;
+    for member in configuration.members.values_mut() {
+        member.directory = place(&data_directory(root, &member.mid))?;
+    }
+    let change = Change::Configure {
+        base: store.cfg(),
+        configuration: configuration.write(),
+        limits: store.limits().clone(),
+    };
+    store.control(None, &change, Value::Null)?;
+    drop(store);
+    identity.root = place(root)?;
+    identity.state = place(&root.join("state"))?;
+    replace(&root.join(IDENTITY_FILE), &serde_json::to_vec_pretty(&identity).expect("serializes"))?;
+    drop(instance);
+    Ok(identity)
+}
+
+/// Error text for a directory that another process has locked.
+pub const IN_USE: &str = "the instance is in use by another process";
+
+fn lock(root: &Path) -> Result<(Identity, OwnedFd)> {
+    place(root)?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
+    let directory = io(root, rustix::fs::open(root, flags, Mode::empty()).map_err(Into::into))?;
+    match rustix::fs::flock(&directory, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return fail(format!("{}: {IN_USE}", root.display())),
+        Err(e) => return io(root, Err(e.into())),
+    }
+    Ok((read_identity(root)?, directory))
+}
+
+/// Reads the identity without locking, for looking up a registered instance.
+pub fn read_identity(root: &Path) -> Result<Identity> {
+    let file = root.join(IDENTITY_FILE);
+    if !file.exists() {
+        return fail(format!("{} is not a Dolly instance", root.display()));
+    }
+    let identity: Identity = dolly_config::read(&file)?;
+    if identity.format != 1 {
+        return fail(format!("{}: unsupported format {}", file.display(), identity.format));
+    }
+    Ok(identity)
+}
+
+impl Instance {
+    /// Locks an instance and checks that the directory is the registered one.
+    pub fn open(root: &Path) -> Result<Instance> {
+        let (identity, lock) = lock(root)?;
+        if identity.root != place(root)? || identity.state != place(&root.join("state"))? {
+            return fail(format!(
+                "{}: this is a copy, or it was moved. Use `dolly clone` for a second instance, \
+                 or `dolly adopt` if the original is gone",
+                root.display()
+            ));
+        }
+        Ok(Instance { root: root.to_path_buf(), identity, _lock: lock })
+    }
+
+    /// Opens the database and checks that every module directory is in place.
+    pub fn store(&self) -> Result<Store> {
+        let store = Store::open(&self.root.join("state/local.db"))?;
+        let configuration = Configuration::read(&store)?;
+        for (name, member) in &configuration.members {
+            let directory = data_directory(&self.root, &member.mid);
+            if place(&directory)? != member.directory {
+                return fail(format!("module {name}: {} was replaced", directory.display()));
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn summary(&self) -> Result<Value> {
+        let store = self.store()?;
+        let configuration = Configuration::read(&store)?;
+        let mut modules = serde_json::Map::new();
+        for (name, resolved) in &configuration.modules {
+            let s = store.snapshot(name)?;
+            let entry = json!({
+                "mid": configuration.members[name].mid,
+                "label": configuration.template.modules[name].label,
+                "package": resolved.package, "release": resolved.release, "values": resolved.values,
+                "gen": s.generation, "v": s.version, "paused": s.paused,
+            });
+            modules.insert(name.clone(), entry);
+        }
+        Ok(json!({
+            "iid": self.identity.iid, "label": configuration.template.label, "cfg": store.cfg(),
+            "rev": store.graph().rev, "modules": modules, "levels": store.levels()?,
+        }))
+    }
+}
+
+/// Compares a template with the current configuration without changing anything.
+pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<Proposal> {
+    let current = Configuration::read(store)?;
+    let old = store.graph();
+    // Compiled as the next version of the connections, and only used as such
+    // if the connections really differ.
+    let mut plan = template.compile(library, old.rev + 1, &current.modules)?;
+    plan.check_continuity(&current.modules)?;
+    let difference =
+        dolly_graph::compare(old, &plan.graph).map_err(|e| HostError(e.to_string()))?;
+    let connections = (!difference.is_empty()).then_some(difference);
+    let obstacles = if connections.is_some() { store.obstacles(&plan.graph)? } else { Vec::new() };
+    if connections.is_none() {
+        plan.graph = old.clone();
+    }
+    let names = |a: &BTreeMap<String, ResolvedModule>, b: &BTreeMap<String, ResolvedModule>| {
+        a.keys().filter(|n| !b.contains_key(*n)).cloned().collect::<Vec<_>>()
+    };
+    let changed = |name: &&String| {
+        current.modules.get(*name).is_some_and(|old| {
+            *old != plan.modules[*name]
+                || current.template.modules[*name].label != template.modules[*name].label
+        })
+    };
+    Ok(Proposal {
+        base: store.cfg(),
+        modules: plan.modules.keys().filter(changed).cloned().collect(),
+        added: names(&plan.modules, &current.modules),
+        removed: names(&current.modules, &plan.modules),
+        connections,
+        obstacles,
+        template: template.clone(),
+        plan,
+    })
+}
+
+/// Builds the store change that makes a proposal effective. Creates data
+/// directories for added modules; until the change commits nothing refers to
+/// them, so a failure in between leaves only empty directories behind.
+pub fn change_for(root: &Path, store: &Store, proposal: &Proposal) -> Result<Change> {
+    let current = Configuration::read(store)?;
+    let mut members = BTreeMap::new();
+    for name in proposal.plan.modules.keys() {
+        let member = match current.members.get(name) {
+            Some(member) => member.clone(),
+            None => add_member(root)?,
+        };
+        members.insert(name.clone(), member);
+    }
+    let configuration = Configuration {
+        template: proposal.template.clone(),
+        modules: proposal.plan.modules.clone(),
+        members,
+    };
+    let limits = proposal.plan.limits.clone();
+    Ok(match &proposal.connections {
+        None => {
+            Change::Configure { base: proposal.base, configuration: configuration.write(), limits }
+        }
+        Some(_) => Change::Reconnect {
+            base: proposal.base,
+            limits,
+            identities: configuration.identities(),
+            configuration: configuration.write(),
+            graph: Box::new(proposal.plan.graph.clone()),
+        },
+    })
+}
+
+/// Changes a stopped instance. `base` must be the version the caller looked
+/// at. Changed connections additionally need `connections` to be true.
+pub fn apply(
+    instance: &Instance,
+    template: &Template,
+    library: &Library,
+    base: u64,
+    connections: bool,
+    operation: Option<&Operation>,
+) -> Result<Value> {
+    let mut store = instance.store()?;
+    if base != store.cfg() {
+        return fail(format!("the configuration is at version {}, not {base}", store.cfg()));
+    }
+    let proposal = propose(&store, template, library)?;
+    if let Some(difference) = &proposal.connections
+        && !connections
+    {
+        return fail(format!(
+            "this changes the connections (added {}, removed {}); review them and confirm with --connections",
+            difference.added.len(),
+            difference.removed.len()
+        ));
+    }
+    let change = change_for(&instance.root, &store, &proposal)?;
+    let result = json!({"cfg": base + 1, "rev": proposal.plan.graph.rev});
+    Ok(store.control(operation, &change, result)?.result)
+}

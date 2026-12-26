@@ -1,0 +1,258 @@
+//! What each command does.
+
+use crate::{Cli, Command, ModuleCommand, PackageCommand, RunArguments};
+use dolly_config::{Deployment, Library, Template};
+use dolly_host::worker::{self, Options, Report, StopReason};
+use dolly_host::{HostError, Result, instance, process};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
+
+struct Context {
+    home: PathBuf,
+    json: bool,
+}
+
+impl Context {
+    fn packages(&self) -> PathBuf {
+        self.home.join("packages")
+    }
+
+    fn library(&self) -> Result<Library> {
+        Ok(Library::open(&self.packages())?)
+    }
+
+    /// Prints the JSON form, or what `text` prints.
+    fn show(&self, value: &Value, text: impl FnOnce()) {
+        if self.json { println!("{value:#}") } else { text() }
+    }
+}
+
+fn default_home() -> Result<PathBuf> {
+    let absolute =
+        |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute("XDG_DATA_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".local/share")))
+        .map(|p| p.join("dolly"))
+        .ok_or_else(|| HostError("set DOLLY_HOME or HOME".into()))
+}
+
+pub fn execute(cli: Cli) -> Result<ExitCode> {
+    let home = cli.home.map_or_else(default_home, Ok)?;
+    let c = Context { home, json: cli.json };
+    match cli.command {
+        Command::Module(m) => return module(&c, m),
+        Command::Package(p) => package(&c, p)?,
+        Command::Plan { template, deploy } => plan(&c, &template, deploy.as_deref())?,
+        Command::Diff { old, new } => diff(&c, &old, &new)?,
+        Command::Init { root, template } => {
+            let created = instance::init(&root, &dolly_config::read(&template)?, &c.library()?)?;
+            c.show(&created, || {
+                println!("created {} as {}", root.display(), text(&created["iid"]));
+            });
+        }
+        Command::Run(arguments) => return run(&c, arguments),
+        Command::Inspect { root } => {
+            let summary = instance::Instance::open(&root)?.summary()?;
+            println!("{summary:#}");
+        }
+        Command::Clone { source, target, label } => {
+            let created = instance::clone(&source, &target, &label, &c.library()?)?;
+            c.show(&created, || {
+                println!("created {} as {}", target.display(), text(&created["iid"]));
+            });
+        }
+        Command::Apply { root, template, base, connections, dry_run } => {
+            let template: Template = dolly_config::read(&template)?;
+            let opened = instance::Instance::open(&root)?;
+            let library = c.library()?;
+            if dry_run {
+                let proposal = instance::propose(&opened.store()?, &template, &library)?;
+                println!("{:#}", serde_json::to_value(&proposal).expect("serializes"));
+            } else {
+                let result =
+                    instance::apply(&opened, &template, &library, base, connections, None)?;
+                c.show(&result, || println!("configuration is now at version {}", result["cfg"]));
+            }
+        }
+        Command::Adopt { root } => {
+            let identity = instance::adopt(&root)?;
+            c.show(&json!({"iid": identity.iid}), || println!("adopted {}", identity.iid));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn module(c: &Context, command: ModuleCommand) -> Result<ExitCode> {
+    match command {
+        ModuleCommand::Check { directory } => {
+            let package = dolly_config::library::inspect(&directory)?;
+            let m = &package.manifest;
+            let value = json!({"package": m.name, "release": m.release, "digest": package.digest});
+            c.show(&value, || println!("{} {} is valid", m.name, m.release));
+        }
+        ModuleCommand::New { .. } | ModuleCommand::Test { .. } => {
+            return Err(HostError("not available yet".into()));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn package(c: &Context, command: PackageCommand) -> Result<()> {
+    let mut library = c.library()?;
+    match command {
+        PackageCommand::Install { directories } => {
+            let mut installed = Vec::new();
+            for directory in &directories {
+                let p = library.install(directory)?;
+                installed.push(json!({
+                    "package": p.manifest.name, "release": p.manifest.release, "digest": p.digest,
+                }));
+            }
+            c.show(&json!(installed), || {
+                for p in &installed {
+                    println!("installed {} {}", text(&p["package"]), text(&p["release"]));
+                }
+            });
+        }
+        PackageCommand::List => {
+            let entries: Vec<Value> = library
+                .iter()
+                .map(|p| {
+                    let m = &p.manifest;
+                    json!({"package": m.name, "release": m.release, "summary": m.summary,
+                           "in": m.ports.inputs, "out": m.ports.outputs, "digest": p.digest})
+                })
+                .collect();
+            c.show(&json!(entries), || {
+                for p in library.iter() {
+                    let m = &p.manifest;
+                    println!("{:<24} {:<10} {}", m.name, m.release, m.summary);
+                }
+            });
+        }
+        PackageCommand::Remove { name, release } => {
+            library.remove(&name, &release)?;
+            c.show(&json!({"removed": {"package": name, "release": release}}), || {
+                println!("removed {name} {release}");
+            });
+        }
+    }
+    Ok(())
+}
+
+fn deployment(file: Option<&Path>) -> Result<Deployment> {
+    Ok(file.map(dolly_config::read).transpose()?.unwrap_or_default())
+}
+
+fn plan(c: &Context, template: &Path, deploy: Option<&Path>) -> Result<()> {
+    let library = c.library()?;
+    let template: Template = dolly_config::read(template)?;
+    let plan = template.compile(&library, 1, &BTreeMap::new())?;
+    let bindings = deployment(deploy)?.bind(&plan, &library)?;
+    let routes = dolly_graph::compile(&plan.graph).expect("checked by the template").routes;
+    let value = json!({"modules": plan.modules, "graph": plan.graph, "services": bindings});
+    c.show(&value, || {
+        for (name, m) in &plan.modules {
+            let values = serde_json::to_string(&m.values).expect("serializes");
+            println!("{name}: {} {} {values}", m.package, m.release);
+            for (role, s) in &bindings[name] {
+                let place = match (&s.path, &s.host, s.port) {
+                    (Some(path), _, _) => path.clone(),
+                    (_, Some(host), Some(port)) if host.contains(':') => format!("[{host}]:{port}"),
+                    (_, host, port) => {
+                        format!("{}:{}", host.as_deref().unwrap_or(""), port.unwrap_or(0))
+                    }
+                };
+                println!("  service {role} ({}) at {place}", s.protocol);
+            }
+        }
+        for (output, hubs) in &routes {
+            for hub in hubs {
+                println!("{output} -> {hub} -> {}", plan.graph.hubs[hub].to.join(", "));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn diff(c: &Context, old: &Path, new: &Path) -> Result<()> {
+    let library = c.library()?;
+    let compile = |file: &Path, rev| -> Result<_> {
+        let template: Template = dolly_config::read(file)?;
+        Ok(template.compile(&library, rev, &BTreeMap::new())?.graph)
+    };
+    let difference = dolly_graph::compare(&compile(old, 1)?, &compile(new, 2)?)
+        .map_err(|e| HostError(e.to_string()))?;
+    println!("{:#}", serde_json::to_value(&difference).expect("serializes"));
+    Ok(())
+}
+
+pub fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| HostError(format!("cannot start: {e}")))
+}
+
+fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
+    process::adopt_orphans();
+    let library = c.library()?;
+    let root = arguments
+        .root
+        .canonicalize()
+        .map_err(|e| HostError(format!("{}: {e}", arguments.root.display())))?;
+    let opened = instance::Instance::open(&root)?;
+    let options = Options {
+        deployment: deployment(arguments.deploy.as_deref())?,
+        until_idle: arguments.until_idle,
+        deadline: arguments.deadline.map(|s| Duration::from_secs_f64(s.clamp(0.0, 1e9))),
+        echo_logs: !arguments.quiet,
+        epoch: arguments.epoch,
+        observer: None,
+    };
+    let report = runtime()?.block_on(async {
+        let mut interrupt = signal(SignalKind::interrupt()).expect("signals are available");
+        let mut terminate = signal(SignalKind::terminate()).expect("signals are available");
+        let shutdown = async move {
+            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+        };
+        let quiet = arguments.quiet;
+        let ready = move |epoch: &str| {
+            if !quiet {
+                eprintln!("dolly: ready, run {epoch}");
+            }
+        };
+        worker::run(opened, library, options, shutdown, ready).await
+    })?;
+    c.show(&serde_json::to_value(&report).expect("serializes"), || print_report(&report));
+    Ok(if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) })
+}
+
+fn print_report(report: &Report) {
+    println!(
+        "{}",
+        match report.reason {
+            StopReason::Requested => "stopped",
+            StopReason::Idle => "idle",
+            StopReason::DeadlineExceeded => "stopped at the deadline, not idle",
+        }
+    );
+    for (name, m) in &report.modules {
+        let phase = serde_json::to_value(m.phase).expect("serializes");
+        println!("{name}: {} v{} state {}", text(&phase), m.v, m.state);
+        if m.unread > 0 {
+            println!("  {} received messages were not consumed", m.unread);
+        }
+        if let Some(error) = &m.error {
+            println!("  last failure: {error}");
+        }
+    }
+}

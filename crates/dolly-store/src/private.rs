@@ -24,6 +24,8 @@ pub struct Commit {
 pub struct Committed {
     /// Reference of the queued message.
     pub staged: Option<String>,
+    /// Hub, input port and position of the consumed message.
+    pub consumed: Option<(String, String, u64)>,
     /// The same commit had succeeded before; nothing changed now.
     pub repeated: bool,
 }
@@ -61,7 +63,7 @@ impl Store {
                 let text = format!("version {} was created by a different command", c.version);
                 return reject(ErrorCode::Conflict, text);
             }
-            return Ok(Committed { staged: staged(self), repeated: true });
+            return Ok(Committed { staged: staged(self), consumed: None, repeated: true });
         }
         if c.version != current.version + 1 {
             let text = format!("the next version is {}", current.version + 1);
@@ -140,11 +142,13 @@ impl Store {
         })?;
 
         let mirror = &mut self.mirror;
+        let mut consumed = None;
         if let Some((hub, input)) = taken {
             let subscriptions = mirror.subscriptions.get_mut(&input).expect("found above");
             let subscription = subscriptions.get_mut(&hub).expect("found above");
             let state = mirror.hubs.get_mut(&hub).expect("found above");
             subscription.consumed += 1;
+            consumed = Some((hub.clone(), input.clone(), subscription.consumed));
             subscription.bytes -= state.item(subscription.consumed).bytes;
             if let Some(base) = new_base {
                 while state.base < base {
@@ -172,7 +176,7 @@ impl Store {
         current.version = c.version;
         current.state = Arc::from(state);
         current.command = command;
-        Ok(Committed { staged: staged(self), repeated: false })
+        Ok(Committed { staged: staged(self), consumed, repeated: false })
     }
 
     /// Finds the subscription whose first waiting message has this token.

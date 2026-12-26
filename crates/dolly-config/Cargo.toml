@@ -1,0 +1,23 @@
+[package]
+name = "dolly-config"
+description = "Package manifests, instance templates and deployment files of Dolly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dolly-graph.workspace = true
+dolly-json.workspace = true
+dolly-store.workspace = true
+dolly-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
