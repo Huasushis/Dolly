@@ -79,7 +79,9 @@ in it: the worker carries it out for the module, also while the module is busy.
     file names it.
 11. A module can read an attachment only while it holds it or while the message that
     brought it is waiting for it. Knowing the handle is not enough.
-12. Changed connections take effect all at once. Messages on connections that go away
+12. Nothing reaches the manager from a browser without a session that somebody with
+    access to its socket has opened, and a session can never open another one.
+13. Changed connections take effect all at once. Messages on connections that go away
     are consumed before, or discarded because the operator said so, and then counted.
 
 ## Who is next
@@ -125,6 +127,13 @@ published within the loop uses one unit, in the same transaction.
 A budget limits the number of messages. It does not prove that a loop cannot
 come to a standstill because all its queues are full. That depends on the
 modules. The state is visible, and nothing is lost.
+
+For this, the worker looks for full outputs and for the modules that have to receive
+something first. If this leads in a circle, and none of the modules in it is doing
+anything else, they are called **interlocked**. (The usual word deadlock would say too
+much: a module may still decide to consume a message without sending anything.) More
+capacity in one of the hubs lets them continue, and a module that consumes before it
+sends does not get there.
 
 ## Changing connections while modules work
 
@@ -196,9 +205,37 @@ kernel's name for a set of processes that none of them can leave. The worker mak
 group in it for each module. Only the manager decides about starting again, systemd
 does not.
 
+Everything the manager can be asked is in one table, `operations.rs`: the name, the
+fields, and who may ask. Requests are checked against it, and the commands, the forms
+of the web console and [management.md](management.md) are made from it.
+
 Commands carry an identifier. Its result is stored, by the worker in the same
 transaction as the change. If the manager does not learn the result, it asks the
 worker again, instead of repeating the command.
+
+## The web console
+
+A web server on your own machine can be reached by more than you: by every program on
+the machine, and through your browser by every web site you visit. So the console is
+built like this:
+
+- It is part of the manager and calls the same function as the command line. It has no
+  other abilities, and its sessions have fewer rights.
+- It listens only on a loopback address, and answers only if the request names this
+  address. Otherwise a site could give its own name to that address.
+- A session begins with a code of 128 random bits that works once and for five
+  minutes. The code is after the `#` of the address, which browsers do not send.
+- Each request needs a cookie that scripts cannot read, and a token that the page
+  stores. Browsers send a cookie to all ports of a machine, and a
+  [listener](services.md) of a module may be one of them. The token stays with the page.
+- Requests that do not come from the page itself are refused, before their contents are
+  read.
+- The page may load and run only files that are part of the program. Texts of
+  modules and packages are inserted as text, never as markup, and packages cannot add
+  anything to the console.
+
+Another program of your user could read the socket of the manager directly. The console
+does not protect against that, and neither does anything else in Dolly.
 
 ## Crates
 

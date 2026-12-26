@@ -37,6 +37,8 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub struct StoredOperation {
     pub request: Value,
+    /// Name of the operator.
+    pub by: String,
     /// `accepted`, `applied`, `rejected` or `unknown`.
     pub state: String,
     pub result: Value,
@@ -47,6 +49,8 @@ pub struct StoredPlan {
     pub iid: String,
     pub base: u64,
     pub template: Value,
+    /// Contents of the new deployment file, if it changes too. Null: none.
+    pub deployment: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +59,8 @@ pub struct Event {
     /// Seconds since 1970.
     pub at: i64,
     pub instance: String,
+    /// Name of the operator who asked for it. Empty if nobody did.
+    pub by: String,
     pub kind: String,
     pub detail: Value,
 }
@@ -106,6 +112,18 @@ impl Registry {
                  id TEXT PRIMARY KEY, iid TEXT NOT NULL, base INTEGER NOT NULL,
                  template TEXT NOT NULL, at INTEGER NOT NULL) STRICT;",
         )?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE operation ADD COLUMN by TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE event ADD COLUMN by TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE plan ADD COLUMN deployment TEXT;
+                 CREATE TABLE layout(iid TEXT PRIMARY KEY, places TEXT NOT NULL) STRICT;
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
         let keep = settings.keep.clone();
         db.execute("DELETE FROM operation WHERE at < ?", [now() - keep.operation_days * 86_400])?;
         db.execute("DELETE FROM plan WHERE at < ?", [now() - keep.plan_minutes * 60])?;
@@ -154,12 +172,12 @@ impl Registry {
             "INSERT INTO instance VALUES(?, ?, ?, ?, 0, 1, NULL, NULL, NULL, ?, '[]')",
             params![iid, name, root.to_string_lossy(), deployment.to_string(), self.boot],
         )?;
-        self.event(name, "registered", &Value::Null)
+        Ok(())
     }
 
     pub fn remove(&self, record: &Record) -> Result<()> {
-        self.db.execute("DELETE FROM instance WHERE iid = ?", [&record.iid])?;
-        self.event(&record.name, "forgotten", &Value::Null)
+        self.db.execute("DELETE FROM layout WHERE iid = ?", [&record.iid])?;
+        self.db.execute("DELETE FROM instance WHERE iid = ?", [&record.iid]).map(drop)
     }
 
     pub fn set_deployment(&self, iid: &str, deployment: &Value) -> Result<()> {
@@ -231,46 +249,67 @@ impl Registry {
         }
     }
 
+    /// Notes something that nobody asked for.
     pub fn event(&self, instance: &str, kind: &str, detail: &Value) -> Result<()> {
+        self.event_by("", instance, kind, detail)
+    }
+
+    pub fn event_by(&self, by: &str, instance: &str, kind: &str, detail: &Value) -> Result<()> {
         self.db.execute(
-            "INSERT INTO event(at, instance, kind, detail) VALUES(?, ?, ?, ?)",
-            params![now(), instance, kind, detail.to_string()],
+            "INSERT INTO event(at, instance, by, kind, detail) VALUES(?, ?, ?, ?, ?)",
+            params![now(), instance, by, kind, detail.to_string()],
         )?;
         let last = self.db.last_insert_rowid();
         self.db.execute("DELETE FROM event WHERE id <= ?", [last - self.keep.events]).map(drop)
     }
 
-    pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
-        let sql =
-            "SELECT id, at, instance, kind, detail FROM event WHERE id > ? ORDER BY id LIMIT ?";
-        let mut statement = self.db.prepare_cached(sql)?;
+    /// The first events after a number, or the latest ones without it. Oldest
+    /// first. `instance` is a name; empty for all.
+    pub fn events(&self, instance: &str, after: Option<u64>, limit: u64) -> Result<Vec<Event>> {
+        let order = if after.is_some() { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT id, at, instance, by, kind, detail FROM (
+                 SELECT * FROM event WHERE id > ?1 AND (?2 = '' OR instance = ?2)
+                 ORDER BY id {order} LIMIT ?3) ORDER BY id"
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
         let read = |row: &Row| {
             Ok(Event {
                 id: row.get(0)?,
                 at: row.get(1)?,
                 instance: row.get(2)?,
-                kind: row.get(3)?,
-                detail: json(&row.get::<_, String>(4)?),
+                by: row.get(3)?,
+                kind: row.get(4)?,
+                detail: json(&row.get::<_, String>(5)?),
             })
         };
-        statement.query_map([after, limit], read)?.collect()
+        let after = after.unwrap_or(0).min(i64::MAX as u64);
+        statement.query_map(params![after, instance, limit], read)?.collect()
     }
 
     pub fn operation(&self, id: &str) -> Result<Option<StoredOperation>> {
-        let sql = "SELECT request, state, result FROM operation WHERE id = ?";
+        let sql = "SELECT request, state, result, by FROM operation WHERE id = ?";
         let read = |row: &Row| {
             Ok(StoredOperation {
                 request: json(&row.get::<_, String>(0)?),
                 state: row.get(1)?,
                 result: json(&row.get::<_, String>(2)?),
+                by: row.get(3)?,
             })
         };
         self.db.query_row(sql, [id], read).optional()
     }
 
-    pub fn accept(&self, id: &str, request: &Value) -> Result<()> {
-        let sql = "INSERT INTO operation VALUES(?, ?, 'accepted', 'null', ?)";
-        self.db.execute(sql, params![id, request.to_string(), now()]).map(drop)
+    /// Stores a request before anything is done about it, together with the
+    /// event that tells who made it.
+    pub fn accept(&self, by: &str, id: &str, instance: &str, request: &Value) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        let sql = "INSERT INTO operation(id, request, state, result, at, by)
+                   VALUES(?, ?, 'accepted', 'null', ?, ?)";
+        self.db.execute(sql, params![id, request.to_string(), now(), by])?;
+        let command = request["cmd"].as_str().unwrap_or_default();
+        self.event_by(by, instance, command, &serde_json::json!({"op": id}))?;
+        transaction.commit()
     }
 
     pub fn conclude(&self, id: &str, state: &str, result: &Value) -> Result<()> {
@@ -278,24 +317,85 @@ impl Registry {
         self.db.execute(sql, params![state, result.to_string(), id]).map(drop)
     }
 
+    /// When a plan made now can no longer be carried out, in seconds since 1970.
+    pub fn plan_expiry(&self) -> i64 {
+        now() + self.keep.plan_minutes * 60
+    }
+
     pub fn add_plan(&self, id: &str, plan: &StoredPlan) -> Result<()> {
         self.db.execute(
-            "INSERT INTO plan VALUES(?, ?, ?, ?, ?)",
-            params![id, plan.iid, plan.base, plan.template.to_string(), now()],
+            "INSERT INTO plan(id, iid, base, template, at, deployment) VALUES(?, ?, ?, ?, ?, ?)",
+            params![
+                id,
+                plan.iid,
+                plan.base,
+                plan.template.to_string(),
+                now(),
+                plan.deployment.as_ref().map(Value::to_string)
+            ],
         )?;
         let oldest = now() - self.keep.plan_minutes * 60;
         self.db.execute("DELETE FROM plan WHERE at < ?", [oldest]).map(drop)
     }
 
     pub fn plan(&self, id: &str) -> Result<Option<StoredPlan>> {
-        let sql = "SELECT iid, base, template FROM plan WHERE id = ? AND at >= ?";
+        let sql = "SELECT iid, base, template, deployment FROM plan WHERE id = ? AND at >= ?";
         let read = |row: &Row| {
             Ok(StoredPlan {
                 iid: row.get(0)?,
                 base: row.get(1)?,
                 template: json(&row.get::<_, String>(2)?),
+                deployment: row.get::<_, Option<String>>(3)?.map(|text| json(&text)),
             })
         };
         self.db.query_row(sql, params![id, now() - self.keep.plan_minutes * 60], read).optional()
+    }
+
+    pub fn layout(&self, iid: &str) -> Result<Value> {
+        let sql = "SELECT places FROM layout WHERE iid = ?";
+        let text: Option<String> = self.db.query_row(sql, [iid], |row| row.get(0)).optional()?;
+        Ok(text.map_or_else(|| Value::Object(Default::default()), |text| json(&text)))
+    }
+
+    pub fn set_layout(&self, iid: &str, places: &Value) -> Result<()> {
+        let sql = "INSERT INTO layout VALUES(?1, ?2) ON CONFLICT(iid) DO UPDATE SET places = ?2";
+        self.db.execute(sql, params![iid, places.to_string()]).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_of_the_first_version_is_taken_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("registry.db");
+        let old = Connection::open(&file).unwrap();
+        old.execute_batch(
+            "CREATE TABLE operation(id TEXT PRIMARY KEY, request TEXT NOT NULL,
+                 state TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+             CREATE TABLE event(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                 instance TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL) STRICT;
+             INSERT INTO event(at, instance, kind, detail) VALUES(1, 'a', 'start', '\"o1\"');",
+        )
+        .unwrap();
+        old.execute("INSERT INTO operation VALUES('o1', '{}', 'applied', '1', ?)", [now()])
+            .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let r = Registry::open(&file, &Settings::default()).unwrap();
+            assert_eq!(r.operation("o1").unwrap().unwrap().state, "applied");
+            assert_eq!(r.events("a", None, 9).unwrap()[0].kind, "start");
+        }
+        let r = Registry::open(&file, &Settings::default()).unwrap();
+        r.accept("web 1", "o2", "a", &serde_json::json!({"cmd": "stop"})).unwrap();
+        r.event("b", "failed", &Value::Null).unwrap();
+        let events = r.events("a", None, 1).unwrap();
+        assert_eq!((events[0].kind.as_str(), events[0].by.as_str()), ("stop", "web 1"));
+        let kinds = |events: Vec<Event>| events.into_iter().map(|e| e.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(r.events("", Some(1), 9).unwrap()), ["stop", "failed"]);
+        assert_eq!(kinds(r.events("", None, 2).unwrap()), ["stop", "failed"]);
+        assert_eq!(kinds(r.events("", Some(0), 1).unwrap()), ["start"]);
     }
 }

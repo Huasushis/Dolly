@@ -630,3 +630,60 @@ async fn actions_reach_modules_that_are_asleep() {
     .await;
     assert_eq!((&report.modules["O"].state, report.modules["O"].generation), (&json!(8), 1));
 }
+
+/// Sends to the other before it takes anything, whatever happens.
+const STUBBORN: &str = r#"
+import dolly_module
+module = dolly_module.Module(inputs={"in": ["json"]}, outputs={"out": ["text", "json"]})
+
+@module.on_writable("out")
+def send(step):
+    step.state = (step.state or 0) + 1
+    step.send("out", {"n": step.state})
+
+@module.on_message("in", sends="out")
+def take(step):
+    step.keep()
+
+module.run()
+"#;
+
+#[tokio::test]
+async fn who_waits_for_whom_is_visible() {
+    let ports = json!({"in": ["in"], "out": ["out"]});
+    let idle = "import dolly_module\nm = dolly_module.Module(inputs={'in': ['text']}, \
+                outputs={'out': ['json']})\n@m.on_message('in')\ndef f(step): pass\nm.run()\n";
+    let site = Site::new(&[("stubborn", ports.clone(), STUBBORN), ("quiet", ports, idle)]);
+    let one = |package: &str| json!({"package": package, "label": package});
+    let template = json!({"format": 1, "label": "x",
+        "modules": {"A": one("stubborn"), "B": one("stubborn"), "Q": one("quiet"), "R": one("quiet")},
+        "hubs": {
+            "ab": {"from": ["A.out"], "to": ["B.in"], "capacity": 1},
+            "ba": {"from": ["B.out"], "to": ["A.in"], "capacity": 1},
+            "qr": {"from": ["Q.out"], "to": ["R.in"], "capacity": 1},
+        },
+        "feedback": [{"members": ["A", "B"], "budget": 1000}]});
+    let root = site.init("a", template);
+    controlled(&site, &root, |socket, epoch| async move {
+        let s = &socket;
+        let doing = |now: &Value, module: &str| now["modules"][module]["doing"].clone();
+        let status = until(s, |now| {
+            doing(now, "A") == "interlocked"
+                && doing(now, "B") == "interlocked"
+                && doing(now, "Q") == "idle"
+        })
+        .await;
+        assert_eq!(status["interlocked"], json!([["A", "B"]]), "{status:#}");
+        let of_a = status["waiting"].as_array().unwrap().iter().find(|w| w["module"] == "A");
+        let obstacle = json!({"because": "hub", "hub": "ab", "inputs": ["B.in"]});
+        assert_eq!(of_a.unwrap()["obstacles"], json!([obstacle]));
+
+        let graph = ask(s, "graph", json!({})).await.unwrap();
+        let readable: Vec<&Value> = graph["readable"].as_array().unwrap().iter().collect();
+        let formats = |hub: &str| &readable.iter().find(|r| r["hub"] == hub).unwrap()["formats"];
+        assert_eq!((formats("ab"), formats("qr")), (&json!("some"), &json!("none")));
+        assert_eq!(graph["modules"]["A"]["in"], json!(["in"]));
+        ask(s, "stop", json!({"op": "s", "epoch": epoch, "args": {}})).await.unwrap();
+    })
+    .await;
+}

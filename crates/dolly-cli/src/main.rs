@@ -85,6 +85,9 @@ enum Command {
     /// Work with instances through the running manager.
     #[command(subcommand)]
     Instance(managed::InstanceCommand),
+    /// Let a browser on this machine use the web console of the manager.
+    #[command(subcommand)]
+    Web(managed::WebCommand),
 }
 
 #[derive(Subcommand)]

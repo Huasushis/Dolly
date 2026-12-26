@@ -33,6 +33,7 @@
 
 mod action;
 mod attachment;
+mod blocked;
 mod control;
 mod exchange;
 mod load;
@@ -53,6 +54,7 @@ use std::sync::Arc;
 
 pub use action::{ActionRecord, PendingAction, Requested};
 pub use attachment::{CHUNK, FORMAT as ATTACHMENT, MAX_ATTACHMENT};
+pub use blocked::Obstacle;
 pub use control::{Change, Operation, Outcome, Past};
 pub use exchange::Exchange;
 pub use private::{Commit, Committed};

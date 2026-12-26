@@ -83,11 +83,7 @@ impl Store {
                 if charged.is_some_and(|l| self.mirror.budgets[*l] == 0) {
                     return false;
                 }
-                self.plan.routes[port].iter().all(|hub| {
-                    let waiting = self.mirror.waiting(&self.graph, hub);
-                    waiting.items < self.graph.hubs[hub].capacity
-                        && (waiting.items == 0 || waiting.bytes + bytes <= self.limits.hub_bytes)
-                })
+                self.plan.routes[port].iter().all(|hub| self.has_room(hub, *bytes))
             }
             Kind::Receive { hub, port } => {
                 let s = &self.mirror.subscriptions[port][hub];
@@ -98,6 +94,13 @@ impl Store {
                         || s.bytes + state.item(s.received + 1).bytes <= self.limits.queue_bytes)
             }
         }
+    }
+
+    /// Whether a hub can take a message of this size now.
+    pub(crate) fn has_room(&self, hub: &str, bytes: u64) -> bool {
+        let waiting = self.mirror.waiting(&self.graph, hub);
+        waiting.items < self.graph.hubs[hub].capacity
+            && (waiting.items == 0 || waiting.bytes + bytes <= self.limits.hub_bytes)
     }
 
     /// Whether an exchange for this module would do something.

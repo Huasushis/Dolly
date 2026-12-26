@@ -15,8 +15,9 @@ What you get:
   send to it. A failing one is restarted, and switched off if that does not help.
 - **Modules do not know each other.** A template says who is connected to whom.
   The same module can be used many times, with different parameters.
-- **No server, no cloud.** One program, one directory per application, no
-  network port.
+- **No server, no cloud.** One program, one directory per application. No
+  network port, unless you switch on the [web console](docs/instances.md#in-a-browser),
+  in which you can draw, watch and change your applications.
 
 Dolly runs on Linux, on one machine. It is young: the formats have version 1, but
 no release has been published yet.
@@ -86,7 +87,7 @@ again and counted once. Continue with the
 | For | |
 |---|---|
 | Module authors | [Writing a module](docs/module-guide.md) · [Testing a module](docs/testing-modules.md) · [Protocol](docs/protocol.md), for other languages |
-| Users | [Package, template and deployment files](docs/files.md) · [Running instances](docs/instances.md) · [Network services](docs/services.md) · [What a module can do](docs/confinement.md) · [Commands](docs/cli.md) |
+| Users | [Package, template and deployment files](docs/files.md) · [Running instances](docs/instances.md) · [Network services](docs/services.md) · [What a module can do](docs/confinement.md) · [Commands](docs/cli.md) · [Management interface](docs/management.md), for programs |
 | Contributors | [How Dolly works](docs/architecture.md) · [What was checked and measured](docs/evidence.md) · [Contributing](CONTRIBUTING.md) |
 
 ## What Dolly is not

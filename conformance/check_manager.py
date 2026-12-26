@@ -18,7 +18,7 @@ from pathlib import Path
 
 import check_run
 from check_run import TEMPLATE, Site, module_processes, states
-from common import build_binary
+from common import ROOT, build_binary
 
 ENDLESS = json.loads(json.dumps(TEMPLATE))
 ENDLESS["defaults"]["meter"] = {"count": 0}
@@ -46,6 +46,11 @@ class Managed(Site):
 
     def ask(self, *arguments):
         return json.loads(self.dolly("instance", *arguments).stdout)
+
+    def shown(self, *arguments):
+        """What people see instead of JSON."""
+        command = [str(DOLLY), "--home", str(self.home), "instance", *map(str, arguments)]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60, check=True).stdout
 
     def refused(self, *arguments):
         done = self.dolly("instance", *arguments, check=False)
@@ -179,9 +184,108 @@ def life(site):
     site.ask("forget", "one")
     assert [i["name"] for i in site.ask("list")["instances"]] == ["two"]
     kinds = [e["kind"] for e in site.ask("events")["events"] if e["instance"] == "one"]
-    assert kinds == ["registered", "start", "starting", "restart", "stopped", "starting", "stop",
-                     "stopped", "forgotten"], kinds
+    refused = ["apply", "refused"]
+    expected = ["create", "create", "refused", "start", "starting", "pause", "resume", "apply",
+                *refused, *refused, "apply", "quarantine-module", *refused, "apply",
+                "restart-module", "quarantine-module", "restart", "stopped", "starting",
+                "forget", "refused", "stop", "stopped", "forget"]
+    assert kinds == expected, kinds
     return "two instances through create, start, pause, plan, apply, restart, stop"
+
+
+def looking(site):
+    """Everything that can be seen, for a running and for a stopped instance."""
+    component = json.loads((ROOT / "examples/templates/two-counters.json").read_text())
+    component["defaults"] = {"meter": {"count": 20}}
+    site.create("one", component)
+    everything = {"A-Meter", "A-Sum", "B-Meter", "B-Sum", "All"}
+    for state in ("stopped", "running"):
+        if state == "running":
+            site.ask("start", "one")
+            site.until("one", lambda s: s["worker"]["modules"]["All"]["v"] == 40)
+        graph = site.ask("graph", "one")
+        assert set(graph["modules"]) == everything and graph["hubs"]["all"]["to"] == ["All.x"]
+        assert site.ask("configuration", "one")["template"]["copies"].keys() == {"A", "B"}
+        assert [c["cfg"] for c in site.ask("history", "one")["configurations"]] == [1]
+        assert set(site.ask("actions", "one")["offered"]) == everything
+        text = site.shown("metrics", "one")
+        assert site.shown("metrics") == text or state == "running"
+        if state == "running":
+            assert 'dolly_module_steps_total{instance="one",module="All"} 40' in text, text
+            assert all(r["formats"] == "all" for r in graph["readable"]) and graph["formats"]
+        else:
+            assert 'dolly_instance_ready{instance="one"} 0' in text, text
+    status = site.shown("status", "one")
+    assert "idle" in status, status
+
+    # Another template, and back to the first one by its version.
+    component["copies"]["B"]["set"]["Meter"]["step"] = 100
+    (site.root / "faster.json").write_text(json.dumps(component))
+    shown = site.shown("plan", "one", site.root / "faster.json")
+    assert "Modules that get a new process: B-Meter" in shown, shown
+    plan = site.ask("plan", "one", site.root / "faster.json")
+    assert plan["expiresAt"] > time.time() and not plan["needsConfirmation"]
+    site.ask("apply", "one", plan["plan"])
+    back = site.ask("plan", "one", "--version", "1")
+    assert back["template"]["copies"]["B"]["set"] == {"Meter": {"step": 10}}
+    site.ask("apply", "one", back["plan"])
+    versions = site.ask("history", "one")["configurations"]
+    assert [c["cfg"] for c in versions] == [3, 2, 1], versions
+    assert "NOT_FOUND" in site.refused("plan", "one", "--version", "9")
+
+    # A mistake is explained, and the loops are named.
+    loop = {"format": 1, "label": "Loop", "modules": {"T": {"package": "tally", "label": "T"}},
+            "hubs": {"H": {"from": ["T.sum"], "to": ["T.x"], "capacity": 1}}}
+    (site.root / "loop.json").write_text(json.dumps(loop))
+    assert "T form a loop" in site.refused("validate", site.root / "loop.json")
+    names = {p["name"] for p in site.ask("packages")["packages"]}
+    assert {"meter", "tally"} <= names, names
+
+    # Whoever watches hears of every change.
+    command = [str(DOLLY), "--home", str(site.home), "instance", "watch"]
+    watching = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    try:
+        assert "NAME" not in watching.stdout.readline()
+        site.ask("stop", "one")
+        seen = [watching.stdout.readline().split()[:3]]
+        while seen[-1] != ["one", "stopped", "stopped"]:
+            seen.append(watching.stdout.readline().split()[:3])
+    finally:
+        watching.kill()
+        watching.communicate()
+    return "everything can be seen, stopped or running; back to an earlier version"
+
+
+def rewiring(site):
+    """A reader comes and goes again and again while messages never stop."""
+    with_reader = json.loads(json.dumps(ENDLESS))
+    with_reader["modules"]["W"] = {"package": "tally", "label": "Guest"}
+    with_reader["hubs"]["H"]["to"].append("W.x")
+    files = []
+    for name, template in (("with", with_reader), ("without", ENDLESS)):
+        files.append(site.root / f"{name}.json")
+        files[-1].write_text(json.dumps(template))
+    site.create("one", ENDLESS)
+    site.ask("start", "one")
+    pid = site.observed("one")["pid"]
+    for _ in range(10):
+        for file in files:
+            plan = site.ask("plan", "one", file)
+            site.ask("apply", "one", plan["plan"], "--connections")
+    status = site.ask("status", "one")
+    assert status["observed"]["cfg"] == 21 and status["observed"]["pid"] == pid
+    # Nobody else noticed: the same processes, and every message counted once.
+    modules = status["worker"]["modules"]
+    assert [modules[m]["gen"] for m in "LR"] == [1, 1], modules
+    site.ask("pause", "one", "--module", "L", "--module", "R")
+    site.until("one", lambda s: not any(
+        q["items"] for kind in ("hubs", "inputs") for q in s["worker"]["levels"][kind].values()))
+    # Paused, so what is still in the outputs was sent, but not published.
+    status = site.ask("status", "one")["worker"]
+    sent = sum(status["modules"][m]["v"] for m in "LR")
+    unpublished = sum(q["items"] for q in status["levels"]["outputs"].values())
+    assert status["modules"]["U"]["v"] == status["levels"]["positions"]["H"] == sent - unpublished, status
+    return "connections change 20 times while messages flow, and each one is counted once"
 
 
 def lost_manager(site):
@@ -381,7 +485,7 @@ def run(part, start_with):
 
 if __name__ == "__main__":
     DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
-    parts = [life, lost_manager, failing_worker, foreground]
+    parts = [life, looking, rewiring, lost_manager, failing_worker, foreground]
     runs = [(part, "processes") for part in parts]
     if systemctl("show", "--value", "-p", "ControlGroup"):
         runs += [(part, "systemd") for part in (*parts, in_service)]

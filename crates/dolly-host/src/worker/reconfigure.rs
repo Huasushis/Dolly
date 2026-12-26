@@ -20,7 +20,7 @@ use crate::control::{Configure, Refusal, refuse};
 use crate::grants;
 use crate::instance::{self, Configuration, Proposal};
 use crate::supervisor::{Assignment, Directive, STOP_GRACE};
-use dolly_config::Template;
+use dolly_config::{Deployment, Template};
 use dolly_store::Operation;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -42,6 +42,7 @@ pub(super) struct Reconfiguration {
     /// Modules whose process ends, because it is replaced or removed.
     suspended: Vec<String>,
     assignments: BTreeMap<String, Assignment>,
+    deployment: Deployment,
     discard: bool,
     draining: bool,
     /// Of the current step.
@@ -52,7 +53,12 @@ pub(super) struct Reconfiguration {
 
 impl Worker {
     /// Compares a template with the current configuration.
-    pub(super) async fn propose(&self, base: u64, template: Value) -> Result<Proposal, Refusal> {
+    pub(super) async fn propose(
+        &self,
+        base: u64,
+        template: Value,
+        deployment: &Deployment,
+    ) -> Result<Proposal, Refusal> {
         let template: Template = crate::control::parse(template)?;
         // Packages may have been installed since this process started.
         let library = self.library.reopen().or_else(|e| refuse("REFUSED", e.0))?;
@@ -65,22 +71,25 @@ impl Worker {
         if base != proposal.base {
             return refuse("STALE", format!("the configuration is at version {}", proposal.base));
         }
-        self.assign(&mut proposal).or_else(|e| refuse("REFUSED", e.0))?;
+        self.assign(&mut proposal, deployment).or_else(|e| refuse("REFUSED", e.0))?;
         Ok(proposal)
     }
 
     /// Works out what every module gets. Adds modules to the proposal that are
     /// given something else by the deployment file.
-    fn assign(&self, proposal: &mut Proposal) -> crate::Result<BTreeMap<String, Assignment>> {
+    fn assign(
+        &self,
+        proposal: &mut Proposal,
+        deployment: &Deployment,
+    ) -> crate::Result<BTreeMap<String, Assignment>> {
         let library = self.library.reopen()?;
-        let deployment = match &self.deployment_file {
-            Some(file) => dolly_config::read(file)?,
-            None => self.deployment.clone(),
-        };
         let bindings = deployment.bind(&proposal.plan, &library)?;
         let protected = [self.instance.root.as_path(), library.root()];
         let groups = self.method.groups.as_ref();
         let mut given = grants::prepare(bindings, &protected, groups, &self.given)?;
+        let before = self.given.iter().map(|(name, g)| (name.clone(), g.grants.clone())).collect();
+        let after = given.iter().map(|(name, g)| (name.clone(), g.grants.clone())).collect();
+        proposal.grants = instance::changed_grants(&before, &after);
         let mut assignments = BTreeMap::new();
         for (name, module) in &proposal.plan.modules {
             let package = library.find(&module.package, Some(&module.release))?.clone();
@@ -113,7 +122,8 @@ impl Worker {
         operation: Operation,
         c: Configure,
     ) -> Result<(), Refusal> {
-        let mut proposal = self.propose(c.base, c.template).await?;
+        let deployment = c.deployment.unwrap_or_else(|| self.deployment.clone());
+        let mut proposal = self.propose(c.base, c.template, &deployment).await?;
         if let Some(difference) = &proposal.connections
             && !c.connections
         {
@@ -128,12 +138,14 @@ impl Worker {
         if seconds > LONGEST_DRAIN {
             return refuse("BAD_FIELDS", format!("\"within\" is limited to {LONGEST_DRAIN}"));
         }
-        let assignments = self.assign(&mut proposal).or_else(|e| refuse("REFUSED", e.0))?;
+        let assignments =
+            self.assign(&mut proposal, &deployment).or_else(|e| refuse("REFUSED", e.0))?;
         self.reconfiguration = Some(Reconfiguration {
             operation,
             suspended: proposal.replaced.iter().chain(&proposal.removed).cloned().collect(),
             proposal: Box::new(proposal),
             assignments,
+            deployment,
             discard: c.discard,
             draining: true,
             deadline: Instant::now() + Duration::from_secs(seconds),
@@ -207,7 +219,7 @@ impl Worker {
     }
 
     async fn make_effective(&mut self, r: Reconfiguration) -> Answer {
-        let Reconfiguration { operation, proposal, mut assignments, discard, .. } = r;
+        let Reconfiguration { operation, proposal, mut assignments, deployment, discard, .. } = r;
         let root = self.instance.root.clone();
         let result = json!({
             "cfg": proposal.base + 1, "rev": proposal.plan.graph.rev, "added": proposal.added,
@@ -225,6 +237,7 @@ impl Worker {
             Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
         };
         let old = std::mem::replace(&mut self.configuration, configuration);
+        self.deployment = deployment;
         self.cfg = summary.base + 1;
         self.rev = summary.plan.graph.rev;
         for name in &summary.removed {

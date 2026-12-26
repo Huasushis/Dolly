@@ -1,0 +1,373 @@
+"""Checks the web console of the manager: who may use it, and that it works.
+
+The first part speaks HTTP like an attacker would. The second one uses a real
+browser without a window, see `browser.py`, and is skipped where there is none.
+
+    python3 conformance/check_web.py [DIRECTORY]
+
+With a directory, pictures of the pages are stored there.
+"""
+
+import http.client
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import check_manager
+import check_run
+from browser import Browser
+from check_manager import ENDLESS, Managed
+from common import ROOT, build_binary
+
+CONSOLE = ROOT / "crates/dolly-manager/web"
+COMPONENTS = json.loads((ROOT / "examples/templates/two-counters.json").read_text())
+BELL = """
+import dolly_module
+
+module = dolly_module.Module()
+
+
+@module.on_action("ring")
+def ring(step):
+    print("rings", step.action.values["times"], flush=True)
+
+
+module.run()
+"""
+
+
+class WithConsole(Managed):
+    def __init__(self, directory):
+        super().__init__(directory, "processes")
+        settings = {"format": 1, "startWith": "processes", "web": {"listen": "127.0.0.1:0"}}
+        (self.home / "manager.json").write_text(json.dumps(settings))
+
+    def web(self, *arguments):
+        return json.loads(self.dolly("web", *arguments).stdout)
+
+
+class Client:
+    """Somebody with a program instead of a browser."""
+
+    def __init__(self, url):
+        self.address = urlsplit(url).netloc
+        self.port = int(self.address.split(":")[1])
+        self.cookie = self.token = None
+
+    def send(self, path, body=None, method="POST", **changed):
+        headers = {"Host": self.address, "Origin": f"http://{self.address}",
+                   "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"}
+        if self.cookie:
+            headers |= {"Cookie": self.cookie, "X-Dolly-Token": self.token}
+        for name, value in changed.items():
+            headers[name.replace("_", "-")] = value
+        headers = {k: v for k, v in headers.items() if v is not None}
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+        connection.request(method, path, data, headers)
+        answer = connection.getresponse()
+        text = answer.read()
+        connection.close()
+        return answer.status, answer.headers, text
+
+    def enter(self, url):
+        code = urlsplit(url).fragment.removeprefix("code=")
+        status, headers, text = self.send("/login", {"code": code})
+        assert status == 200, text
+        cookie = headers["Set-Cookie"]
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/"):
+            assert part in cookie, cookie
+        self.cookie = cookie.split(";")[0]
+        self.token = json.loads(text)["ok"]["token"]
+        return code
+
+    def ask(self, operation, body=None):
+        status, _, text = self.send(f"/api/{operation}", body or {})
+        answer = json.loads(text)
+        return answer["ok"] if status == 200 else (status, answer["error"]["code"])
+
+
+def requests(site):
+    """Only a page of the console with a session gets anything."""
+    url = site.web("open")["url"]
+    owner = Client(url)
+    files = ["/", "/main.js", "/style.css"]
+    for path in files:
+        status, headers, _ = owner.send(path, method="GET")
+        policy = headers["Content-Security-Policy"]
+        assert status == 200 and "default-src 'none'" in policy and "unsafe" not in policy
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Cache-Control"] == "no-store"
+    assert owner.send("/../manager.json", method="GET")[0] == 404
+    assert owner.ask("list") == (401, "NO_SESSION")
+    assert owner.send("/login", {"code": "0" * 32})[0] == 401
+    code = owner.enter(url)
+    assert owner.send("/login", {"code": code})[0] == 401, "a code works once"
+
+    site.create("one", ENDLESS)
+    assert [i["name"] for i in owner.ask("list")["instances"]] == ["one"]
+    # Each of these is what another site, or a program without the token, sends.
+    for changed, expected in [
+        ({"Host": "evil.example"}, 421),
+        ({"Host": f"evil.example:{owner.port}"}, 421),
+        ({"Origin": "http://evil.example"}, 403),
+        ({"Origin": f"http://127.0.0.1:{owner.port + 1}"}, 403),
+        ({"Origin": "null"}, 403),
+        ({"Origin": None}, 403),
+        ({"Sec_Fetch_Site": "cross-site"}, 403),
+        ({"Sec_Fetch_Site": "same-site"}, 403),
+        ({"Content_Type": "text/plain"}, 403),
+        ({"Content_Type": "application/x-www-form-urlencoded"}, 403),
+        ({"Cookie": None}, 401),
+        ({"X_Dolly_Token": None}, 401),
+        ({"X_Dolly_Token": "0" * 32}, 401),
+    ]:
+        status, _, text = owner.send("/api/list", {}, **changed)
+        assert status == expected and b"instances" not in text, (changed, status, text)
+    assert owner.send("/api/list", method="GET")[0] == 404
+    assert owner.send("/api/list", {}, method="PUT")[0] == 405
+    assert owner.send("/api/list", b"{" * 10)[0] == 400
+    assert owner.send("/api/list", b'{"a": 1, "a": 2}')[0] == 400
+    assert owner.send("/api/list", b" " * (2 << 20))[0] in (400, 413)
+
+    # The console decides about instances, but not about who may use it.
+    assert owner.ask("web-open") == (403, "FORBIDDEN")
+    assert owner.ask("web-sessions") == (403, "FORBIDDEN")
+    assert owner.ask("claim", {"iid": "x", "epoch": "y"})[1] == "UNSUPPORTED"
+    done = owner.ask("start", {"instance": "one", "op": "w1"})
+    assert done["by"].startswith("web "), done
+    assert owner.ask("start", {"instance": "one", "op": "w1"})["op"] == "w1"
+    session = site.web("sessions")["sessions"][0]
+    assert done["by"] == f"web {session['session']}"
+    events = site.ask("events", "one")["events"]
+    assert {"start": done["by"], "create": "local"}.items() <= {e["kind"]: e["by"] for e in events}.items()
+
+    guest = Client(url)
+    guest.enter(site.web("open", "--read-only")["url"])
+    assert guest.ask("status", {"instance": "one"})["name"] == "one"
+    for operation in ("stop", "plan", "arrange"):
+        answer = guest.ask(operation, {"instance": "one", "op": "g1"})
+        assert answer == (403, "FORBIDDEN"), (operation, answer)
+    mixed = guest.send("/api/list", {}, Cookie=owner.cookie)
+    assert mixed[0] == 401, "secrets of two sessions"
+
+    # A session that is ended gets nothing, not even an answer it waits for.
+    site.web("close", session["session"])
+    assert owner.ask("list") == (401, "NO_SESSION")
+    guest.send("/logout", {})
+    assert guest.ask("list") == (401, "NO_SESSION")
+    assert site.web("sessions")["sessions"] == []
+    return "a session needs a code, a cookie and a token; other sites and guests are refused"
+
+
+def logic(site):
+    owner = Client(url := site.web("open")["url"])
+    owner.enter(url)
+    table = owner.ask("operations")
+    given = {"packages": owner.ask("packages")["packages"], "template": COMPONENTS, **table}
+    command = ["node", str(ROOT / "conformance/web_logic.mjs"), str(CONSOLE)]
+    done = subprocess.run(command, input=json.dumps(given), capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def console(site, pictures):
+    """Creates, starts, changes and stops an instance, all with the browser."""
+    sdk = (ROOT / "sdk/python/dolly_module.py").read_text()
+    site.package("bell", {
+        "summary": "Rings when asked", "run": {"runtime": "python", "entry": "main.py"},
+        "ports": {"in": [], "out": []}, "actions": {"ring": {
+            "summary": "Ring", "fields": {
+                "times": {"kind": "int", "min": 1, "max": 9, "default": 1}}}},
+    }, {"main.py": BELL, "dolly_module.py": sdk})
+    with tempfile.TemporaryDirectory(prefix="dolly-browser-") as directory:
+        b = Browser(directory)
+        try:
+            return use(site, b, pictures)
+        except BaseException:
+            if pictures:
+                b.screenshot(pictures / "failed.png")
+            raise
+        finally:
+            b.kill()
+
+
+def use(site, b, pictures):
+    def picture(name):
+        if pictures:
+            b.screenshot(pictures / f"{name}.png")
+
+    def page(text):
+        b.until("document.querySelector('main')?.innerText.includes(args[0])", text)
+
+    def wire(start, end):
+        """Drags from an output to an input or a hub."""
+        ends = [b.place(f'[data-key="{key}"]') for key in (start, end)]
+        ends[0] = b.place(f'[data-key="{start}"]')  # the page may have moved
+        ends[1] = b.run("(() => { const r = document.querySelector(args[0]).getBoundingClientRect();"
+                        "return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()",
+                        f'[data-key="{end}"]')
+        b.drag(*ends)
+
+    url = site.web("open")["url"]
+    address = url.split("#")[0]
+    b.open(address)
+    page("dolly web open")
+    b.open(url)
+    page("There are no instances yet.")
+    b.open(address)  # the session survives, the code is gone
+    page("There are no instances yet.")
+    assert "code" not in b.run("location.href")
+
+    # A new instance, drawn from nothing.
+    b.click("a", "New instance")
+    b.fill("main input", "drawn")
+    for package in ("meter", "tally", "bell"):
+        b.fill(".tools select", package)
+    b.click('[data-box="Meter"]')
+    b.fill('.side input[min="0"]', "0")  # without end
+    wire("out Meter.v", "in Tally.x")
+    page("The draft is valid.")
+    # A loop is explained, and permitted with one click.
+    wire("out Tally.sum", "hub v")
+    page("Tally form a loop")
+    b.click("button", "Permit it")
+    page("The draft is valid.")
+    b.click("button", "Undo")
+    b.click("button", "Undo")
+    page("The draft is valid.")
+    picture("new")
+    b.click("button", "Create")
+    page("stopped")
+    template = site.ask("configuration", "drawn")["template"]
+    assert template["hubs"] == {"v": {"from": ["Meter.v"], "to": ["Tally.x"], "capacity": 16}}
+    assert template["modules"]["Meter"]["set"] == {"count": 0}
+    b.click("button", "Start")
+    b.until("document.querySelector('header.title .state').textContent.includes('running')")
+    b.until("document.querySelectorAll('.chart .line').length === 2", within=30)
+    b.until("[...document.querySelectorAll('.tile strong')].every((e) => e.textContent !== '–')")
+    picture("overview")
+
+    # Changing it while it runs: first the meaning, then the change.
+    b.click(".tabs a", "Connections")
+    b.click('[data-hub="v"]')
+    b.fill('.side input[type="number"]', "3")
+    page("The draft differs from version 1")
+    b.run("location.reload()")  # a draft survives that
+    page("The draft differs from version 1")
+    b.fill(".tools select", "tally")
+    wire("in Tally2.x", "hub v")
+    page("The draft is valid.")
+    b.click("button", "Show what this changes")
+    page("New modules:")
+    page("New, removed or changed hubs:")
+    assert b.run("[...document.querySelectorAll('.plan button')][0].disabled"), "not agreed yet"
+    picture("change")
+    b.click(".plan .check input")
+    b.click(".plan button", "Apply the change")
+    b.until("document.querySelector('.notes').innerText.includes('at version 2')")
+    now = site.ask("configuration", "drawn")
+    assert now["cfg"] == 2 and now["template"]["hubs"]["v"]["capacity"] == 3, now
+    assert "Tally2" in now["template"]["modules"]
+
+    # A box can be moved, and stays there.
+    x, y = b.place('[data-box="Bell"] .body')
+    b.drag([x, y], [x + 80, y + 40])
+    moved = b.run("document.querySelector('[data-box=\"Bell\"]').getAttribute('transform')")
+    b.until("performance.getEntriesByType('resource').some((r) => r.name.endsWith('/api/arrange'))")
+    b.run("location.reload()")
+    b.until("document.querySelector('[data-box=\"Bell\"]')?.getAttribute('transform') === args[0]", moved)
+
+    # Somebody else changes the instance: the draft must not undo that.
+    b.click('[data-hub="v"]')
+    b.fill('.side input[type="number"]', "5")
+    other = now["template"]
+    other["label"] = "Changed elsewhere"
+    (site.root / "other.json").write_text(json.dumps(other))
+    plan = site.ask("plan", "drawn", site.root / "other.json")
+    site.ask("apply", "drawn", plan["plan"])
+    b.click("button", "Show what this changes")
+    page("Somebody else has changed this instance")
+    b.click("button", "Discard the draft")
+    b.until("document.querySelector('textarea.json').value.includes('Changed elsewhere')")
+
+    # Actions, logs, history, events.
+    b.click(".tabs a", "Actions")
+    b.fill('.card input[type="number"]', "3")
+    b.click("button", "Ask for it")
+    page("done")
+    b.click(".tabs a", "Logs")
+    b.fill(".filters select", "Bell")
+    b.until("document.querySelector('.log').textContent.includes('rings 3')")
+    b.click(".tabs a", "History")
+    b.click("tbody tr:last-child button", "Go back to it")
+    page("Removed modules, which lose their state:")
+    b.click(".plan .check input")
+    b.click(".plan button", "Apply the change")
+    b.until("document.querySelectorAll('tbody tr').length === 4")
+    assert site.ask("configuration", "drawn")["template"]["label"] == "New instance"
+    b.click(".tabs a", "Events")
+    page("apply")
+
+    # Whoever knows the keyboard only can connect as well.
+    b.click(".tabs a", "Connections")
+    b.until("document.querySelector('[data-key=\"out Tally.sum\"]')?.focus() ?? "
+            "document.activeElement.dataset.key === 'out Tally.sum'")
+    b.press("\ue007")
+    b.run("document.querySelector('[data-key=\"hub v\"]').focus()")
+    b.press("\ue007")
+    page("Tally form a loop")
+    b.click("button", "Discard the draft")
+
+    # The list follows changes that are made elsewhere, without a reload.
+    b.click("nav a", "Instances")
+    page("running")
+    site.create("copies", COMPONENTS)
+    page("copies")
+    site.ask("stop", "drawn")
+    b.until("!document.querySelector('main tbody').innerText.includes('running')")
+    picture("list")
+    site.ask("start", "copies")
+    b.fill("header.top select", "zh")
+    page("实例")
+    b.open(f"{address}#/instance/copies/connections")
+    b.until("document.querySelectorAll('[data-box]').length === 3")
+    b.click('[data-box="A"]')
+    page("组件 counter 的副本 A")
+    picture("copies-zh")
+    b.fill("header.top select", "en")
+    page("Choose a module or hub to change it.")
+
+    site.web("close")
+    page("There is no session, or it has ended")
+    assert b.complaints == [], b.complaints
+    return "an instance is drawn, started, changed, moved and stopped in a browser"
+
+
+def run(part, *arguments):
+    with tempfile.TemporaryDirectory(prefix="dolly-check-") as directory:
+        started = time.monotonic()
+        site = WithConsole(directory)
+        site.examples()
+        site.start_manager()
+        try:
+            result = part(site, *arguments)
+        finally:
+            site.close()
+        print(f"ok  {result} ({time.monotonic() - started:.1f} s)", flush=True)
+
+
+if __name__ == "__main__":
+    check_manager.DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
+    PICTURES = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    run(requests)
+    run(logic)
+    if Browser.program():
+        run(console, PICTURES)
+    else:
+        print("SKIPPED the console in a browser: there is no firefox", flush=True)

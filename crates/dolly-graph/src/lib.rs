@@ -222,6 +222,21 @@ pub fn compile(graph: &Graph) -> Result<Plan, GraphError> {
     Ok(Plan { routes, sources, loops, loop_of_output })
 }
 
+/// Members of every loop, whether it is acknowledged or not. Ports that the
+/// graph does not declare are ignored.
+pub fn loops(graph: &Graph) -> Vec<Vec<String>> {
+    let known = |ports: &[String]| {
+        let mut ports = ports.to_vec();
+        ports.retain(|p| graph.ports.contains_key(split_address(p).0));
+        ports
+    };
+    let hubs = graph.hubs.iter().map(|(name, h)| {
+        let hub = Hub { from: known(&h.from), to: known(&h.to), capacity: h.capacity };
+        (name.clone(), hub)
+    });
+    cycles::loops(&Graph { hubs: hubs.collect(), ..graph.clone() })
+}
+
 fn named(name: &str) -> Result<(), GraphError> {
     if is_name(name) { Ok(()) } else { Err(GraphError::InvalidName(name.to_string())) }
 }

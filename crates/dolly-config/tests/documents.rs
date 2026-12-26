@@ -287,3 +287,54 @@ fn documents_are_strict_json_of_limited_size() {
     fs::write(&file, format!("\"{}\"", "a".repeat(262_144))).unwrap();
     assert!(dolly_config::read::<Value>(&file).unwrap_err().to_string().contains("larger"));
 }
+
+#[test]
+fn copies_of_a_component_become_ordinary_modules() {
+    let template = document("examples/templates/two-counters.json");
+    let plan = compile(template.clone()).unwrap();
+    let modules: Vec<&str> = plan.modules.keys().map(String::as_str).collect();
+    assert_eq!(modules, ["A-Meter", "A-Sum", "All", "B-Meter", "B-Sum"]);
+    assert_eq!(plan.modules["B-Meter"].values["step"], 10);
+    assert_eq!(plan.graph.hubs["all"].from, ["A-Meter.v", "B-Meter.v"]);
+    assert_eq!(plan.graph.hubs["B-values"].to, ["B-Sum.x"]);
+    // The same as if somebody had written it out.
+    let typed: Template = serde_json::from_value(template).unwrap();
+    let flat = typed.expand().unwrap();
+    assert!(flat.components.is_empty() && flat.copies.is_empty());
+    assert_eq!(flat.compile(&examples(), 1, &BTreeMap::new()).unwrap(), plan);
+    assert_eq!(typed.labels()["B-Sum"], "Fast: Sum");
+    // Exact releases go into the component, unless its copies differ.
+    let pinned = typed.pinned(&plan.modules);
+    assert_eq!(pinned.components["counter"].modules["Sum"].release.as_deref(), Some("1.0.0"));
+    assert_eq!(pinned.copies, typed.copies);
+    let mut different = plan.modules.clone();
+    different.get_mut("B-Sum").unwrap().release = "2.0.0".into();
+    let pinned = typed.pinned(&different);
+    assert!(pinned.copies.is_empty());
+    assert_eq!(pinned.modules["B-Sum"].release.as_deref(), Some("2.0.0"));
+    assert_eq!(pinned.modules["A-Sum"].release.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn a_component_shows_only_the_ports_it_offers() {
+    let cases = [
+        ("/hubs/all/from", json!(["A.sum"]), "offers no output"),
+        ("/hubs/all/from", json!(["A-Meter.v"]), "no module or copy"),
+        ("/hubs/all/to", json!(["A.values"]), "offers no input"),
+        ("/copies/A/component", json!("clock"), "no component"),
+        ("/copies/A/set", json!({"Clock": {}}), "has no module"),
+        ("/copies/A/set", json!({"Meter": {"speed": 1}}), "no field"),
+        ("/copies/All", json!({"component": "counter", "label": "x"}), "names a module and a copy"),
+        ("/modules/A-Sum", json!({"package": "tally", "label": "x"}), "already a module A-Sum"),
+        ("/hubs/A-values", json!({"from": [], "to": [], "capacity": 1}), "already a hub"),
+        ("/components/counter/ports/out/values", json!("Clock.sum"), "leads nowhere"),
+        ("/components/counter/ports/out/values", json!("Sum.y"), "Sum.y"),
+        ("/components/counter/modules/A.b", json!({"package": "tally", "label": "x"}), "A.b"),
+    ];
+    for (place, value, expected) in cases {
+        let mut template = document("examples/templates/two-counters.json");
+        set(&mut template, place, value);
+        let error = compile(template).unwrap_err();
+        assert!(error.contains(expected), "{place}: {error}");
+    }
+}

@@ -14,11 +14,13 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
+pub mod component;
 pub mod deploy;
 pub mod library;
 pub mod manifest;
 pub mod template;
 
+pub use component::{Component, ComponentCopy};
 pub use deploy::Deployment;
 pub use library::{Installed, Library};
 pub use manifest::Manifest;
@@ -26,6 +28,9 @@ pub use template::{Plan, ResolvedModule, Template};
 
 /// Largest manifest, template or deployment file, in bytes.
 pub const MAX_DOCUMENT: u64 = 262_144;
+
+/// Longest label, in characters.
+pub const MAX_LABEL: usize = 80;
 
 /// A problem in a document, phrased for the person who wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,8 @@ pub fn check_label(label: &str) -> Result<()> {
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
-    let ok = !label.trim().is_empty() && label.chars().count() <= 80 && !label.chars().any(hidden);
-    ensure(ok, || format!("label {label:?} must be 1 to 80 printable characters"))
+    let ok = !label.trim().is_empty()
+        && label.chars().count() <= MAX_LABEL
+        && !label.chars().any(hidden);
+    ensure(ok, || format!("label {label:?} must be 1 to {MAX_LABEL} printable characters"))
 }

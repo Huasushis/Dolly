@@ -238,17 +238,28 @@ impl Store {
     /// message counts once for every reader.
     fn left_over(&self, plan: &Plan) -> Vec<(String, u64)> {
         let mut found = Vec::new();
-        for (port, output) in &self.mirror.outputs {
-            if !output.queue.is_empty() && plan.routes.get(port) != self.plan.routes.get(port) {
-                let number = output.queue.len() as u64;
-                found.push((format!("{port} has {number} unpublished messages"), number));
+        let keeps = |port: &String, hub: &String| {
+            plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub))
+        };
+        for (port, output) in self.mirror.outputs.iter().filter(|(_, o)| !o.queue.is_empty()) {
+            let number = output.queue.len() as u64;
+            let route = self.plan.routes.get(port);
+            // They were sent while these readers were connected, so it does not
+            // matter that they are not on the hub yet.
+            let losing = route.into_iter().flatten().map(|hub| {
+                self.graph.hubs[hub].to.iter().filter(|reader| !keeps(reader, hub)).count() as u64
+            });
+            let losing: u64 = losing.sum();
+            let moved = plan.routes.get(port) != route;
+            if moved || losing > 0 {
+                let lost = if moved { number } else { number * losing };
+                found.push((format!("{port} has {number} unpublished messages"), lost));
             }
         }
         for (port, sources) in &self.mirror.subscriptions {
             for (hub, s) in sources {
-                let kept = plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub));
                 let left = self.mirror.hubs[hub].head - s.consumed;
-                if !kept && left > 0 {
+                if !keeps(port, hub) && left > 0 {
                     found.push((format!("{port} has {left} unread messages from {hub}"), left));
                 }
             }

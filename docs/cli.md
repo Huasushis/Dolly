@@ -180,40 +180,6 @@ dolly manager [OPTIONS]
 
 - `--unconfined`: Run the modules with all your rights instead of confining them. Only for packages you trust like your own programs. Environment variable: `DOLLY_UNCONFINED`.
 
-## `dolly instance create`
-
-Create an instance in the manager's directory.
-
-```text
-dolly instance create [OPTIONS] <NAME> <TEMPLATE>
-```
-
-- `<NAME>`
-- `<TEMPLATE>`
-- `--deploy <FILE>`: Deployment file for its runs.
-
-## `dolly instance register`
-
-Let the manager take care of an existing instance directory.
-
-```text
-dolly instance register [OPTIONS] <NAME> <ROOT>
-```
-
-- `<NAME>`
-- `<ROOT>`
-- `--deploy <FILE>`: Deployment file for its runs.
-
-## `dolly instance forget`
-
-Remove a stopped instance from the manager. Its directory stays.
-
-```text
-dolly instance forget <NAME>
-```
-
-- `<NAME>`
-
 ## `dolly instance list`
 
 Show all instances: what they should do and what they do.
@@ -231,6 +197,188 @@ dolly instance status <NAME>
 ```
 
 - `<NAME>`
+
+## `dolly instance graph`
+
+Show the connections of a running instance, and which formats its modules understand.
+
+```text
+dolly instance graph <NAME>
+```
+
+- `<NAME>`
+
+## `dolly instance metrics`
+
+Show measurements in the text format of Prometheus.
+
+```text
+dolly instance metrics [NAME]
+```
+
+- `<NAME>`: All instances if absent.
+
+## `dolly instance watch`
+
+Wait for changes of any instance and show them.
+
+```text
+dolly instance watch [OPTIONS]
+```
+
+- `--after <AFTER>`: Place in the changes, as `cursor` in an earlier answer.
+- `--timeout <TIMEOUT>`: Answer after this many seconds at the latest, 25 if absent.
+
+## `dolly instance events`
+
+Show what happened to the instances, and who asked for it.
+
+```text
+dolly instance events [OPTIONS] [NAME]
+```
+
+- `<NAME>`: All instances if absent.
+- `--after <AFTER>`: Only after this number.
+- `--limit <LIMIT>`: At most this many, 200 if absent.
+
+## `dolly instance log`
+
+Show the latest diagnostic output of a module.
+
+```text
+dolly instance log [OPTIONS] <NAME> <module>
+```
+
+- `<NAME>`
+- `<MODULE>`
+- `--lines <LINES>`: At most this many, 50 if absent.
+
+## `dolly instance history`
+
+List the latest configurations.
+
+```text
+dolly instance history <NAME>
+```
+
+- `<NAME>`
+
+## `dolly instance configuration`
+
+Show the template of the current or an earlier configuration.
+
+```text
+dolly instance configuration <NAME>
+```
+
+- `<NAME>`
+
+## `dolly instance actions`
+
+Show what can be asked of the modules, and the latest requests.
+
+```text
+dolly instance actions <NAME>
+```
+
+- `<NAME>`
+
+## `dolly instance operation`
+
+Look up the result of an earlier operation.
+
+```text
+dolly instance operation <id>
+```
+
+- `<ID>`
+
+## `dolly instance packages`
+
+Show the installed packages with their manifests.
+
+```text
+dolly instance packages
+```
+
+## `dolly instance validate`
+
+Check a template, and optionally a deployment file.
+
+```text
+dolly instance validate [OPTIONS] <TEMPLATE>
+```
+
+- `<TEMPLATE>`
+- `--deploy <FILE>`: Deployment file: what the modules may use.
+
+## `dolly instance plan`
+
+Prepare a change and show what it means. Without a template, the current one is kept.
+
+```text
+dolly instance plan [OPTIONS] <NAME> [TEMPLATE]
+```
+
+- `<NAME>`
+- `<TEMPLATE>`
+- `--deploy <FILE>`: Deployment file: what the modules may use.
+
+## `dolly instance apply`
+
+Carry out a planned change.
+
+```text
+dolly instance apply [OPTIONS] <NAME> <plan>
+```
+
+- `<NAME>`
+- `<PLAN>`
+- `--connections`: Allow the change to add or remove modules and connections.
+- `--within <WITHIN>`: Give up if messages on connections that go away are not consumed in this many seconds, 10 if absent.
+- `--discard`: Lose such messages instead of waiting.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
+
+## `dolly instance create`
+
+Create an instance in the manager's directory.
+
+```text
+dolly instance create [OPTIONS] <NAME> <TEMPLATE>
+```
+
+- `<NAME>`
+- `<TEMPLATE>`
+- `--deploy <FILE>`: Deployment file: what the modules may use.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
+
+## `dolly instance register`
+
+Let the manager take care of an existing instance directory.
+
+```text
+dolly instance register [OPTIONS] <NAME> <DIRECTORY>
+```
+
+- `<NAME>`
+- `<DIRECTORY>`
+- `--deploy <FILE>`: Deployment file: what the modules may use.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
+
+## `dolly instance forget`
+
+Remove a stopped instance from the manager. Its directory stays.
+
+```text
+dolly instance forget [OPTIONS] <NAME>
+```
+
+- `<NAME>`
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance start`
 
@@ -280,7 +428,9 @@ dolly instance pause [OPTIONS] <NAME>
 ```
 
 - `<NAME>`
-- `--module <MODULE>`: Only these modules.
+- `--module <MODULE>`: Only this module. Can be repeated.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance resume`
 
@@ -291,106 +441,105 @@ dolly instance resume [OPTIONS] <NAME>
 ```
 
 - `<NAME>`
-- `--module <MODULE>`
+- `--module <MODULE>`: Only this module. Can be repeated.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance refill`
 
 Allow a feedback loop to send further messages.
 
 ```text
-dolly instance refill <NAME> <BUDGET> <MEMBERS>...
+dolly instance refill [OPTIONS] <NAME> <budget> <MODULE>...
 ```
 
 - `<NAME>`
 - `<BUDGET>`
-- `<MEMBERS>`: The modules of the loop, exactly as in the template.
+- `<MODULE>`: The modules of the loop, exactly as in the template.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance deploy`
 
-Set the deployment file for the next start.
+Set the deployment file for the next start. To change a running instance, use `plan`.
 
 ```text
-dolly instance deploy <NAME> [FILE]
+dolly instance deploy [OPTIONS] <NAME> [FILE]
 ```
 
 - `<NAME>`
 - `<FILE>`: Leave out to remove it.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
-## `dolly instance plan`
+## `dolly instance action`
 
-Show what a new template would change, and prepare the change.
+Ask a module to do something its package offers, see `actions`.
 
 ```text
-dolly instance plan <NAME> <TEMPLATE>
+dolly instance action [OPTIONS] <NAME> <module> <action>
 ```
 
 - `<NAME>`
-- `<TEMPLATE>`
-
-## `dolly instance apply`
-
-Carry out a planned change.
-
-```text
-dolly instance apply [OPTIONS] <NAME> <PLAN>
-```
-
-- `<NAME>`
-- `<PLAN>`
-- `--connections`: Allow the change to add or remove modules and connections.
-- `--within <SECONDS>`: Give up if messages on connections that go away are not consumed in this time. Default: `10`.
-- `--discard`: Lose such messages instead of waiting.
+- `<MODULE>`
+- `<ACTION>`
+- `--set <KEY=VALUE>`: A value as KEY=VALUE. Can be repeated.
+- `--within <WITHIN>`: Give up if the module does not get the request in this many seconds.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance restart-module`
 
 Replace the process of one module, also after it was quarantined.
 
 ```text
-dolly instance restart-module <NAME> <MODULE>
+dolly instance restart-module [OPTIONS] <NAME> <module>
 ```
 
 - `<NAME>`
 - `<MODULE>`
+- `--gen <GEN>`: Refuse if the module has a process with another number by now.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
 ## `dolly instance quarantine-module`
 
 End the process of one module and keep it ended.
 
 ```text
-dolly instance quarantine-module <NAME> <MODULE>
+dolly instance quarantine-module [OPTIONS] <NAME> <module>
 ```
 
 - `<NAME>`
 - `<MODULE>`
+- `--gen <GEN>`: Refuse if the module has a process with another number by now.
+- `--seq <SEQ>`: Fail if the instance was changed since this `seq`.
+- `--op <OP>`: Identify the operation yourself, to repeat it safely.
 
-## `dolly instance log`
+## `dolly web open`
 
-Show the latest diagnostic output of a module.
-
-```text
-dolly instance log [OPTIONS] <NAME> <MODULE>
-```
-
-- `<NAME>`
-- `<MODULE>`
-- `--lines <LINES>`: Default: `50`.
-
-## `dolly instance events`
-
-Show what happened to the instances.
+Print an address that opens the console once.
 
 ```text
-dolly instance events [OPTIONS]
+dolly web open [OPTIONS]
 ```
 
-- `--after <AFTER>`: Only events after this number. Default: `0`.
+- `--read-only`: The console can show everything, but change nothing.
 
-## `dolly instance operation`
+## `dolly web sessions`
 
-Look up the result of an earlier operation.
+List the open sessions.
 
 ```text
-dolly instance operation <OP>
+dolly web sessions
 ```
 
-- `<OP>`
+## `dolly web close`
+
+End one session, or all of them.
+
+```text
+dolly web close [SESSION]
+```
+
+- `<SESSION>`

@@ -105,12 +105,51 @@ and their data. A template describes it:
 | `label` | A name for people, up to 80 characters |
 | `defaults` | Parameters for all modules of a package, by package name. Optional |
 | `modules` | Up to 64 modules, by a name you choose. `package` names an installed package. `release` selects a version; without it a new module gets the highest one installed, and an existing one keeps its own. `set` contains parameters |
+| `components`, `copies` | Groups of modules that are used several times, see below. Optional |
 | `hubs` | Connections, see below |
 | `feedback` | Permitted loops, see below. Optional |
 | `limits` | Sizes of queues, see below. Optional |
 
 A parameter in `set` wins over `defaults`, and that over the default of the
 package.
+
+### Components
+
+If the same group of modules is needed several times, describe it once as a
+**component** and use **copies** of it:
+
+<!-- file: examples/templates/two-counters.json -->
+```json
+{
+  "format": 1,
+  "label": "Two counters and their total",
+  "components": {
+    "counter": {
+      "modules": {
+        "Meter": {"package": "meter", "label": "Meter"},
+        "Sum": {"package": "tally", "label": "Sum"}
+      },
+      "hubs": {"values": {"from": ["Meter.v"], "to": ["Sum.x"], "capacity": 4}},
+      "ports": {"out": {"values": "Meter.v"}}
+    }
+  },
+  "copies": {
+    "A": {"component": "counter", "label": "Slow", "set": {"Meter": {"step": 1}}},
+    "B": {"component": "counter", "label": "Fast", "set": {"Meter": {"step": 10}}}
+  },
+  "modules": {"All": {"package": "tally", "label": "Everything"}},
+  "hubs": {"all": {"from": ["A.values", "B.values"], "to": ["All.x"], "capacity": 4}}
+}
+```
+
+A component has `modules`, `hubs` and `feedback`, as a template does, and `ports`: names
+for those of its ports that can be connected from outside. All others are invisible
+there. A copy names its component, has a label of its own, and `set` with
+parameters by module.
+
+Components exist only in the template. Before anything runs, each copy is replaced
+by its modules, with names such as `A-Meter`. That is how they appear in `status`,
+logs and deployment files. A component cannot contain copies of others.
 
 ### Hubs
 

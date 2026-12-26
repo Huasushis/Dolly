@@ -7,6 +7,7 @@
 //! repeated gets the stored result.
 
 use crate::client::{read_frame, same_user, write_frame};
+use dolly_config::Deployment;
 use dolly_wire::frame::Decoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +24,32 @@ pub struct Refusal {
     pub message: String,
 }
 
+/// Every reason for a refusal by a worker or the manager.
+pub const CODES: &[(&str, &str)] = &[
+    ("BAD_FIELDS", "A field is absent, unknown or has a wrong value"),
+    ("FORBIDDEN", "This session or connection may not do that"),
+    ("UNSUPPORTED", "There is no such operation"),
+    ("NOT_FOUND", "There is no such instance, module, plan, version or operation"),
+    (
+        "REFUSED",
+        "The request makes sense, but something about it is not permitted; see the message",
+    ),
+    ("STALE", "Something has changed since the state that the request is based on"),
+    ("OP_CONFLICT", "The identifier was used for a different request before"),
+    ("OLD_RUN", "The request is about a process that has been replaced"),
+    ("NOT_RUNNING", "The instance is not running"),
+    ("NEEDS_STOP", "The instance has to be stopped first"),
+    ("NEEDS_CONFIRMATION", "The change adds or removes connections, and nobody has confirmed that"),
+    ("NOT_DRAINED", "Messages on connections that go away were not consumed in time"),
+    ("NOT_NOW", "Something else is going on; try again a little later"),
+    ("STOPPING", "The instance is stopping"),
+    ("STALE_CURSOR", "The changes since then are not known any more; read everything again"),
+    ("FAILED", "Something went wrong, for example with the storage"),
+    ("UNKNOWN", "The instance did not answer in time; look up the operation before repeating it"),
+];
+
 pub fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, Refusal> {
+    debug_assert!(CODES.iter().any(|(known, _)| *known == code), "{code} is not in the table");
     Err(Refusal { code, message: message.into() })
 }
 
@@ -64,6 +90,9 @@ pub struct Refill {
 pub struct Plan {
     pub base: u64,
     pub template: Value,
+    /// Contents of a deployment file. The one in use if absent.
+    #[serde(default)]
+    pub deployment: Option<Deployment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +100,9 @@ pub struct Plan {
 pub struct Configure {
     pub base: u64,
     pub template: Value,
+    /// Contents of a deployment file. The one in use if absent.
+    #[serde(default)]
+    pub deployment: Option<Deployment>,
     /// The caller has seen that the connections change.
     #[serde(default)]
     pub connections: bool,
@@ -121,7 +153,7 @@ where
     F: Fn(String, Value) -> A + Clone + Send + 'static,
     A: Future<Output = Result<Value, Refusal>> + Send + 'static,
 {
-    let slots = Arc::new(Semaphore::new(16));
+    let slots = Arc::new(Semaphore::new(32));
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;

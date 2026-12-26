@@ -131,6 +131,21 @@ All of this is checked with workers as services of systemd, and as plain process
 - A worker that ends three times within a minute stays off.
 - If the lock of a directory is held by an unknown process, nothing is started.
 
+## Web console
+
+`check_web.py` first speaks HTTP like an attacker would. Requests are refused that name
+another host, come from another site or port, have no cookie or no token, mix those of
+two sessions, use a code twice, or ask for something the session has no right to. A
+session that was closed gets nothing more.
+
+Then it uses the console in a real Firefox without a window: it draws an instance, connects
+modules with the pointer and with the keyboard, permits a loop, starts and changes
+the instance, goes back to an earlier version, and sees changes that others make. No
+error may appear in the browser's log. Other browsers were not tried.
+
+A test compares all texts of the console with the Chinese dictionary, so that none is
+missing.
+
 ## Speed
 
 Expect some hundred to about a thousand messages per second and instance on an

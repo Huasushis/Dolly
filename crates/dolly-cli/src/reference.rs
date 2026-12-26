@@ -1,9 +1,12 @@
-//! Writes `docs/cli.md` from the definitions of the commands.
+//! Writes `docs/cli.md` from the definitions of the commands, and
+//! `docs/management.md` from the table of the manager's operations.
 //!
-//! The test fails when the file is out of date. To update it:
+//! The tests fail when a file is out of date. To update them:
 //! `DOLLY_UPDATE_DOCS=1 cargo test -p dolly-cli reference`
 
 use clap::{Arg, Command, CommandFactory};
+use dolly_host::control::CODES;
+use dolly_manager::operations::{Kind, OPERATIONS, Subject};
 use std::fmt::Write;
 
 const INTRODUCTION: &str = "\
@@ -74,15 +77,113 @@ fn write_command(out: &mut String, path: &str, command: &Command) {
     }
 }
 
+const MANAGEMENT: &str = "\
+# Management interface
+
+<!-- Generated from the program. To update: DOLLY_UPDATE_DOCS=1 cargo test -p dolly-cli reference -->
+
+Everything the manager can be asked. The commands `dolly instance` and `dolly web`
+and the [web console](instances.md#in-a-browser) use nothing else. For a script,
+`dolly --json instance …` is the simplest way: it prints the answers described here.
+
+A program can also ask directly, over the socket `manager/manager.sock` in the
+directory of the manager. A request is a
+[frame](protocol.md#frames), as in the protocol for modules:
+
+```json
+{\"id\": 1, \"op\": \"stop\", \"p\": {\"instance\": \"one\", \"op\": \"nightly-17\", \"args\": {}}}
+```
+
+The answer has the same `id`, and either `ok` with the result or `error` with `code`
+and `message`. Requests on one connection are answered one after the other, and a
+connection without requests is closed after 30 seconds.
+
+The inner object always has the same parts:
+
+| Part | Meaning |
+|---|---|
+| `instance` | Name or identity of the instance |
+| `op` | Only for changes, and then required: an identifier you choose. The same request with the same identifier acts once, and is answered with the stored result |
+| `seq` | Only for changes: refuse if the instance is not in the state with this number any more |
+| `args` | The fields listed below |
+
+A change is answered with `op`, `by`, `state`, `result` and `request`. `state` is `applied`,
+`rejected`, `unknown`, or for `start`, `stop` and `restart` also `applying`, `blocked` and
+`superseded`, if another command followed. Look it up again with `operation`.
+
+Three **rights** exist, each including those before: `look`, `operate` and `own`. The
+socket belongs to your user and has all of them. A session of the web console has
+`operate`, or `look` if it was opened with `--read-only`.
+
+";
+
+fn kind(kind: Kind) -> String {
+    match kind {
+        Kind::Text => "text".into(),
+        Kind::Module => "name of a module".into(),
+        Kind::Action => "name of an action".into(),
+        Kind::Modules => "list of modules".into(),
+        Kind::Directory => "absolute path".into(),
+        Kind::Number { min, max: u64::MAX } => format!("number from {min}"),
+        Kind::Number { min, max } => format!("number from {min} to {max}"),
+        Kind::Flag => "`true` or `false`".into(),
+        Kind::Template => "[template](files.md#instance-template)".into(),
+        Kind::Deployment => "[deployment file](files.md#deployment-file)".into(),
+        Kind::Values => "object".into(),
+    }
+}
+
+fn management() -> String {
+    let mut out = MANAGEMENT.to_string();
+    for (title, is_change) in [("Looking", false), ("Changing", true)] {
+        writeln!(out, "## {title}\n").unwrap();
+        for o in OPERATIONS.iter().filter(|o| o.is_change == is_change) {
+            let subject = match o.subject {
+                Subject::None => "",
+                Subject::OneOrAll => " `instance` is optional.",
+                Subject::One => " About one `instance`.",
+                Subject::New => " `instance` is the new name.",
+            };
+            let right = format!("{:?}", o.right).to_lowercase();
+            writeln!(out, "### `{}`\n\n{}{subject} Right: `{right}`.\n", o.name, o.summary)
+                .unwrap();
+            for f in o.fields {
+                let required = if f.required { ", required" } else { "" };
+                let summary = if f.summary.is_empty() { "" } else { ". " };
+                let line =
+                    format!("- `{}`: {}{required}{summary}{}", f.name, kind(f.kind), f.summary);
+                writeln!(out, "{line}").unwrap();
+            }
+            if !o.fields.is_empty() {
+                out.push('\n');
+            }
+        }
+    }
+    out += "## Error codes\n\n| Code | Meaning |\n|---|---|\n";
+    for (code, meaning) in CODES {
+        writeln!(out, "| `{code}` | {meaning} |").unwrap();
+    }
+    out
+}
+
+fn is_current(name: &str, text: &str) {
+    let text = format!("{}\n", text.trim_end());
+    let file = format!("{}/../../docs/{name}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("DOLLY_UPDATE_DOCS").is_some() {
+        std::fs::write(&file, &text).unwrap();
+    }
+    let found = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(found == text, "docs/{name} is out of date, see src/reference.rs");
+}
+
 #[test]
-fn reference_is_current() {
+fn reference_of_commands_is_current() {
     let mut text = INTRODUCTION.to_string();
     write_command(&mut text, "dolly", &crate::Cli::command());
-    let text = format!("{}\n", text.trim_end());
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli.md");
-    if std::env::var_os("DOLLY_UPDATE_DOCS").is_some() {
-        std::fs::write(file, &text).unwrap();
-    }
-    let found = std::fs::read_to_string(file).unwrap_or_default();
-    assert!(found == text, "docs/cli.md is out of date, see src/reference.rs");
+    is_current("cli.md", &text);
+}
+
+#[test]
+fn reference_of_operations_is_current() {
+    is_current("management.md", &management());
 }

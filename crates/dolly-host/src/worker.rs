@@ -1,5 +1,6 @@
 //! The worker: runs one instance from start to stop.
 
+use crate::activity;
 use crate::client;
 use crate::confine;
 use crate::control::{
@@ -21,7 +22,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -34,8 +34,6 @@ use reconfigure::Reconfiguration;
 #[derive(Default)]
 pub struct Options {
     pub deployment: Deployment,
-    /// Where it was read from. Read again when the configuration changes.
-    pub deployment_file: Option<PathBuf>,
     /// Stop as soon as every module only waits and no message can move.
     pub until_idle: bool,
     /// Stop with an error if `until_idle` is not reached in this time.
@@ -113,7 +111,6 @@ struct Worker {
     /// Version of the connections.
     rev: u64,
     deployment: Deployment,
-    deployment_file: Option<PathBuf>,
     /// What each module can use from outside its own directories.
     given: BTreeMap<String, Prepared>,
     method: Method,
@@ -174,7 +171,6 @@ pub async fn run(
         cfg,
         rev: plan.graph.rev,
         deployment: options.deployment,
-        deployment_file: options.deployment_file,
         given,
         method,
         echo_logs: options.echo_logs,
@@ -354,6 +350,16 @@ impl Worker {
         })
     }
 
+    /// Modules that somebody should look at.
+    fn attention(&self) -> Vec<&String> {
+        let is_wrong = |s: &Supervised| {
+            matches!(status_of(s).phase, Phase::Backoff | Phase::Quarantined)
+                || activity::doing(status_of(s).phase, &s.seat, &[], &[])
+                    == activity::Doing::Spinning
+        };
+        self.supervised.iter().filter(|(_, s)| is_wrong(s)).map(|(name, _)| name).collect()
+    }
+
     /// Whether nothing will happen without an outside event. The modules are
     /// looked at twice, because the engine may act while the first look is
     /// going on.
@@ -441,6 +447,7 @@ impl Worker {
                 "nonce": p["nonce"], "iid": self.instance.identity.iid, "epoch": self.epoch,
                 "pid": std::process::id(), "cfg": self.cfg, "rev": self.rev, "control": 1,
                 "ready": self.has_started(), "stopping": self.stopping.is_some(),
+                "attention": self.attention(),
             })),
             "status" => {
                 control::parse::<control::None>(p)?;
@@ -454,8 +461,9 @@ impl Worker {
                 Ok(json!({"found": found.is_some(), "result": found.map(|(_, r)| r)}))
             }
             "plan" => {
-                let Plan { base, template } = control::parse(p)?;
-                let proposal = self.propose(base, template).await?;
+                let Plan { base, template, deployment } = control::parse(p)?;
+                let deployment = deployment.as_ref().unwrap_or(&self.deployment);
+                let proposal = self.propose(base, template, deployment).await?;
                 Ok(serde_json::to_value(&proposal).expect("serializes"))
             }
             "log" => {
@@ -480,6 +488,10 @@ impl Worker {
                     Err(_) => refuse("STOPPING", "the writer thread has stopped"),
                 }
             }
+            "graph" => {
+                control::parse::<control::None>(p)?;
+                self.graph().await
+            }
             "history" => {
                 control::parse::<control::None>(p)?;
                 match self.engine.call(|e| instance::history(e.store())).await {
@@ -491,12 +503,7 @@ impl Worker {
             "actions" => {
                 let n: Numbered = control::parse(p)?;
                 let found = self.on_store(move |e| e.store().action_records(n.number, 100)).await?;
-                let mut offered = serde_json::Map::new();
-                for (name, module) in &self.configuration.modules {
-                    let package = self.library.find(&module.package, Some(&module.release));
-                    let actions = package.map(|p| json!(p.manifest.actions)).unwrap_or_default();
-                    offered.insert(name.clone(), actions);
-                }
+                let offered = self.configuration.actions(&self.library);
                 Ok(json!({"requests": found, "offered": offered}))
             }
             _ => refuse("UNSUPPORTED", format!("unknown operation {op:?}")),
@@ -515,13 +522,31 @@ impl Worker {
         }
     }
 
+    /// The connections as they are now, with all components expanded.
+    async fn graph(&self) -> std::result::Result<Value, Refusal> {
+        let (graph, limits) =
+            self.on_store(|e| Ok((e.store().graph().clone(), e.store().limits().clone()))).await?;
+        let mut formats = BTreeMap::new();
+        for (name, s) in &self.supervised {
+            let known = s.seat.formats.lock().expect("no panic while held");
+            formats.extend(known.as_deref().map(|f| (name.clone(), f.clone())));
+        }
+        Ok(instance::graph(self.cfg, &self.configuration, &graph, &limits, &formats))
+    }
+
     async fn status(&self) -> std::result::Result<Value, Refusal> {
-        let (levels, counters) = self
+        let (levels, counters, blocked) = self
             .on_store(|e| {
-                let counters = e.counters().clone();
-                e.store().levels().map(|l| (l, counters))
+                let (counters, blocked) = (e.counters().clone(), e.store().blocked());
+                e.store().levels().map(|l| (l, counters, blocked))
             })
             .await?;
+        let waiting = activity::waiting(blocked, |output| {
+            let (module, port) = dolly_graph::split_address(output);
+            let seat = self.supervised.get(module).map(|s| s.seat.view.borrow());
+            seat.is_none_or(|view| view.writable.iter().any(|p| p == port))
+        });
+        let interlocked = activity::interlocked(&waiting);
         let mut modules = serde_json::Map::new();
         for (name, s) in &self.supervised {
             let status = status_of(s);
@@ -531,7 +556,8 @@ impl Worker {
                 "failures": status.failures, "error": status.last_error,
                 "ready": view.ready, "writable": view.writable,
                 "action": view.action.as_ref().map(|a| &a.requested.name), "held": view.held.len(),
-                "waiting": s.seat.is_waiting(), "usage": s.usage(),
+                "doing": activity::doing(status.phase, &s.seat, &waiting, &interlocked),
+                "usage": s.usage(),
                 "services": s.reach.iter().map(|(role, r)| {
                     (role.clone(), json!(*r.lock().expect("no panic while held")))
                 }).collect::<serde_json::Map<_, _>>(),
@@ -549,6 +575,7 @@ impl Worker {
             "iid": self.instance.identity.iid, "epoch": self.epoch, "cfg": self.cfg,
             "rev": self.rev, "label": self.configuration.template.label,
             "modules": modules, "paused": paused, "levels": levels, "counters": counters,
+            "waiting": waiting, "interlocked": interlocked,
             "changing": self.reconfiguration.is_some(),
         }))
     }

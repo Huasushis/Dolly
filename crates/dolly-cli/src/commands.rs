@@ -90,6 +90,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             runtime()?.block_on(manager)?;
         }
         Command::Instance(command) => managed::execute(&c, command)?,
+        Command::Web(command) => managed::web(&c, &command)?,
         Command::Adopt { root } => {
             let identity = instance::adopt(&root)?;
             c.show(&json!({"iid": identity.iid}), || println!("adopted {}", identity.iid));
@@ -338,7 +339,6 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
     }
     let options = Options {
         deployment: deployment(arguments.deploy.as_deref())?,
-        deployment_file: arguments.deploy,
         until_idle: arguments.until_idle,
         deadline: arguments.deadline.map(|s| Duration::from_secs_f64(s.clamp(0.0, 1e9))),
         echo_logs: !arguments.quiet,

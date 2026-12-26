@@ -20,6 +20,7 @@
 //! What a module may see is copied into a [`View`] when results are released.
 //! Reads are answered from there and do not involve this thread.
 
+use crate::activity::Formats;
 use dolly_graph::{Graph, split_address};
 use dolly_schedule::{Arbiter, Ticket};
 use dolly_store::{
@@ -81,6 +82,8 @@ pub struct Activity {
     pub in_flight: usize,
     /// The counter that an unanswered `wait` was called with.
     pub waiting_since: Option<u64>,
+    /// Requests since the module last saved a step or had to wait.
+    pub fruitless: u32,
 }
 
 /// The shared part of one module: written by the engine and its session.
@@ -88,6 +91,8 @@ pub struct Seat {
     pub name: String,
     pub view: watch::Sender<View>,
     pub activity: Mutex<Activity>,
+    /// What the program said about its ports, once it has introduced itself.
+    pub formats: Mutex<Option<Arc<Formats>>>,
 }
 
 impl Seat {
@@ -109,7 +114,12 @@ impl Seat {
             stopping: false,
         };
         let view = watch::channel(view).0;
-        Ok(Arc::new(Seat { name: name.to_string(), view, activity: Mutex::default() }))
+        Ok(Arc::new(Seat {
+            name: name.to_string(),
+            view,
+            activity: Mutex::default(),
+            formats: Mutex::default(),
+        }))
     }
 
     /// What a request of the module is answered from.

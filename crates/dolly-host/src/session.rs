@@ -4,6 +4,7 @@
 //! `apply` does not delay a `get`. Reading, writing and answering are separate,
 //! so a module may keep sending requests while answers are on their way.
 
+use crate::activity::Formats;
 use crate::engine::{Activity, Handle, Seat, View};
 use dolly_graph::Ports;
 use dolly_store::{Commit, MessageStatus, Store, StoreError};
@@ -245,7 +246,11 @@ impl Session {
         if answer.was_apply {
             self.applying = false;
         }
-        self.note_activity(|a| a.waiting_since = None);
+        let has_saved = answer.was_apply && answer.outcome.is_ok();
+        self.note_activity(|a| {
+            a.waiting_since = None;
+            a.fruitless = if has_saved { 0 } else { a.fruitless };
+        });
         let value = response(answer.id, answer.outcome, answer.clock);
         self.send(&value).await.map_err(|()| stalled())
     }
@@ -281,6 +286,7 @@ impl Session {
         match request {
             Request::Hello(_) => unreachable!("handled above"),
             Request::Get => {
+                self.note_activity(|a| a.fruitless = a.fruitless.saturating_add(1));
                 let view = self.seat.read();
                 let fields = self.get(&view);
                 self.reply(id, Ok(fields), view.clock).await
@@ -407,6 +413,8 @@ impl Session {
         if self.has_actions && !has(ACTIONS) {
             return bad("the package declares actions, but the program does not accept actions/1");
         }
+        let formats = Formats { inputs: inputs.clone(), outputs: outputs.clone() };
+        *self.seat.formats.lock().expect("no panic while held") = Some(Arc::new(formats));
         self.agreed = Some(Agreement {
             events: has(EVENTS),
             actions: has(ACTIONS),
@@ -502,7 +510,11 @@ impl Session {
 
     fn begin(&mut self, id: u64, waiting_since: Option<u64>) {
         self.open.insert(id);
-        self.note_activity(|a| a.waiting_since = waiting_since);
+        let has_to_wait = waiting_since == Some(self.seat.view.borrow().clock);
+        self.note_activity(|a| {
+            a.waiting_since = waiting_since;
+            a.fruitless = if has_to_wait { 0 } else { a.fruitless.saturating_add(1) };
+        });
     }
 
     fn apply(&mut self, id: u64, commit: Commit) {

@@ -9,7 +9,7 @@ Dolly 运行一组相互独立的程序（称为模块），并在它们之间�
 - **不丢失，也不重复计数。** 接收消息、修改状态、发出新消息，这三件事一起保存。进程崩溃或断电之后，每个模块都从原来的位置继续。
 - **一个模块拖不垮其他模块。** 慢的模块只会让向它发送的模块变慢。出错的模块会被重启，仍不行就会被停用。
 - **模块之间互不知晓。** 谁与谁相连由模板决定。同一个模块可以用不同的参数使用多次。
-- **没有服务器，也不依赖云。** 一个程序，每个应用一个目录，不开放任何网络端口。
+- **没有服务器，也不依赖云。** 一个程序，每个应用一个目录。不开放任何网络端口，除非你启用[网页控制台](docs/instances.md#in-a-browser)，在其中绘制、观察和修改你的应用。
 
 Dolly 在单台 Linux 机器上运行。项目还很年轻：文件格式和协议是第 1 版，但尚未正式发布。
 
@@ -71,7 +71,7 @@ module.run()
 | 读者 | |
 |---|---|
 | 模块作者 | [编写模块](docs/module-guide.zh-CN.md) · [测试模块](docs/testing-modules.md) · [协议](docs/protocol.md)（用于其他语言） |
-| 使用者 | [包、模板与部署文件](docs/files.md) · [运行实例](docs/instances.md) · [网络服务](docs/services.md) · [模块能做什么](docs/confinement.md) · [命令](docs/cli.md) |
+| 使用者 | [包、模板与部署文件](docs/files.md) · [运行实例](docs/instances.md) · [网络服务](docs/services.md) · [模块能做什么](docs/confinement.md) · [命令](docs/cli.md) · 供程序使用的[管理接口](docs/management.md) |
 | 贡献者 | [Dolly 如何工作](docs/architecture.md) · [检查与测量结果](docs/evidence.md) · [参与贡献](CONTRIBUTING.md) |
 
 除模块作者指南外，其他文档目前只有英文版。

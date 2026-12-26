@@ -1,8 +1,9 @@
 //! Instance templates: modules, parameters and connections.
 
+use crate::component::{Component, ComponentCopy};
 use crate::manifest::{Manifest, Start, parse_release};
 use crate::{Library, Result, check_format, check_label, check_name, ensure, fail};
-use dolly_graph::{Feedback, Graph, Hub};
+use dolly_graph::{Feedback, Graph, Hub, Ports};
 use dolly_store::Limits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +17,14 @@ pub struct Template {
     /// Parameters for every module of a package, by package name.
     #[serde(default)]
     pub defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default)]
     pub modules: BTreeMap<String, ModuleEntry>,
+    /// Parts that can be used several times, see [`crate::component`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub components: BTreeMap<String, Component>,
+    /// Uses of components. Their names are modules for everybody outside.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<String, ComponentCopy>,
     #[serde(default)]
     pub hubs: BTreeMap<String, Hub>,
     #[serde(default)]
@@ -73,6 +81,23 @@ impl Template {
     ) -> Result<Plan> {
         check_format(self.format)?;
         check_label(&self.label)?;
+        self.expand()?.compile_flat(library, rev, existing)
+    }
+
+    /// Members of all loops, whether they are permitted or not.
+    pub fn loops(&self) -> Result<Vec<Vec<String>>> {
+        let flat = self.expand()?;
+        let ports = flat.modules.keys().map(|m| (m.clone(), Ports::default())).collect();
+        let graph = Graph { rev: 1, ports, hubs: flat.hubs, feedback: Vec::new() };
+        Ok(dolly_graph::loops(&graph))
+    }
+
+    fn compile_flat(
+        &self,
+        library: &Library,
+        rev: u64,
+        existing: &BTreeMap<String, ResolvedModule>,
+    ) -> Result<Plan> {
         ensure((1..=64).contains(&self.modules.len()), || {
             "an instance has 1 to 64 modules".into()
         })?;

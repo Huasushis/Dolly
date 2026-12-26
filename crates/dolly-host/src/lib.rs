@@ -14,6 +14,7 @@
 //! Linux only: it relies on `flock`, sealed memory files, parent-death signals
 //! and child subreaping.
 
+pub mod activity;
 pub mod client;
 pub mod confine;
 pub mod control;

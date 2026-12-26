@@ -14,10 +14,12 @@
 //! copied directory is therefore not mistaken for the original; use `clone`
 //! to make a second instance and `adopt` after moving one.
 
+use crate::activity::{self, Formats};
 use crate::{HostError, Result, fail, new_id};
-use dolly_config::{Library, Plan, ResolvedModule, Template, check_label};
+use dolly_config::deploy::{Bindings, Grants};
+use dolly_config::{Deployment, Library, Plan, ResolvedModule, Template, check_label};
 use dolly_graph::{Difference, Graph, Hub};
-use dolly_store::{Change, Operation, Store};
+use dolly_store::{Change, Limits, Operation, Store};
 use dolly_wire::start::Connected;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -91,10 +93,31 @@ pub struct Proposal {
     pub closed: Vec<String>,
     /// Waiting messages that have to be consumed before the connections change.
     pub obstacles: Vec<String>,
+    /// Modules that may use something else outside their own directories.
+    pub grants: BTreeMap<String, GrantChange>,
     #[serde(skip)]
     pub(crate) plan: Plan,
     #[serde(skip)]
     template: Template,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GrantChange {
+    /// Absent for a new module.
+    pub before: Option<Grants>,
+    pub after: Grants,
+}
+
+/// Compares what modules were given with what they will be given.
+pub fn changed_grants(before: &Bindings, after: &Bindings) -> BTreeMap<String, GrantChange> {
+    let mut changed = BTreeMap::new();
+    for (name, after) in after {
+        let before = before.get(name).cloned();
+        if before.clone().unwrap_or_default() != *after {
+            changed.insert(name.clone(), GrantChange { before, after: after.clone() });
+        }
+    }
+    changed
 }
 
 impl Proposal {
@@ -103,6 +126,23 @@ impl Proposal {
             && self.added.is_empty()
             && self.removed.is_empty()
             && self.connections.is_none()
+            && self.grants.is_empty()
+    }
+
+    /// Compares what the modules may use, for an instance that is not running.
+    pub fn compare_grants(
+        &mut self,
+        store: &Store,
+        library: &Library,
+        before: &Deployment,
+        after: &Deployment,
+    ) -> Result<()> {
+        let current = Configuration::read(store)?;
+        let old = current.template.compile(library, store.graph().rev, &current.modules);
+        // The old deployment may never have fitted. Then nothing was given.
+        let before = old.and_then(|plan| before.bind(&plan, library)).unwrap_or_default();
+        self.grants = changed_grants(&before, &after.bind(&self.plan, library)?);
+        Ok(())
     }
 }
 
@@ -154,6 +194,17 @@ impl Configuration {
 
     fn write(&self) -> Value {
         serde_json::to_value(self).expect("a configuration serializes")
+    }
+
+    /// The actions that the packages of the modules declare.
+    pub fn actions(&self, library: &Library) -> Value {
+        let mut offered = serde_json::Map::new();
+        for (name, module) in &self.modules {
+            let package = library.find(&module.package, Some(&module.release));
+            let actions = package.map(|p| json!(p.manifest.actions)).unwrap_or_default();
+            offered.insert(name.clone(), actions);
+        }
+        Value::Object(offered)
     }
 
     pub fn identities(&self) -> BTreeMap<String, String> {
@@ -232,12 +283,9 @@ pub fn clone(source: &Path, target: &Path, label: &str, library: &Library) -> Re
     check_label(label)?;
     let template = {
         let source = Instance::open(source)?;
-        let mut configuration = Configuration::read(&source.store()?)?;
+        let configuration = Configuration::read(&source.store()?)?;
         // Keep the exact releases, or a copy could behave differently.
-        for (name, entry) in &mut configuration.template.modules {
-            entry.release = Some(configuration.modules[name].release.clone());
-        }
-        configuration.template
+        configuration.template.pinned(&configuration.modules)
     };
     init(target, &Template { label: label.to_string(), ..template }, library)
 }
@@ -368,6 +416,7 @@ impl Instance {
     pub fn summary(&self) -> Result<Value> {
         let store = self.store()?;
         let configuration = Configuration::read(&store)?;
+        let labels = configuration.template.labels();
         let mut modules = serde_json::Map::new();
         for (name, resolved) in &configuration.modules {
             let s = store.snapshot(name)?;
@@ -375,7 +424,7 @@ impl Instance {
                 .map_err(|e| HostError(format!("the state of {name} is damaged: {e}")))?;
             let entry = json!({
                 "mid": configuration.members[name].mid,
-                "label": configuration.template.modules[name].label,
+                "label": labels.get(name),
                 "package": resolved.package, "release": resolved.release, "values": resolved.values,
                 "gen": s.generation, "v": s.version, "paused": s.paused, "state": state,
             });
@@ -414,10 +463,10 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
     let names = |a: &BTreeMap<String, ResolvedModule>, b: &BTreeMap<String, ResolvedModule>| {
         a.keys().filter(|n| !b.contains_key(*n)).cloned().collect::<Vec<_>>()
     };
+    let (old_labels, new_labels) = (current.template.labels(), template.labels());
     let changed = |name: &&String| {
         current.modules.get(*name).is_some_and(|old| {
-            *old != plan.modules[*name]
-                || current.template.modules[*name].label != template.modules[*name].label
+            *old != plan.modules[*name] || old_labels.get(*name) != new_labels.get(*name)
         })
     };
     let released = |name: &&String| {
@@ -433,6 +482,7 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
         connections,
         closed,
         obstacles,
+        grants: BTreeMap::new(),
         template: template.clone(),
         plan,
     })
@@ -519,6 +569,34 @@ pub fn apply(
     Ok(store.control(operation, &change, result)?.result)
 }
 
+/// The connections of an instance, with all components expanded. `formats`
+/// contains the modules that have introduced themselves.
+pub fn graph(
+    cfg: u64,
+    configuration: &Configuration,
+    graph: &Graph,
+    limits: &Limits,
+    formats: &BTreeMap<String, Formats>,
+) -> Value {
+    let labels = configuration.template.labels();
+    let modules = configuration.modules.iter().map(|(name, module)| {
+        let ports = &graph.ports[name];
+        let entry = json!({
+            "label": labels.get(name), "package": module.package, "release": module.release,
+            "in": ports.inputs, "out": ports.outputs, "values": module.values,
+        });
+        (name.clone(), entry)
+    });
+    let readable = activity::readable(graph, formats)
+        .into_iter()
+        .map(|(from, hub, to, how)| json!({"from": from, "hub": hub, "to": to, "formats": how}));
+    json!({
+        "cfg": cfg, "rev": graph.rev, "modules": modules.collect::<serde_json::Map<_, _>>(),
+        "hubs": graph.hubs, "feedback": graph.feedback, "limits": limits, "formats": formats,
+        "readable": readable.collect::<Vec<_>>(),
+    })
+}
+
 /// The latest configurations of an instance, newest first.
 pub fn history(store: &Store) -> Result<Value> {
     let one = |past: dolly_store::Past| json!({"cfg": past.cfg, "at": past.at, "label": past.configuration["template"]["label"]});
@@ -531,12 +609,9 @@ pub fn past_template(store: &Store, cfg: u64) -> Result<Template> {
     let Some(past) = store.history(Some(cfg))?.pop() else {
         return fail(format!("configuration {cfg} is not kept any more, or never existed"));
     };
-    let mut past: Configuration = serde_json::from_value(past.configuration)
+    let past: Configuration = serde_json::from_value(past.configuration)
         .map_err(|e| HostError(format!("configuration {cfg} is not readable: {e}")))?;
-    for (name, entry) in &mut past.template.modules {
-        entry.release = Some(past.modules[name].release.clone());
-    }
-    Ok(past.template)
+    Ok(past.template.pinned(&past.modules))
 }
 
 /// The ports of a module that appear in at least one hub.

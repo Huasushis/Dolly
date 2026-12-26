@@ -2,6 +2,7 @@
 
 use dolly_host::{Result, fail};
 use serde::Deserialize;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -14,6 +15,29 @@ pub struct Settings {
     pub restarts: Restarts,
     #[serde(default)]
     pub keep: Keep,
+    /// The web console. Off if absent.
+    #[serde(default)]
+    pub web: Option<Web>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Web {
+    #[serde(default = "Web::listen")]
+    pub listen: SocketAddr,
+    /// A session ends after this time, whether it is used or not.
+    #[serde(default = "Web::session_hours")]
+    pub session_hours: u64,
+}
+
+impl Web {
+    fn listen() -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, 7117).into()
+    }
+
+    fn session_hours() -> u64 {
+        12
+    }
 }
 
 /// How workers are started.
@@ -65,6 +89,7 @@ impl Default for Settings {
             start_with: StartWith::Auto,
             restarts: Restarts::default(),
             keep: Keep::default(),
+            web: None,
         }
     }
 }
@@ -78,7 +103,7 @@ impl Settings {
         }
         let settings: Settings = dolly_config::read(&file)?;
         let wrong = |what: &str| fail(format!("{}: {what}", file.display()));
-        let Settings { format, restarts, keep, .. } = &settings;
+        let Settings { format, restarts, keep, web, .. } = &settings;
         if *format != 1 {
             return wrong("\"format\" must be 1");
         }
@@ -95,6 +120,18 @@ impl Settings {
                 "\"keep\" permits 100 to 1000000 events, 1 to 3650 days for operations and \
                  1 to 1440 minutes for plans",
             );
+        }
+        if let Some(web) = web {
+            // Whoever can reach it can try to get in, and the connection is
+            // not encrypted. Reach it from elsewhere through a tunnel.
+            if !web.listen.ip().is_loopback() {
+                return wrong(
+                    "\"web.listen\" must be an address of this machine, 127.0.0.1 or ::1",
+                );
+            }
+            if !(1..=720).contains(&web.session_hours) {
+                return wrong("\"web.sessionHours\" permits 1 to 720");
+            }
         }
         Ok(settings)
     }

@@ -149,9 +149,11 @@ fn draining_seals_only_what_is_in_the_way() {
         g["ports"].as_object_mut().unwrap().remove("D");
         g["hubs"]["H"]["to"] = json!(["C.p"]);
     });
-    assert_eq!(s.drain(&g).unwrap().len(), 0, "nothing was published yet");
+    // Sent while D is connected, so D has to get it, published or not.
+    assert_eq!(s.drain(&g).unwrap(), ["A.x has 1 unpublished messages"]);
+    assert!(s.control(None, &without_d, json!(null)).is_err());
     settle(&mut s);
-    assert_eq!(s.drain(&g).unwrap().len(), 1);
+    assert_eq!(s.drain(&g).unwrap(), ["D.p has 1 unread messages from H"]);
     // Both writers of H wait. A.y leads elsewhere and is not concerned.
     assert_eq!(code(offer(&mut s, "A", "x", 3)), ErrorCode::WouldBlock);
     assert_eq!(code(offer(&mut s, "B", "x", 3)), ErrorCode::WouldBlock);
@@ -249,6 +251,25 @@ fn messages_are_discarded_only_on_request() {
     while s.collect_garbage().unwrap() {}
     s.audit().unwrap();
     assert_eq!(s.levels().unwrap().attachments.items, 0);
+}
+
+#[test]
+fn unpublished_messages_that_a_reader_misses_are_counted() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    offer(&mut s, "A", "x", 1).unwrap();
+    // D stays, but does not read from H any more.
+    let (_, mut change) = change(&s, |g| g["hubs"]["H"]["to"] = json!(["C.p"]));
+    let refused = s.control(None, &change, json!(null));
+    assert!(matches!(&refused, Err(StoreError::Refused(m)) if m.contains("A.x")), "{refused:?}");
+    if let Change::Reconnect { discard, .. } = &mut change {
+        *discard = true;
+    }
+    let done = s.control(None, &change, json!({})).unwrap();
+    assert_eq!(done.result["discarded"], 1, "for D");
+    settle(&mut s);
+    assert_eq!(consume(&mut s, "C", "p").message, message(1), "C still gets it");
+    s.audit().unwrap();
 }
 
 #[test]

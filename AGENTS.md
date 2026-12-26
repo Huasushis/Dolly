@@ -27,10 +27,13 @@ Terms specific to Dolly, and where they are defined:
 | Term | Definition |
 |---|---|
 | module, instance, template | [docs/files.md](docs/files.md) |
+| component, copy | [docs/files.md](docs/files.md#components) |
 | hub | [docs/files.md](docs/files.md#hubs) |
 | step | [docs/module-guide.md](docs/module-guide.md#steps-what-is-saved-together) |
 | generation (`gen`), connection version (`rev`), configuration version (`cfg`) | [docs/protocol.md](docs/protocol.md#hello) |
 | action, attachment, handle, to hold an attachment | [docs/protocol.md](docs/protocol.md#actions) |
+| interlocked | [docs/architecture.md](docs/architecture.md#loops) |
+| right (`look`, `operate`, `own`) | [docs/management.md](docs/management.md) |
 | epoch, unresolved | [docs/architecture.md](docs/architecture.md#many-instances) |
 
 ## Code

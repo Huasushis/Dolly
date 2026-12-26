@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "label": "Two counters and their total",
+  "components": {
+    "counter": {
+      "modules": {
+        "Meter": {"package": "meter", "label": "Meter"},
+        "Sum": {"package": "tally", "label": "Sum"}
+      },
+      "hubs": {"values": {"from": ["Meter.v"], "to": ["Sum.x"], "capacity": 4}},
+      "ports": {"out": {"values": "Meter.v"}}
+    }
+  },
+  "copies": {
+    "A": {"component": "counter", "label": "Slow", "set": {"Meter": {"step": 1}}},
+    "B": {"component": "counter", "label": "Fast", "set": {"Meter": {"step": 10}}}
+  },
+  "modules": {"All": {"package": "tally", "label": "Everything"}},
+  "hubs": {"all": {"from": ["A.values", "B.values"], "to": ["All.x"], "capacity": 4}}
+}
