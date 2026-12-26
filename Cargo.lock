@@ -179,6 +179,7 @@ dependencies = [
  "dolly-config",
  "dolly-graph",
  "dolly-host",
+ "dolly-manager",
  "serde",
  "serde_json",
  "tokio",
@@ -230,6 +231,19 @@ name = "dolly-json"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "dolly-manager"
+version = "0.1.0"
+dependencies = [
+ "dolly-config",
+ "dolly-host",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

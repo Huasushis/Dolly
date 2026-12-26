@@ -1,6 +1,7 @@
 //! The `dolly` command.
 
 mod commands;
+mod managed;
 mod scaffold;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -70,6 +71,11 @@ enum Command {
     },
     /// Accept an instance directory that was moved. Its original must be gone.
     Adopt { root: PathBuf },
+    /// Run the manager in the foreground. Ending it does not end any instance.
+    Manager,
+    /// Work with instances through the running manager.
+    #[command(subcommand)]
+    Instance(managed::InstanceCommand),
 }
 
 #[derive(Subcommand)]
@@ -136,6 +142,9 @@ struct RunArguments {
     /// Identity of this run, set by the manager.
     #[arg(long, hide = true)]
     epoch: Option<String>,
+    /// Socket of the manager that has to confirm this run.
+    #[arg(long, hide = true, requires = "epoch")]
+    manager: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {

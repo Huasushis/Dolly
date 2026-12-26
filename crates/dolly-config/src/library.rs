@@ -153,6 +153,11 @@ impl Library {
         Ok(library)
     }
 
+    /// Reads the directory again. A library made by `in_place` stays as it is.
+    pub fn reopen(&self) -> Result<Library> {
+        if self.root.as_os_str().is_empty() { Ok(self.clone()) } else { Library::open(&self.root) }
+    }
+
     fn add(&mut self, package: Installed) {
         let release = release_order(&package.manifest.release);
         self.packages.entry(package.manifest.name.clone()).or_default().insert(release, package);

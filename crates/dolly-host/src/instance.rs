@@ -78,6 +78,8 @@ pub struct Proposal {
     pub base: u64,
     /// Modules whose parameters, release or label change.
     pub modules: Vec<String>,
+    /// Those of them that change to another package release.
+    pub releases: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
     /// Changed connections, if any. They can only change while stopped.
@@ -91,6 +93,13 @@ pub struct Proposal {
 }
 
 impl Proposal {
+    /// Whether the change can be made while the instance is running: only
+    /// parameters and labels differ.
+    pub fn is_live(&self) -> bool {
+        self.connections.is_none()
+            && [&self.added, &self.removed, &self.releases].iter().all(|l| l.is_empty())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
             && self.added.is_empty()
@@ -275,6 +284,17 @@ fn lock(root: &Path) -> Result<(Identity, OwnedFd)> {
     Ok((read_identity(root)?, directory))
 }
 
+/// Whether no process has locked the directory at this moment.
+pub fn is_free(root: &Path) -> Result<bool> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
+    let directory = io(root, rustix::fs::open(root, flags, Mode::empty()).map_err(Into::into))?;
+    match rustix::fs::flock(&directory, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => io(root, Err(e.into())),
+    }
+}
+
 /// Reads the identity without locking, for looking up a registered instance.
 pub fn read_identity(root: &Path) -> Result<Identity> {
     let file = root.join(IDENTITY_FILE);
@@ -300,6 +320,20 @@ impl Instance {
             ));
         }
         Ok(Instance { root: root.to_path_buf(), identity, _lock: lock })
+    }
+
+    /// Like [`open`](Self::open), but waits a moment if the directory is in
+    /// use: the previous run may be about to end, or a manager may be looking.
+    pub fn open_soon(root: &Path) -> Result<Instance> {
+        for _ in 0..50 {
+            match Instance::open(root) {
+                Err(e) if e.0.ends_with(IN_USE) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+        Instance::open(root)
     }
 
     /// Opens the database and checks that every module directory is in place.
@@ -360,8 +394,12 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
                 || current.template.modules[*name].label != template.modules[*name].label
         })
     };
+    let released = |name: &&String| {
+        current.modules.get(*name).is_some_and(|old| old.digest != plan.modules[*name].digest)
+    };
     Ok(Proposal {
         base: store.cfg(),
+        releases: plan.modules.keys().filter(released).cloned().collect(),
         modules: plan.modules.keys().filter(changed).cloned().collect(),
         added: names(&plan.modules, &current.modules),
         removed: names(&current.modules, &plan.modules),

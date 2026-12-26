@@ -1,9 +1,10 @@
 //! What each command does.
 
+use crate::managed;
 use crate::{Cli, Command, Language, ModuleCommand, PackageCommand, RunArguments};
 use dolly_config::{Deployment, Library, Template};
 use dolly_host::worker::{self, Options, Report, StopReason};
-use dolly_host::{HostError, Result, instance, process, testing};
+use dolly_host::{HostError, Result, client, instance, process, testing};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
-struct Context {
-    home: PathBuf,
-    json: bool,
+pub struct Context {
+    pub home: PathBuf,
+    pub json: bool,
 }
 
 impl Context {
@@ -26,7 +27,7 @@ impl Context {
     }
 
     /// Prints the JSON form, or what `text` prints.
-    fn show(&self, value: &Value, text: impl FnOnce()) {
+    pub fn show(&self, value: &Value, text: impl FnOnce()) {
         if self.json { println!("{value:#}") } else { text() }
     }
 }
@@ -78,6 +79,11 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
                 c.show(&result, || println!("configuration is now at version {}", result["cfg"]));
             }
         }
+        Command::Manager => {
+            let ready = || eprintln!("dolly: manager ready in {}", c.home.display());
+            runtime()?.block_on(dolly_manager::run(&c.home, interrupted(), ready))?;
+        }
+        Command::Instance(command) => managed::execute(&c, command)?,
         Command::Adopt { root } => {
             let identity = instance::adopt(&root)?;
             c.show(&json!({"iid": identity.iid}), || println!("adopted {}", identity.iid));
@@ -86,7 +92,13 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn text(value: &Value) -> &str {
+async fn interrupted() {
+    let mut interrupt = signal(SignalKind::interrupt()).expect("signals are available");
+    let mut terminate = signal(SignalKind::terminate()).expect("signals are available");
+    tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+}
+
+pub fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
@@ -257,7 +269,15 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
         .root
         .canonicalize()
         .map_err(|e| HostError(format!("{}: {e}", arguments.root.display())))?;
-    let opened = instance::Instance::open(&root)?;
+    let opened = instance::Instance::open_soon(&root)?;
+    let runtime = runtime()?;
+    if let (Some(manager), Some(epoch)) = (&arguments.manager, &arguments.epoch) {
+        // The directory is locked but untouched. If the manager has given up
+        // on this run in the meantime, end without any effect.
+        let p = json!({"iid": opened.identity.iid, "epoch": epoch});
+        let claim = client::call(manager, "claim", p, Duration::from_secs(10));
+        runtime.block_on(claim).map_err(|e| HostError(format!("the manager says {e}")))?;
+    }
     let options = Options {
         deployment: deployment(arguments.deploy.as_deref())?,
         until_idle: arguments.until_idle,
@@ -266,19 +286,14 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
         epoch: arguments.epoch,
         observer: None,
     };
-    let report = runtime()?.block_on(async {
-        let mut interrupt = signal(SignalKind::interrupt()).expect("signals are available");
-        let mut terminate = signal(SignalKind::terminate()).expect("signals are available");
-        let shutdown = async move {
-            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-        };
+    let report = runtime.block_on(async {
         let quiet = arguments.quiet;
         let ready = move |epoch: &str| {
             if !quiet {
                 eprintln!("dolly: ready, run {epoch}");
             }
         };
-        worker::run(opened, library, options, shutdown, ready).await
+        worker::run(opened, library, options, interrupted(), ready).await
     })?;
     c.show(&serde_json::to_value(&report).expect("serializes"), || print_report(&report));
     Ok(if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) })

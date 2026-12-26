@@ -3,7 +3,7 @@
 use crate::client;
 use crate::control::{self, Changing, Configure, Log, Modules, OneModule, Refill, Refusal, refuse};
 use crate::engine::{self, Counters, Handle, Observer};
-use crate::instance::{self, Configuration, Instance};
+use crate::instance::{self, Configuration, Instance, Proposal};
 use crate::logs::ModuleLog;
 use crate::process;
 use crate::supervisor::{Directive, ModuleStatus, Phase, STOP_GRACE, Supervised, Supervisor};
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 #[derive(Default)]
@@ -78,6 +78,13 @@ impl Report {
     }
 }
 
+/// One control request on its way to the main loop.
+struct ControlRequest {
+    op: String,
+    parameters: Value,
+    reply: oneshot::Sender<std::result::Result<Value, Refusal>>,
+}
+
 struct Worker {
     instance: Instance,
     library: Library,
@@ -107,7 +114,15 @@ pub async fn run(
     let store = instance.store()?;
     let configuration = Configuration::read(&store)?;
     let mids = configuration.members.values().map(|m| m.mid.clone()).collect();
-    let left = process::left_over(&mids);
+    let mut left = process::left_over(&mids);
+    // Modules of a host that was just killed need a moment to disappear.
+    for _ in 0..60 {
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        left = process::left_over(&mids);
+    }
     if !left.is_empty() {
         return fail(format!(
             "processes {left:?} of an earlier run still exist and may use the data of this \
@@ -166,8 +181,18 @@ pub async fn run(
         supervised.insert(name.clone(), Supervised { status, directives, log, on_demand, seat });
     }
 
-    let (requests, mut inbox) = mpsc::channel(16);
-    let listening = tokio::spawn(control::listen(listener, requests));
+    let (requests, mut inbox) = mpsc::channel::<ControlRequest>(16);
+    let listening = tokio::spawn(control::listen(listener, move |op, parameters| {
+        let requests = requests.clone();
+        async move {
+            let (reply, answer) = oneshot::channel();
+            let gone = || refuse("STOPPING", "the worker is stopping");
+            match requests.send(ControlRequest { op, parameters, reply }).await {
+                Ok(()) => answer.await.unwrap_or_else(|_| gone()),
+                Err(_) => gone(),
+            }
+        }
+    }));
     let mut worker = Worker {
         instance,
         library,
@@ -347,7 +372,7 @@ impl Worker {
         })
     }
 
-    async fn answer(&mut self, request: control::Request) {
+    async fn answer(&mut self, request: ControlRequest) {
         let result = self.handle(&request.op, request.parameters).await;
         let _ = request.reply.send(result);
     }
@@ -369,6 +394,10 @@ impl Worker {
                 };
                 let found = self.on_store(move |e| e.store().operation(&id)).await?;
                 Ok(json!({"found": found.is_some(), "result": found.map(|(_, r)| r)}))
+            }
+            "plan" => {
+                let proposal = self.propose(control::parse(p)?).await?;
+                Ok(serde_json::to_value(&proposal).expect("serializes"))
             }
             "log" => {
                 let q: Log = control::parse(p)?;
@@ -506,6 +535,23 @@ impl Worker {
         self.on_store(move |e| e.control(Some(&operation), &change, result)).await.map(|o| o.result)
     }
 
+    /// Compares a template with the current configuration.
+    async fn propose(&self, c: Configure) -> std::result::Result<Proposal, Refusal> {
+        let template: Template = control::parse(c.template)?;
+        // Packages may have been installed since this process started.
+        let library = self.library.reopen().or_else(|e| refuse("REFUSED", e.0))?;
+        let proposed = self.engine.call(move |e| instance::propose(e.store(), &template, &library));
+        let proposal = match proposed.await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return refuse("REFUSED", e.0),
+            Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
+        };
+        if c.base != proposal.base {
+            return refuse("STALE", format!("the configuration is at version {}", proposal.base));
+        }
+        Ok(proposal)
+    }
+
     /// Changes parameters while running. Modules whose parameters changed are
     /// replaced by a new process, one generation later; the others continue.
     async fn configure(
@@ -513,29 +559,13 @@ impl Worker {
         operation: Operation,
         c: Configure,
     ) -> std::result::Result<Value, Refusal> {
-        let template: Template = control::parse(c.template)?;
-        let library = self.library.clone();
-        let proposal = {
-            let template = template.clone();
-            let proposed =
-                self.engine.call(move |e| instance::propose(e.store(), &template, &library));
-            match proposed.await {
-                Ok(Ok(p)) => p,
-                Ok(Err(e)) => return refuse("REFUSED", e.0),
-                Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
-            }
-        };
-        if proposal.connections.is_some()
-            || !proposal.added.is_empty()
-            || !proposal.removed.is_empty()
-        {
-            return refuse("NEEDS_STOP", "modules and connections can only change while stopped");
+        let base = c.base;
+        let proposal = self.propose(c).await?;
+        if !proposal.is_live() {
+            let text = "modules, releases and connections can only change while stopped";
+            return refuse("NEEDS_STOP", text);
         }
         let root = self.instance.root.clone();
-        let base = c.base;
-        if base != proposal.base {
-            return refuse("STALE", format!("the configuration is at version {}", proposal.base));
-        }
         let changed = self
             .engine
             .call(move |e| -> Result<Configuration> {

@@ -15,7 +15,7 @@
 //! and child subreaping.
 
 pub mod client;
-mod control;
+pub mod control;
 pub mod engine;
 pub mod instance;
 mod logs;

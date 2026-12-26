@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::Semaphore;
 
 /// A refused control request.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,15 +76,13 @@ pub struct Log {
 #[serde(deny_unknown_fields)]
 pub struct None {}
 
-/// One request on its way to the worker's main loop.
-pub struct Request {
-    pub op: String,
-    pub parameters: Value,
-    pub reply: oneshot::Sender<Result<Value, Refusal>>,
-}
-
-/// Accepts connections until the listener is dropped with the task.
-pub async fn listen(listener: UnixListener, requests: mpsc::Sender<Request>) {
+/// Accepts connections until the task is dropped. `handle` gets the operation
+/// and its parameters; requests of different connections run at the same time.
+pub async fn listen<F, A>(listener: UnixListener, handle: F)
+where
+    F: Fn(String, Value) -> A + Clone + Send + 'static,
+    A: Future<Output = Result<Value, Refusal>> + Send + 'static,
+{
     let slots = Arc::new(Semaphore::new(16));
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
@@ -95,7 +93,7 @@ pub async fn listen(listener: UnixListener, requests: mpsc::Sender<Request>) {
         if !same_user(&stream) {
             continue;
         }
-        let requests = requests.clone();
+        let handle = handle.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let mut decoder = Decoder::new();
@@ -106,14 +104,7 @@ pub async fn listen(listener: UnixListener, requests: mpsc::Sender<Request>) {
                 let id = frame["id"].clone();
                 let result = match (&frame["op"], &frame["p"]) {
                     (Value::String(op), p @ Value::Object(_)) => {
-                        let (reply, answer) = oneshot::channel();
-                        let request = Request { op: op.clone(), parameters: p.clone(), reply };
-                        match requests.send(request).await {
-                            Ok(()) => answer
-                                .await
-                                .unwrap_or_else(|_| refuse("STOPPING", "the worker is stopping")),
-                            Err(_) => refuse("STOPPING", "the worker is stopping"),
-                        }
+                        handle(op.clone(), p.clone()).await
                     }
                     _ => refuse("BAD_FIELDS", "a request has \"id\", \"op\" and \"p\""),
                 };

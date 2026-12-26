@@ -16,6 +16,7 @@ clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 dolly-config.workspace = true
 dolly-graph.workspace = true
 dolly-host.workspace = true
+dolly-manager.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.55", features = ["rt", "signal"] }
