@@ -208,7 +208,7 @@ work does not reach within the time in which somebody would notice an error.
 | `queueItems` | 8 | Messages waiting in one output, or in one input from one hub |
 | `queueBytes` | 1 MiB | Bytes of these messages |
 | `hubBytes` | 8 MiB | Bytes on one hub |
-| `storeBytes` | 1 GiB | Size of the database of the instance. Above it nothing new is sent, while waiting messages can still be processed |
+| `storeBytes` | 1 GiB | Occupied database pages, in bytes. At the limit, sending stops while waiting messages can still be processed. [Reusable pages](architecture.md#when-attachment-space-becomes-available) and the write-ahead log are excluded |
 
 An empty queue accepts any single message, however large.
 

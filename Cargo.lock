@@ -232,6 +232,7 @@ dependencies = [
  "dolly-wire",
  "getrandom",
  "libc",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

@@ -52,13 +52,27 @@ sender's state ─┐
 The text of a message is stored once. Queues and hubs contain numbers. It is
 deleted when the last receiver has consumed it.
 
-An [attachment](protocol.md#attachments) is stored in chunks before the step that
-sends it, and is not copied afterwards either. It is deleted when no message refers
-to it and no module holds it, a few chunks at a time, so that this takes no turn
-away from anybody.
-
 Publishing and receiving are called an **exchange**. A module does not take part
 in it: the worker carries it out for the module, also while the module is busy.
+
+## When attachment space becomes available
+
+An [attachment](protocol.md#attachments) is stored once, in chunks. A module
+temporarily holds each new upload. When the connection ends, the writer
+releases those temporary holds after processing the module's queued requests.
+It retries if the database is busy. After an interruption, the next worker
+releases any remaining temporary holds before serving modules, even if the
+module that uploaded the data never runs again.
+
+An unread message or an explicit hold saved with a step keeps the attachment
+alive across restarts. Saving the handle in module state alone does not.
+Once the last reference and hold are gone, the attachment is inaccessible.
+The writer deletes up to 32 chunks at a time and tells waiting senders when
+the instance falls below its storage limit.
+
+SQLite can reuse the free pages. The database file may stay the same size.
+Dolly does not automatically compact the file or guarantee erasure of old
+bytes in the database, the write-ahead log or backups.
 
 ## Rules that always hold
 

@@ -128,7 +128,7 @@ pub struct Limits {
     pub queue_bytes: u64,
     /// Bytes on one hub that some subscription has not received yet.
     pub hub_bytes: u64,
-    /// Bytes of the whole file. Above it nothing new can be sent, while
+    /// Bytes in occupied database pages. At the limit sending stops, while
     /// waiting messages can still be received and consumed.
     pub store_bytes: u64,
 }
@@ -206,6 +206,7 @@ pub struct Levels {
     pub attachments: Level,
     /// Requests of operators that a module has not carried out, by module.
     pub actions: BTreeMap<String, u64>,
+    /// Occupied database pages in bytes, excluding free pages and the log.
     pub file_bytes: u64,
 }
 

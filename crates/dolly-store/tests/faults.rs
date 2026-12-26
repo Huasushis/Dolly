@@ -11,7 +11,7 @@ use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
 /// before and after a failure.
-const ACTIONS: [&str; 18] = [
+const ACTIONS: [&str; 19] = [
     "commit",
     "publish",
     "receive",
@@ -26,6 +26,7 @@ const ACTIONS: [&str; 18] = [
     "expire",
     "begin attachment",
     "chunk",
+    "release uploads",
     "send attachment",
     "last reader of attachment",
     "delete chunks",
@@ -48,6 +49,11 @@ fn prepare(dir: &Scratch, action: &str) -> Store {
             return s;
         }
         "chunk" => {
+            s.begin_attachment("A", 1, 10).unwrap();
+            return s;
+        }
+        "release uploads" => {
+            attach(&mut s, "A", b"unused");
             s.begin_attachment("A", 1, 10).unwrap();
             return s;
         }
@@ -130,6 +136,7 @@ fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
             let handle = s.held_now("A").remove(0);
             s.put_chunk("A", 1, &handle, 0, b"0123456789")
         }
+        "release uploads" => s.release_uploads("A", 1),
         "send attachment" => send_attachment(s),
         "last reader of attachment" => {
             let token = s.head("D", "p")?.unwrap().token.clone();
@@ -254,6 +261,32 @@ fn a_failed_exchange_does_not_advance_the_stored_turn() {
     drop(s);
     let mut s = Store::open(&dir.file()).unwrap();
     assert_eq!(step(&mut s, "A"), "T/A.y");
+    s.audit().unwrap();
+}
+
+#[test]
+fn abandoned_uploads_can_be_released_again_after_an_interruption() {
+    let dir = Scratch::new();
+    let mut s = prepare(&dir, "release uploads");
+    s.release_uploads("A", 1).unwrap();
+    let release_steps = s.last_steps();
+    attach(&mut s, "A", b"discard");
+    attach(&mut s, "B", b"first");
+    attach(&mut s, "B", b"second");
+    // A can finish. Fail just before committing both releases for B.
+    s.inject(Some(Fault { step: release_steps - 1, abort: false }));
+    assert!(matches!(s.release_abandoned_uploads(), Err(StoreError::Injected)));
+    s.audit().unwrap();
+    assert!(s.held_now("A").is_empty());
+    assert_eq!(s.held_now("B").len(), 2);
+    drop(s);
+
+    let mut s = Store::open(&dir.file()).unwrap();
+    s.release_abandoned_uploads().unwrap();
+    assert_eq!(s.levels().unwrap().attachments.items, 0);
+    s.inject(Some(Fault { step: 0, abort: false }));
+    s.release_abandoned_uploads().unwrap();
+    s.release_uploads("B", 1).unwrap();
     s.audit().unwrap();
 }
 

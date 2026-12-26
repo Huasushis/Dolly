@@ -237,6 +237,11 @@ enum Work {
     },
     /// Answers by itself. An error means that the store cannot be used.
     Attachment(Box<dyn FnOnce(&mut Store) -> Result<(), StoreError> + Send>),
+    ReleaseUploads {
+        seat: Arc<Seat>,
+        generation: u64,
+        done: oneshot::Sender<()>,
+    },
 }
 
 pub struct Engine {
@@ -255,6 +260,8 @@ pub struct Engine {
     /// Consecutive temporary failures, for the length of the pause.
     failures: u32,
     tidy_after: Option<Instant>,
+    /// A temporary storage error must not restart a process that said goodbye.
+    retry_upload_release: BTreeMap<String, u64>,
     /// Since when modules wait for a turn: for a step, and for an exchange.
     waiting: [BTreeMap<String, u64>; 2],
     seats: BTreeMap<String, Arc<Seat>>,
@@ -336,6 +343,19 @@ impl Handle {
         let _ = self.commands.send(Command::Notify(module.into()));
     }
 
+    /// A direct call could overtake the module's last upload or commit.
+    pub(crate) fn release_uploads(
+        &self,
+        seat: Arc<Seat>,
+        generation: u64,
+    ) -> oneshot::Receiver<()> {
+        let (done, answer) = oneshot::channel();
+        let module = seat.name.clone();
+        let work = Work::ReleaseUploads { seat, generation, done };
+        let _ = self.commands.send(Command::Work { module, work });
+        answer
+    }
+
     /// Runs `f` between two transactions and returns its result.
     pub async fn call<T: Send + 'static>(
         &self,
@@ -364,6 +384,9 @@ pub fn start(
     mut store: Store,
     observer: Option<Observer>,
 ) -> Result<(Handle, oneshot::Receiver<Result<Store, StoreError>>), StoreError> {
+    // A previous worker may have stopped before the connection closed.
+    // On-demand modules might never start another process.
+    store.release_abandoned_uploads()?;
     store.defer_flush();
     let names: Vec<String> = store.modules().map(String::from).collect();
     let mut seats = BTreeMap::new();
@@ -385,6 +408,7 @@ pub fn start(
         held: false,
         failures: 0,
         tidy_after: None,
+        retry_upload_release: BTreeMap::new(),
         seats,
         shared: shared.clone(),
         counters: Counters::default(),
@@ -425,6 +449,9 @@ impl Engine {
     }
 
     fn run(&mut self, inbox: &mpsc::Receiver<Command>) -> Result<(), StoreError> {
+        // Status queries release results between turns. They must not reset
+        // the count of turns until the next chance to clean up.
+        let mut turns = 0;
         loop {
             for _ in 0..COMMANDS_PER_TURN {
                 match inbox.try_recv() {
@@ -434,11 +461,13 @@ impl Engine {
                 }
             }
             if self.turn()? {
+                turns += 1;
                 let held = &self.held_back;
                 let long = held.since.is_some_and(|t| t.elapsed() >= MAX_HELD_TIME);
-                if long || held.steps >= MAX_HELD_STEPS {
+                if long || turns >= MAX_HELD_STEPS {
                     self.release()?;
                     self.tidy()?;
+                    turns = 0;
                 }
                 continue;
             }
@@ -447,16 +476,24 @@ impl Engine {
                 self.release()?;
                 continue;
             }
+            turns = 0;
             if self.tidy()? {
                 continue;
             }
-            self.progress.notify_waiters();
+            // An idle query itself wakes this thread. Wait for the retry
+            // instead of waking the caller on every such query.
+            if !self.cleanup_pending() {
+                self.progress.notify_waiters();
+            }
             let now = self.now();
             let next =
                 self.private.next_change().into_iter().chain(self.exchange.next_change()).min();
             let pause = next.map_or(SAFETY_CHECK, |t| Duration::from_nanos(t.saturating_sub(now)));
             let expiry = self.store.next_expiry().unwrap_or(SAFETY_CHECK).max(TIDY_BACKOFF);
-            match inbox.recv_timeout(pause.min(expiry).min(SAFETY_CHECK)) {
+            let retry = self
+                .tidy_after
+                .map_or(SAFETY_CHECK, |t| t.saturating_duration_since(Instant::now()));
+            match inbox.recv_timeout(pause.min(expiry).min(retry)) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(command) => self.accept(command)?,
                 Err(RecvTimeoutError::Timeout) if next.is_none() => self.look_for_missed_work(),
@@ -604,6 +641,22 @@ impl Engine {
                 self.counters.attachment_steps += 1;
                 f(&mut self.store).map(|()| None)
             }
+            Work::ReleaseUploads { seat, generation, done } => {
+                // A removed module's name and generation can both be reused.
+                if Arc::ptr_eq(&seat, &self.seats[module]) {
+                    match self.store.release_uploads(module, generation) {
+                        Ok(()) => {}
+                        Err(e) if e.is_temporary() => {
+                            self.retry_upload_release.insert(module.clone(), generation);
+                            self.counters.failed += 1;
+                            self.tidy_after = Some(Instant::now() + TIDY_BACKOFF);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let _ = done.send(());
+                Ok(None)
+            }
         }
     }
 
@@ -724,6 +777,9 @@ impl Engine {
             });
             v.action = action;
             v.held = held;
+            if v.generation != s.generation {
+                v.due = None;
+            }
             v.generation = s.generation;
             v.version = s.version;
             v.state = s.state;
@@ -743,7 +799,16 @@ impl Engine {
         }
         self.tidy_after = None;
         let late = self.store.next_expiry() == Some(Duration::ZERO);
-        let result = if late { self.expire() } else { self.store.collect_garbage() };
+        let result = if late {
+            self.expire()
+        } else if let Some((module, &generation)) = self.retry_upload_release.first_key_value() {
+            self.store.release_uploads(module, generation).map(|()| {
+                self.retry_upload_release.pop_first();
+                true
+            })
+        } else {
+            self.store.collect_garbage()
+        };
         match result {
             Ok(true) => {
                 self.check_storage_limit()?;
@@ -831,6 +896,7 @@ impl Engine {
     pub fn start_generation(&mut self, module: &str) -> Result<u64, StoreError> {
         let generation = self.store.start_generation(module)?;
         self.pending.remove(module);
+        self.retry_upload_release.remove(module);
         self.refresh(module)?;
         self.check_storage_limit()?;
         Ok(generation)
@@ -872,7 +938,12 @@ impl Engine {
             self.private.remove(&name).expect("no ticket is out between two steps");
             self.exchange.remove(&name).expect("no ticket is out between two steps");
             self.pending.remove(&name);
-            self.seats.remove(&name);
+            self.retry_upload_release.remove(&name);
+            // No process has generation zero. Invalidate even a connection
+            // that outlives its module and sees its name used again.
+            if let Some(seat) = self.seats.remove(&name) {
+                seat.update(|v| v.generation = 0);
+            }
             for waiting in &mut self.waiting {
                 waiting.remove(&name);
             }
@@ -948,9 +1019,14 @@ impl Engine {
         self.store.status(module, reference)
     }
 
-    /// Whether nothing is queued for this thread and no exchange is possible.
+    fn cleanup_pending(&self) -> bool {
+        !self.retry_upload_release.is_empty() || self.store.has_garbage()
+    }
+
+    /// Cleanup may still make a waiting output writable.
     pub fn is_quiet(&self) -> bool {
         self.pending.is_empty()
+            && !self.cleanup_pending()
             && (self.held || !self.seats.keys().any(|m| self.store.can_exchange(m)))
     }
 }

@@ -70,6 +70,8 @@ struct Session {
     /// Unanswered requests and, for each wait, the clock it was called with.
     open: BTreeMap<u64, Option<u64>>,
     applying: bool,
+    /// Even an unanswered begin may already be in the writer's queue.
+    began_upload: bool,
     answers: JoinSet<Answer>,
     alarms: u64,
     /// Request id of a `bye` that waits for the other answers.
@@ -118,6 +120,7 @@ pub async fn serve(
         out,
         open: BTreeMap::new(),
         applying: false,
+        began_upload: false,
         answers: JoinSet::new(),
         alarms: seat.view.borrow().alarm,
         leaving: None,
@@ -133,16 +136,31 @@ pub async fn serve(
     };
     drop(out);
     session.answers.shutdown().await;
-    *seat.activity.lock().expect("no panic while held") = Activity::default();
-    seat.view.send_modify(|v| v.due = None);
+    {
+        let mut activity = seat.activity.lock().expect("no panic while held");
+        seat.view.send_if_modified(|v| {
+            if v.generation != generation {
+                return false;
+            }
+            *activity = Activity::default();
+            v.due.take().is_some()
+        });
+    }
+    let cleanup = session.began_upload.then(|| session.engine.release_uploads(seat, generation));
     drop(session);
     // Deliver what is already queued, such as the answer to `bye`.
     // A process that exits can close its answer pipe first. Only the writer
     // knows whether the pipe closed or the module actually stopped reading.
-    match (end, timeout(WRITE_TIMEOUT, writing).await) {
+    let end = match (end, timeout(WRITE_TIMEOUT, writing).await) {
         (End::Closed, Ok(Ok(reason))) => reason,
         (end, _) => end,
+    };
+    if let Some(done) = cleanup {
+        // Replacement, removal and writer shutdown can discard queued work.
+        // The next generation or worker clears any remaining temporary holds.
+        let _ = done.await;
     }
+    end
 }
 
 async fn write_frames(
@@ -172,7 +190,10 @@ impl Session {
         let mut changes = self.seat.view.subscribe();
         let mut told_to_stop = false;
         loop {
-            let due = self.seat.view.borrow().due;
+            let due = {
+                let view = self.seat.view.borrow();
+                view.due.filter(|_| view.generation == self.generation)
+            };
             let alarm_at = due
                 .map(|(_, ms)| Instant::from_std(self.engine.origin + Duration::from_millis(ms)));
             let events = self.agreed.as_ref().is_some_and(|a| a.events);
@@ -187,9 +208,14 @@ impl Session {
                 }
                 _ = sleep_until(alarm_at.unwrap_or_else(Instant::now)), if alarm_at.is_some() => {
                     let (number, _) = due.expect("alarm_at is set");
-                    self.seat.update(|v| {
+                    self.seat.view.send_if_modified(|v| {
+                        if v.generation != self.generation || v.due != due {
+                            return false;
+                        }
                         v.due = None;
                         v.alarm = number;
+                        v.clock += 1;
+                        true
                     });
                 }
                 read = reader.read(&mut buffer), if self.leaving.is_none() => {
@@ -250,6 +276,9 @@ impl Session {
 
     fn note_activity(&self, change: impl FnOnce(&mut Activity)) {
         let mut activity = self.seat.activity.lock().expect("no panic while held");
+        if self.seat.view.borrow().generation != self.generation {
+            return;
+        }
         change(&mut activity);
         activity.in_flight = self.open.len();
         activity.waiting_since = match self.open.len() {
@@ -284,6 +313,10 @@ impl Session {
         };
         if self.open.contains_key(&id) {
             return Err(End::Failed(format!("request id {id} is still in use")));
+        }
+        if self.seat.view.borrow().generation != self.generation {
+            let replaced = Rejection::new(ErrorCode::Fenced, "this process has been replaced");
+            return self.answer(id, Err(replaced)).await;
         }
         let request = match outcome {
             Ok(request) => request,
@@ -344,7 +377,18 @@ impl Session {
                 self.alarms += 1;
                 let now = self.engine.origin.elapsed().as_millis() as u64;
                 let due = w.after_ms.map(|ms| (self.alarms, now + ms));
-                self.seat.update(|v| v.due = due);
+                if !self.seat.view.send_if_modified(|v| {
+                    if v.generation != self.generation {
+                        return false;
+                    }
+                    v.due = due;
+                    v.clock += 1;
+                    true
+                }) {
+                    let replaced =
+                        Rejection::new(ErrorCode::Fenced, "this process has been replaced");
+                    return self.answer(id, Err(replaced)).await;
+                }
                 self.answer(id, Ok(fields(json!({"alarm": self.alarms})))).await
             }
             Request::Status(s) => {
@@ -370,6 +414,7 @@ impl Session {
             }
             Request::Begin(b) => {
                 let generation = self.generation;
+                self.began_upload = true;
                 self.attachment(id, move |store, module, _| {
                     let handle = store.begin_attachment(module, generation, b.size)?;
                     Ok(json!({"attachment": handle}))

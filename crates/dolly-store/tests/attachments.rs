@@ -113,6 +113,75 @@ fn what_was_not_sent_ends_with_the_process() {
 }
 
 #[test]
+fn closing_a_connection_releases_only_its_own_uploads() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let sent = attach(&mut s, "A", b"queued");
+    send(&mut s, "A", "x", &sent);
+    let saved = attach(&mut s, "A", b"held");
+    let c = Commit { hold: Some(vec![saved.clone()]), ..next(&s, "A") };
+    s.commit("A", &c).unwrap();
+    let generation = s.start_generation("A").unwrap();
+    let other = attach(&mut s, "B", b"still uploading");
+    let complete = attach(&mut s, "A", b"unused");
+    let half = s.begin_attachment("A", generation, CHUNK + 1).unwrap();
+    s.put_chunk("A", generation, &half, 0, &contents(CHUNK as usize)).unwrap();
+
+    // The previous connection closes after its successor has begun uploading.
+    s.release_uploads("A", generation - 1).unwrap();
+    assert_eq!(s.held_now("A"), [saved.as_str(), &complete, &half]);
+    s.release_uploads("A", generation).unwrap();
+    s.release_uploads("A", generation).unwrap();
+    assert_eq!(s.held_now("A"), [saved.as_str()]);
+    assert_eq!(s.snapshot("A").unwrap().generation, generation);
+    assert_eq!(code(read(&s, "A", &[], &complete)), ErrorCode::Denied);
+    assert_eq!(code(s.put_chunk("A", generation, &half, CHUNK, &[1])), ErrorCode::Denied);
+    assert_eq!(read(&s, "B", &[], &other).unwrap(), b"still uploading");
+    assert!(s.has_garbage());
+    while s.collect_garbage().unwrap() {}
+    assert_eq!(read(&s, "A", &[], &saved).unwrap(), b"held");
+    assert!(s.commit("A", &Commit { generation, ..c }).unwrap().repeated);
+    settle(&mut s);
+    assert_eq!(read(&s, "C", &["p"], &sent).unwrap(), b"queued");
+    s.audit().unwrap();
+}
+
+#[test]
+fn abandoned_uploads_can_be_released_before_any_module_restarts() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &fixture(), &small());
+    let sent = attach(&mut s, "A", b"unread");
+    send(&mut s, "A", "x", &sent);
+    settle(&mut s);
+    let first = s.head("D", "p").unwrap().unwrap();
+    let saved = attach(&mut s, "A", b"keep");
+    let c = Commit { hold: Some(vec![saved.clone()]), ..next(&s, "A") };
+    s.commit("A", &c).unwrap();
+    attach(&mut s, "A", b"");
+    attach(&mut s, "B", b"unused");
+    s.begin_attachment("D", 1, CHUNK).unwrap();
+    drop(s);
+
+    let mut s = Store::open(&dir.file()).unwrap();
+    assert_eq!(stored(&s).0, 5, "opening the file alone must not release uploads");
+    s.release_abandoned_uploads().unwrap();
+    assert_eq!(stored(&s), (2, 10));
+    assert!(s.has_garbage());
+    drop(s);
+    let mut s = Store::open(&dir.file()).unwrap();
+    s.release_abandoned_uploads().unwrap();
+    while s.collect_garbage().unwrap() {}
+    for module in s.modules() {
+        assert_eq!(s.snapshot(module).unwrap().generation, 1);
+        assert_eq!(s.held_now(module), s.held(module));
+    }
+    assert_eq!(read(&s, "A", &[], &saved).unwrap(), b"keep");
+    assert_eq!(read(&s, "D", &["p"], &sent).unwrap(), b"unread");
+    assert_eq!(consume(&mut s, "D", "p"), first);
+    s.audit().unwrap();
+}
+
+#[test]
 fn chunks_come_in_order_and_may_be_repeated() {
     let dir = Scratch::new();
     let mut s = create(&dir, &fixture(), &small());

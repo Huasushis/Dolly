@@ -847,3 +847,267 @@ async fn an_action_expires_only_until_a_process_knows_it() {
     assert_eq!(states, ["expired", "done"]);
     assert_eq!(w.engine.call(|e| e.counters().missed).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn closing_the_connection_releases_only_temporary_uploads() {
+    for end in [End::Bye, End::Closed, End::Stopped] {
+        let w = world();
+        let mut a = with_attachments(&w, "A").await;
+        let keep = a.ask("begin", json!({"size":0})).await.unwrap()["attachment"].clone();
+        let mut c = a.command(1, json!("saved"));
+        c["hold"] = json!([keep]);
+        a.ask("apply", c).await.unwrap();
+        let half = a.ask("begin", json!({"size":90000})).await.unwrap()["attachment"].clone();
+        let data = to_base64(&vec![7; dolly_store::CHUNK as usize]);
+        a.ask("put", json!({"attachment":half, "offset":0, "data":data})).await.unwrap();
+        a.ask("begin", json!({"size":0})).await.unwrap();
+        match end {
+            End::Bye => {
+                a.ask("bye", json!({})).await.unwrap();
+            }
+            End::Closed => a.writer.shutdown().await.unwrap(),
+            End::Stopped => a.stop.send(true).unwrap(),
+            End::Failed(_) => unreachable!(),
+        }
+        assert_eq!(a.end().await, end);
+        let held = w.engine.call(|e| e.store().held_now("A")).await.unwrap();
+        assert_eq!(held, [keep.as_str().unwrap()], "{end:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_close_keeps_the_next_process_upload_and_alarm() {
+    let w = world();
+    let mut old = with_attachments(&w, "A").await;
+    old.ask("begin", json!({"size":0})).await.unwrap();
+    old.ask("wake", json!({"afterMs":60000})).await.unwrap();
+    let mut new = with_attachments(&w, "A").await;
+    assert_eq!(new.ask("get", json!({})).await.unwrap()["due"], Value::Null);
+    let key = new.ask("begin", json!({"size":0})).await.unwrap()["attachment"].clone();
+    new.ask("wake", json!({"afterMs":60000})).await.unwrap();
+    let due = new.ask("get", json!({})).await.unwrap()["due"].clone();
+    assert!(due.is_number());
+    assert_eq!(old.ask("wake", json!({"afterMs":null})).await, Err("FENCED".into()));
+    old.writer.shutdown().await.unwrap();
+    assert_eq!(old.end().await, End::Closed);
+    assert_eq!(new.ask("get", json!({})).await.unwrap()["due"], due);
+    let held = w.engine.call(|e| e.store().held_now("A")).await.unwrap();
+    assert_eq!(held, [key.as_str().unwrap()]);
+}
+
+#[tokio::test]
+async fn a_removed_module_cannot_release_uploads_of_another_with_the_same_name() {
+    let w = world();
+    let mut old = with_attachments(&w, "A").await;
+    old.ask("begin", json!({"size":0})).await.unwrap();
+    let (generation, key) = w
+        .engine
+        .call(|e| {
+            let mut graph = e.store().graph().clone();
+            let mut only_b = graph.clone();
+            only_b.ports.remove("A");
+            only_b.feedback.clear();
+            only_b.hubs.clear();
+            only_b.rev = 2;
+            graph.rev = 3;
+            let b = ("B".into(), "mb".into());
+            let a = ("A".into(), "replacement".into());
+            for (graph, identities) in
+                [(only_b, BTreeMap::from([b.clone()])), (graph, BTreeMap::from([a, b]))]
+            {
+                let change = Change::Reconnect {
+                    base: graph.rev - 1,
+                    configuration: Value::Null,
+                    limits: e.store().limits().clone(),
+                    graph: Box::new(graph),
+                    identities,
+                    discard: true,
+                };
+                e.control(None, &change, json!({})).unwrap();
+            }
+            let g = e.start_generation("A").unwrap();
+            (g, e.store().begin_attachment("A", g, 0).unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(old.generation, generation);
+    assert_eq!(old.ask("begin", json!({"size":0})).await, Err("FENCED".into()));
+    old.writer.shutdown().await.unwrap();
+    assert_eq!(old.end().await, End::Closed);
+    assert_eq!(w.engine.call(|e| e.store().held_now("A")).await.unwrap(), [key]);
+}
+
+#[tokio::test]
+async fn a_busy_database_delays_cleanup_without_restarting_the_module() {
+    let w = world();
+    let mut a = with_attachments(&w, "A").await;
+    let key = a.ask("begin", json!({"size":0})).await.unwrap()["attachment"].clone();
+    let mut other = rusqlite::Connection::open(w.directory.path().join("local.db")).unwrap();
+    let lock = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    a.ask("bye", json!({})).await.unwrap();
+    assert_eq!(a.end().await, End::Bye);
+    let (failed, held) =
+        w.engine.call(|e| (e.counters().failed, e.store().held_now("A"))).await.unwrap();
+    assert!(failed > 0);
+    assert_eq!(held, [key.as_str().unwrap()]);
+    assert!(!w.engine.call(|e| e.is_quiet()).await.unwrap());
+    lock.rollback().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let progress = w.engine.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            if w.engine.call(|e| e.store().held_now("A").is_empty()).await.unwrap() {
+                break;
+            }
+            progress.await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(w.engine.call(|e| e.is_quiet()).await.unwrap());
+}
+
+#[tokio::test]
+async fn cleanup_that_can_wake_a_sender_is_not_idle() {
+    let w = world();
+    w.engine
+        .call(|e| {
+            let g = e.start_generation("A").unwrap();
+            let s = e.store();
+            let key = s.begin_attachment("A", g, 1).unwrap();
+            s.put_chunk("A", g, &key, 0, b"x").unwrap();
+            s.release_uploads("A", g).unwrap();
+            assert!(s.has_garbage());
+            assert!(!e.is_quiet());
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn frequent_status_queries_cannot_starve_attachment_cleanup() {
+    let w = world();
+    let g = w.engine.call(|e| e.start_generation("A").unwrap()).await.unwrap();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (proceed, wait) = std::sync::mpsc::channel();
+    let blocked = w.engine.attachment("A", move |_| {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        Ok(())
+    });
+    ready.await.unwrap();
+    let upload = w.engine.attachment("A", move |s| {
+        let key = s.begin_attachment("A", g, 1)?;
+        s.put_chunk("A", g, &key, 0, b"x")?;
+        s.release_uploads("A", g)
+    });
+    // One read and 31 queries fill each batch of 32 commands per turn.
+    // Poll each query once to enqueue it without waiting for the reply.
+    let mut last = None;
+    for _ in 0..128 {
+        last = Some(w.engine.attachment("B", |s| Ok(s.has_garbage())));
+        for _ in 0..31 {
+            let mut query = std::pin::pin!(w.engine.call(|e| e.counters().failed));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(query.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    proceed.send(()).unwrap();
+    blocked.await.unwrap();
+    upload.await.unwrap();
+    assert!(!last.unwrap().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_writer_restart_cleans_up_even_if_the_module_never_runs_again() {
+    let w = world();
+    let keep = w
+        .engine
+        .call(|e| {
+            let g = e.start_generation("A").unwrap();
+            let s = e.store();
+            let key = s.begin_attachment("A", g, 3).unwrap();
+            s.put_chunk("A", g, &key, 0, b"old").unwrap();
+            let keep = s.begin_attachment("A", g, 0).unwrap();
+            let c = dolly_store::Commit {
+                generation: g,
+                version: 1,
+                hold: Some(vec![keep.clone()]),
+                ..Default::default()
+            };
+            s.commit("A", &c).unwrap();
+            keep
+        })
+        .await
+        .unwrap();
+    let w = w.reopen().await;
+    let all = w.engine.call(|e| e.store().held_now("A")).await.unwrap();
+    assert_eq!(all, [keep]);
+}
+
+#[tokio::test]
+async fn disconnect_after_pending_uploads_preserves_submission_order() {
+    let w = world();
+    let mut a = with_attachments(&w, "A").await;
+    let keep = a.ask("begin", json!({"size":0})).await.unwrap()["attachment"].clone();
+    let mut c = a.command(1, json!("saved"));
+    c["hold"] = json!([keep]);
+    // Both requests must already be queued when the writer resumes.
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (proceed, wait) = std::sync::mpsc::channel();
+    let blocked = w.engine.attachment("A", move |_| {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        Ok(())
+    });
+    ready.await.unwrap();
+    a.submit("apply", c).await;
+    a.submit("begin", json!({"size": 0})).await;
+    a.writer.shutdown().await.unwrap();
+    assert!(a.frame().await.is_none());
+    proceed.send(()).unwrap();
+    blocked.await.unwrap();
+    assert_eq!(a.end().await, End::Closed);
+    let (v, holds, all) = w
+        .engine
+        .call(|e| {
+            let s = e.store();
+            (s.snapshot("A").unwrap().version, s.held("A"), s.held_now("A"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(v, 1);
+    assert_eq!(holds, [keep.as_str().unwrap()]);
+    assert_eq!(all, holds);
+}
+
+#[tokio::test]
+async fn freeing_abandoned_chunks_wakes_an_unrelated_sender() {
+    let w = world();
+    let limits = Limits { store_bytes: 1 << 20, ..Limits::default() };
+    let change = Change::Configure { base: 1, configuration: Value::Null, limits };
+    w.engine.call(move |e| e.control(None, &change, Value::Null).unwrap()).await.unwrap();
+    let mut a = with_attachments(&w, "A").await;
+    let mut b = w.ready("B").await;
+    let used = w.engine.call(|e| e.store().levels().unwrap().file_bytes).await.unwrap();
+    let size = (1 << 20) - used;
+    let h = a.ask("begin", json!({"size":size})).await.unwrap()["attachment"].clone();
+    for offset in (0..size).step_by(dolly_store::CHUNK as usize) {
+        let length = (size - offset).min(dolly_store::CHUNK);
+        let data = to_base64(&vec![9; length as usize]);
+        match a.ask("put", json!({"attachment":h,"offset":offset,"data":data})).await {
+            Ok(_) => {}
+            Err(e) if e == "WOULD_BLOCK" => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(w.engine.call(|e| e.store().is_full().unwrap()).await.unwrap());
+    let full = b.ask("get", json!({})).await.unwrap();
+    assert_eq!(full["writable"], json!([]));
+    a.writer.shutdown().await.unwrap();
+    assert_eq!(a.end().await, End::Closed);
+    let free = b.until(|v| v["writable"] == json!(["y"])).await;
+    assert_ne!(free["clock"], full["clock"]);
+    assert!(w.engine.call(|e| e.store().held_now("A").is_empty()).await.unwrap());
+}

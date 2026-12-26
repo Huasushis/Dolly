@@ -197,16 +197,21 @@ service behaves.
   messages of a sender being removed. The test checks that a refused change
   leaves the existing process running.
 - The instance is stopped during a change: the change is given up.
-- Attachments: a module can read only what it holds or what has just been brought to
-  it. The contents are deleted with the last reference, also if the process or the
-  host ended before.
+- The [session tests](../crates/dolly-host/tests/session.rs) check abandoned
+  uploads after disconnects and worker restarts, a temporary database lock,
+  a late close after a module is replaced, and a sender waiting for space.
+  The [storage tests](../crates/dolly-store/tests/retention.rs) check the
+  message, holds and chunks directly in SQLite. They reopen the database
+  with one reader left and again during cleanup. A second 8 MiB upload must
+  reuse free pages. These tests do not establish secure erasure.
 - Actions: carried out once, in order, by modules that are asleep as well, or
   expired if no process got them in time.
 
-The [fault tests](../crates/dolly-store/tests/faults.rs) cover 18 kinds of
-transactions, including the choice of a message for an input with several
-sources, the acknowledgement of a time-limited action and the transition
-from accepting a module restart to recording the observed generation.
+The [fault tests](../crates/dolly-store/tests/faults.rs) cover 19 kinds of
+transactions, including the release of temporary uploads, the choice of a
+message for an input with several sources, the acknowledgement of a
+time-limited action and the transition from accepting a module restart to
+recording the observed generation.
 
 A [delivery test](../crates/dolly-store/tests/delivery.rs) closes and
 reopens the database after each publication and receipt. It verifies

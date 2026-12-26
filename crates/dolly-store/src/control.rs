@@ -74,16 +74,59 @@ fn refuse<T>(message: impl Into<String>) -> Result<T> {
 }
 
 impl Store {
+    fn temporary_holds(&self, module: &str) -> Needs {
+        let mut needs = Needs::default();
+        for (&id, attachment) in &self.mirror.attachments {
+            if attachment.holders.get(module) == Some(&false) {
+                needs.hold.push((module.to_string(), id, None));
+            }
+        }
+        needs
+    }
+
+    fn release_temporary_holds(&mut self, needs: Needs) -> Result<()> {
+        if !needs.hold.is_empty() {
+            self.transact(Flush::Now, |w, mirror| needs.write(w, mirror))?;
+            needs.carry_out(&mut self.mirror);
+        }
+        Ok(())
+    }
+
+    /// Release temporary holds after the last request of this connection.
+    /// A later generation keeps its uploads. The caller must also check that
+    /// the module was not removed and replaced by another with the same name.
+    pub fn release_uploads(&mut self, module: &str, generation: u64) -> Result<()> {
+        if self.module(module)?.generation != generation {
+            return Ok(());
+        }
+        self.release_temporary_holds(self.temporary_holds(module))
+    }
+
+    /// Release temporary uploads left by a previous worker. Call only with
+    /// exclusive access before serving any module. Each module commits separately,
+    /// so a retry after an interruption releases only the remaining uploads.
+    pub fn release_abandoned_uploads(&mut self) -> Result<()> {
+        // Scan once. Each transaction is bounded by the upload limit of one module.
+        let mut by_module = BTreeMap::<String, Needs>::new();
+        for (&id, attachment) in &self.mirror.attachments {
+            for (module, &lasting) in &attachment.holders {
+                if !lasting {
+                    let needs = by_module.entry(module.clone()).or_default();
+                    needs.hold.push((module.clone(), id, None));
+                }
+            }
+        }
+        for needs in by_module.into_values() {
+            self.release_temporary_holds(needs)?;
+        }
+        Ok(())
+    }
+
     /// Counts a new process of a module and returns its generation. Commits
     /// that carry an older generation are refused from now on.
     pub fn start_generation(&mut self, module: &str) -> Result<u64> {
         let next = self.module(module)?.generation + 1;
-        // What the last process stored but did not send is of no use any more.
-        let unused = |a: &crate::attachment::Attachment| a.holders.get(module) == Some(&false);
-        let mut needs = Needs::default();
-        for (id, _) in self.mirror.attachments.iter().filter(|(_, a)| unused(a)) {
-            needs.hold.push((module.to_string(), *id, None));
-        }
+        let needs = self.temporary_holds(module);
         self.transact(Flush::Now, |w, mirror| {
             needs.write(w, mirror)?;
             w.one("UPDATE module SET generation = ?2 WHERE name = ?1", (module, next as i64))
