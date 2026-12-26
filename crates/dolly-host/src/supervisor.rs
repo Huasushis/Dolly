@@ -1,19 +1,22 @@
 //! Keeps the process of one module running.
 
 use crate::engine::{Handle, Seat};
+use crate::forward::Reach;
 use crate::logs::ModuleLog;
-use crate::process;
+use crate::process::{self, Launch, Method, Remains, Running};
+use crate::resources::{MEASURE_EVERY, Usage, usage};
 use crate::session::{self, End, Peer};
+use dolly_config::deploy::Grants;
 use dolly_config::manifest::Start;
 use dolly_config::{Installed, ResolvedModule};
-use dolly_wire::start::{Connected, ServiceAddress, StartConfig};
+use dolly_wire::start::{Connected, StartConfig};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 
@@ -69,9 +72,19 @@ pub struct Supervised {
     pub log: Arc<ModuleLog>,
     pub on_demand: bool,
     pub seat: Arc<Seat>,
+    /// Connections to each service, by role.
+    pub reach: Services,
 }
 
+pub type Services = BTreeMap<String, Arc<Mutex<Reach>>>;
+
 impl Supervised {
+    /// What the current processes of the module use.
+    pub fn usage(&self) -> Usage {
+        let pid = self.status.lock().expect("no panic while held").pid;
+        pid.map(|p| usage(p as i32)).unwrap_or_default()
+    }
+
     /// Whether this module will do nothing until something else happens.
     pub fn is_quiet(&self) -> bool {
         match self.status.lock().expect("no panic while held").phase {
@@ -91,7 +104,10 @@ pub struct Supervisor {
     pub module: ResolvedModule,
     pub cfg: u64,
     pub run: String,
-    pub services: BTreeMap<String, ServiceAddress>,
+    pub method: Method,
+    pub grants: Grants,
+    pub listeners: BTreeMap<String, Arc<TcpListener>>,
+    pub reach: Services,
     pub connected: Connected,
     pub data: PathBuf,
     pub cache: PathBuf,
@@ -99,6 +115,9 @@ pub struct Supervisor {
     pub status: Arc<Mutex<ModuleStatus>>,
     pub directives: mpsc::UnboundedReceiver<Directive>,
     pub stop: watch::Receiver<bool>,
+    /// Processes that were killed and had not ended. As long as there are any,
+    /// no new process may use the data of this module.
+    pub remains: Vec<Remains>,
 }
 
 /// How one process ended.
@@ -246,6 +265,10 @@ impl Supervisor {
     }
 
     async fn run_once(&mut self) -> Exit {
+        self.remains.retain(|r| !r.is_gone());
+        if !self.remains.is_empty() {
+            return Exit::Failed("processes of this module could not be ended".into());
+        }
         let name = self.name.clone();
         // First, so that nobody sees the new generation with the old phase.
         self.enter(Phase::Starting, |s| s.pid = None);
@@ -270,25 +293,41 @@ impl Supervisor {
             connected: self.connected.clone(),
             run: self.run.clone(),
             values: self.module.values.clone(),
-            services: self.services.clone(),
+            services: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            listeners: BTreeMap::new(),
         };
-        let mut child = match process::spawn(&self.package, &config, &self.data, &self.cache) {
-            Ok(child) => child,
+        let launch = Launch {
+            method: &self.method,
+            package: &self.package,
+            config,
+            grants: &self.grants,
+            listeners: &self.listeners,
+            reach: &self.reach,
+            data: &self.data,
+            cache: &self.cache,
+        };
+        let mut running = match process::spawn(launch).await {
+            Ok(running) => running,
             Err(e) => return Exit::Failed(e.to_string()),
         };
-        let pid = child.id().unwrap_or_default();
+        let pid = running.child.id().unwrap_or_default();
         self.log.host(&format!("generation {generation} started as process {pid}"));
         self.enter(Phase::Starting, |s| s.pid = Some(pid));
-        let exit = self.accompany(&mut child, generation).await;
-        // The process is gone, or killed here if anything above returned early.
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(10), child.wait()).await;
-        process::forget(pid);
-        exit
+        let exit = self.accompany(&mut running, generation).await;
+        // Everything is gone, or killed here if anything above returned early.
+        let verdict = running.watch.verdict();
+        self.remains = running.end().await;
+        match (exit, verdict) {
+            (Exit::Failed(_), Some(limit)) => Exit::Failed(limit),
+            (exit, _) => exit,
+        }
     }
 
     /// Serves the connection and watches the process until both have ended.
-    async fn accompany(&mut self, child: &mut Child, generation: u64) -> Exit {
+    async fn accompany(&mut self, running: &mut Running, generation: u64) -> Exit {
+        let child = &mut running.child;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -328,6 +367,8 @@ impl Supervisor {
         let deadline = sleep(Duration::from_secs(u32::MAX.into()));
         tokio::pin!(deadline);
         let mut terminated = false;
+        let mut measure = tokio::time::interval(MEASURE_EVERY);
+        measure.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while end.is_none() || status.is_none() {
             let mut asked = None;
             tokio::select! {
@@ -343,7 +384,7 @@ impl Supervisor {
                     deadline.as_mut().reset(tokio::time::Instant::now() + grace);
                     end = Some(e);
                 }
-                s = child.wait(), if status.is_none() => {
+                s = running.child.wait(), if status.is_none() => {
                     status = s.ok();
                     if status.is_none() {
                         return Exit::Failed("the process cannot be observed".into());
@@ -356,14 +397,19 @@ impl Supervisor {
                         let _ = cut.send(true);
                         deadline.as_mut().reset(tokio::time::Instant::now() + STOP_GRACE);
                     } else if terminated {
-                        let _ = child.start_kill();
+                        let _ = running.child.start_kill();
                         let _ = cut.send(true);
                         deadline.as_mut().reset(tokio::time::Instant::now() + STOP_GRACE);
                     } else {
                         terminated = true;
                         let _ = cut.send(true);
-                        process::terminate(child);
+                        running.terminate();
                         deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                    }
+                }
+                _ = measure.tick(), if running.watch.is_needed() && end.is_none() => {
+                    if let Some(limit) = running.watch.exceeded() {
+                        return Exit::Failed(limit);
                     }
                 }
                 a = self.asked(), if intent.is_none() => asked = Some(a),

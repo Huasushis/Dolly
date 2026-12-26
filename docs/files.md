@@ -8,7 +8,7 @@ letter, followed by up to 62 letters, digits, `_` or `-`.
 |---|---|---|
 | [Package manifest](#package-manifest) | the author of a module | what the module can do |
 | [Instance template](#instance-template) | whoever builds an application | which modules run and how they are connected |
-| [Deployment file](#deployment-file) | whoever runs it on a machine | where network services are |
+| [Deployment file](#deployment-file) | whoever runs it on a machine | what the modules may use there |
 
 They are separate so that each can be passed on without the others. A template
 contains no addresses, and a package no assumptions about its neighbours.
@@ -49,7 +49,14 @@ contains no addresses, and a package no assumptions about its neighbours.
 | `run.start` | `resident`, the default: runs as long as the instance. `on-demand`: is started when a message arrives |
 | `ports.in`, `ports.out` | Names of the inputs and outputs, up to 32 each |
 | `fields` | Parameters, see the [module guide](module-guide.md#parameters). Optional |
-| `services` | Services the module connects to, by role. Optional. `protocol` is a name you choose for what is spoken over the connection, and `required` says whether the module works without it |
+| `services` | Services the module connects to, by role. Optional. `protocol` is a name you choose for what is spoken over the connection, and `required` says whether the module cannot work without it |
+| `folders` | Folders of the user, by role: `{"photos": {"write": false, "required": true, "description": "…"}}`. Optional |
+| `secrets` | Passwords, keys and similar, by role: `{"token": {"required": true, "description": "…"}}`. Optional |
+| `listeners` | Addresses at which the module accepts connections, by role, written like `services`. Optional |
+| `network` | `true` if the module cannot work with the services it lists, but needs the whole network. Optional |
+
+The last five are requests. What a module really gets is decided in the deployment
+file, see [what a module can do](confinement.md).
 
 Check a package with `dolly module check DIRECTORY`.
 
@@ -133,7 +140,8 @@ starting anything.
 
 ## Deployment file
 
-Says where the services are that modules need. See [Network services](services.md).
+Says what modules may use on this machine besides their own files. Without one they
+may use nothing.
 
 <!-- file: examples/deployments/container.json -->
 ```json
@@ -145,3 +153,15 @@ Says where the services are that modules need. See [Network services](services.m
   "bindings": {"U":{"scale":"factor"}}
 }
 ```
+
+| Field | Meaning |
+|---|---|
+| `zone`, `networks` | Where Dolly runs, see [network services](services.md#the-file). `host` if absent |
+| `services`, `bindings` | [Network services](services.md) and which module uses them |
+| `folders` | Module, then role, then path |
+| `secrets` | Module, then role, then the path of a file that contains the secret |
+| `listeners` | Module, then role, then `{"host": "127.0.0.1", "port": 8080}` |
+| `network` | Modules that may use the network without restriction |
+| `limits` | Module, then `memoryMb`, `processes`, `cpuPercent` and `diskMb` |
+
+All are optional. [What a module can do](confinement.md) explains the last five.

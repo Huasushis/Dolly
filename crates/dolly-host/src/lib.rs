@@ -15,11 +15,15 @@
 //! and child subreaping.
 
 pub mod client;
+pub mod confine;
 pub mod control;
 pub mod engine;
+pub mod forward;
+pub mod grants;
 pub mod instance;
 mod logs;
 pub mod process;
+pub mod resources;
 pub mod session;
 pub mod supervisor;
 pub mod testing;

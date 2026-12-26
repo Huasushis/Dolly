@@ -28,6 +28,19 @@ pub struct Manifest {
     /// Services the module connects to by itself, by role.
     #[serde(default)]
     pub services: BTreeMap<String, ServiceNeed>,
+    /// Folders of the user that the module reads or writes, by role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folders: BTreeMap<String, FolderNeed>,
+    /// Passwords, keys and similar, by role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretNeed>,
+    /// Network addresses at which the module accepts connections, by role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub listeners: BTreeMap<String, ServiceNeed>,
+    /// Whether the module has to reach addresses that cannot be listed as
+    /// services. It can then also reach everything on this machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +115,26 @@ pub struct ServiceNeed {
     pub required: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderNeed {
+    /// Without it the module can only read.
+    #[serde(default)]
+    pub write: bool,
+    pub required: bool,
+    /// For the person who decides which folder to give.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretNeed {
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
 const INT_RANGE: std::ops::RangeInclusive<i64> = -(1 << 31)..=(1 << 31) - 1;
 
 impl Manifest {
@@ -129,11 +162,16 @@ impl Manifest {
             check_name("field", name)?;
             field.validate().map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
         }
-        ensure(self.services.len() <= 64, || "more than 64 services".into())?;
-        for (role, need) in &self.services {
-            check_name("service role", role)?;
+        let counts =
+            [self.services.len(), self.folders.len(), self.secrets.len(), self.listeners.len()];
+        ensure(counts.iter().all(|n| *n <= 32), || {
+            "more than 32 services, folders, secrets or listeners".into()
+        })?;
+        for (role, need) in self.services.iter().chain(&self.listeners) {
+            check_name("role", role)?;
             check_name("protocol", &need.protocol)?;
         }
+        self.folders.keys().chain(self.secrets.keys()).try_for_each(|r| check_name("role", r))?;
         Ok(())
     }
 }

@@ -153,6 +153,11 @@ impl Library {
         Ok(library)
     }
 
+    /// Where installed packages are. Empty for a library made by `in_place`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Reads the directory again. A library made by `in_place` stays as it is.
     pub fn reopen(&self) -> Result<Library> {
         if self.root.as_os_str().is_empty() { Ok(self.clone()) } else { Library::open(&self.root) }
@@ -171,6 +176,13 @@ impl Library {
             library.add(inspect(directory)?);
         }
         Ok(library)
+    }
+
+    /// A library that contains only this package.
+    pub fn of(package: Installed) -> Library {
+        let mut library = Library::default();
+        library.add(package);
+        library
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Installed> {

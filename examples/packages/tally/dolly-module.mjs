@@ -269,6 +269,22 @@ export class Module {
     this.values = config.values;
     /** Addresses of bound services, by role. */
     this.services = config.services;
+    /** Paths of the folders this module was given, by role. */
+    this.folders = config.folders ?? {};
+    /**
+     * Passwords, keys and similar, by role, without a final line break. Not
+     * part of `config`, so that printing that does not reveal them.
+     */
+    this.secrets = {};
+    for (const [role, number] of Object.entries(config.secrets ?? {})) {
+      this.secrets[role] = fs.readFileSync(number, "utf8").replace(/\r?\n$/, "");
+      fs.closeSync(number); // also for programs started later
+    }
+    /**
+     * Sockets that already accept connections, by role. Pass one to `listen`
+     * of a server: `server.listen(module.listeners.http)`.
+     */
+    this.listeners = config.listeners ?? {};
     this.inputs = inputs;
     this.outputs = outputs;
     this.connection = connection ?? Connection.standard();

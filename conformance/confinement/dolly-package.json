@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "name": "intruder",
+  "release": "1.0.0",
+  "summary": "Tries everything a module must not be able to do",
+  "stateFormat": 1,
+  "run": {"runtime": "python", "entry": "main.py"},
+  "ports": {"in": [], "out": []},
+  "services": {
+    "web": {"protocol": "test-1", "required": false},
+    "named": {"protocol": "test-1", "required": false},
+    "local": {"protocol": "test-1", "required": false}
+  },
+  "folders": {
+    "read": {"required": false},
+    "write": {"write": true, "required": false}
+  },
+  "secrets": {"key": {"required": false}},
+  "listeners": {"http": {"protocol": "test-1", "required": false}}
+}

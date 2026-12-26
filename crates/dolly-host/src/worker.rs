@@ -1,11 +1,14 @@
 //! The worker: runs one instance from start to stop.
 
 use crate::client;
+use crate::confine;
 use crate::control::{self, Changing, Configure, Log, Modules, OneModule, Refill, Refusal, refuse};
 use crate::engine::{self, Counters, Handle, Observer};
+use crate::grants;
 use crate::instance::{self, Configuration, Instance, Proposal};
 use crate::logs::ModuleLog;
-use crate::process;
+use crate::process::{self, Method};
+use crate::resources::Groups;
 use crate::supervisor::{Directive, ModuleStatus, Phase, STOP_GRACE, Supervised, Supervisor};
 use crate::{Result, fail, new_id};
 use dolly_config::manifest::Start;
@@ -33,6 +36,9 @@ pub struct Options {
     pub echo_logs: bool,
     /// Identity of this run, chosen by a manager. Random if absent.
     pub epoch: Option<String>,
+    /// Run modules with all rights of the user, instead of refusing to run
+    /// where they cannot be confined.
+    pub unconfined: bool,
     pub observer: Option<Observer>,
 }
 
@@ -131,6 +137,12 @@ pub async fn run(
     }
     let plan = check_plan(&configuration, &store, &library)?;
     let bindings = options.deployment.bind(&plan, &library)?;
+    let method = Method {
+        confine: if options.unconfined { None } else { Some(confine::check()?) },
+        groups: Groups::take()?,
+    };
+    let protected = [instance.root.as_path(), library.root()];
+    let mut prepared = grants::prepare(bindings, &protected, method.groups.as_ref())?;
     // Everything that can be refused was checked. From here on data changes.
     let listener = client::listen(&client::worker_socket(&instance.root))
         .map_err(|e| crate::HostError(format!("cannot open the control socket: {e}")))?;
@@ -159,6 +171,8 @@ pub async fn run(
         std::fs::create_dir_all(&cache)
             .map_err(|e| crate::HostError(format!("{}: {e}", cache.display())))?;
         let (directives, inbox) = mpsc::unbounded_channel();
+        let given = prepared.remove(name).expect("one for each module");
+        let reach = given.reach.clone();
         let supervisor = Supervisor {
             engine: engine.clone(),
             name: name.clone(),
@@ -168,7 +182,11 @@ pub async fn run(
             module: module.clone(),
             cfg,
             run: epoch.clone(),
-            services: bindings[name].clone(),
+            method: method.clone(),
+            grants: given.grants,
+            listeners: given.listeners,
+            reach: given.reach,
+            remains: Vec::new(),
             connected: connected(&plan.graph, name),
             cache,
             log: log.clone(),
@@ -178,7 +196,8 @@ pub async fn run(
         };
         tasks.spawn(supervisor.run());
         let seat = engine.seat(name).clone();
-        supervised.insert(name.clone(), Supervised { status, directives, log, on_demand, seat });
+        supervised
+            .insert(name.clone(), Supervised { status, directives, log, on_demand, seat, reach });
     }
 
     let (requests, mut inbox) = mpsc::channel::<ControlRequest>(16);
@@ -439,7 +458,10 @@ impl Worker {
                 "phase": status.phase, "gen": view.generation, "pid": status.pid, "v": view.version,
                 "failures": status.failures, "error": status.last_error,
                 "ready": view.ready, "writable": view.writable,
-                "waiting": s.seat.is_waiting(),
+                "waiting": s.seat.is_waiting(), "usage": s.usage(),
+                "services": s.reach.iter().map(|(role, r)| {
+                    (role.clone(), json!(*r.lock().expect("no panic while held")))
+                }).collect::<serde_json::Map<_, _>>(),
             });
             modules.insert(name.clone(), entry);
         }

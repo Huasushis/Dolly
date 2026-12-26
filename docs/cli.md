@@ -44,10 +44,11 @@ dolly module test [OPTIONS] <DIRECTORY>
 - `<DIRECTORY>`
 - `--only <ONLY>`: Run only cases whose file name contains this text.
 - `-v, --verbose`: Show the module's diagnostic output for passed cases too.
+- `--unconfined`: Run the modules with all your rights instead of confining them. Only for packages you trust like your own programs. Environment variable: `DOLLY_UNCONFINED`.
 
 ## `dolly package install`
 
-Copy packages into the package directory. Do this only for packages you trust: their programs run with your rights.
+Copy packages into the package directory and show what they ask for.
 
 ```text
 dolly package install <DIRECTORIES>...
@@ -120,6 +121,7 @@ dolly run [OPTIONS] <ROOT>
 - `--until-idle`: Stop when all modules are waiting and no message can move.
 - `--deadline <SECONDS>`: Give up and stop after this time.
 - `-q, --quiet`: Do not copy the modules' diagnostic output to standard error.
+- `--unconfined`: Run the modules with all your rights instead of confining them. Only for packages you trust like your own programs. Environment variable: `DOLLY_UNCONFINED`.
 
 ## `dolly inspect`
 

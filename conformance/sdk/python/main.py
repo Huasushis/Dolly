@@ -1,6 +1,8 @@
 """Uses every feature of the Python SDK. See ../README.md."""
 
+import threading
 import time
+from pathlib import Path
 
 import dolly_module
 
@@ -103,4 +105,19 @@ def extra(step):
         step.send("extra", {"number": step.state["extras"]})
 
 
+if "shared" in module.folders:
+    # The text arrives in one file and leaves, with the secret, in another.
+    folder = Path(module.folders["shared"])
+    text = (folder / "in.txt").read_text()
+    (folder / "out.txt").write_text(f"{text} {module.secrets['key']}")
+
+
+def talk():
+    while True:
+        connection, _ = module.listeners["talk"].accept()
+        with connection:
+            connection.sendall(b"heard " + connection.recv(5))
+
+
+threading.Thread(target=talk, daemon=True).start()
 module.run()

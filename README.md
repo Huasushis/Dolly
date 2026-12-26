@@ -23,8 +23,9 @@ no release has been published yet.
 
 ## Try it
 
-You need [Rust](https://rustup.rs) to build Dolly, and Python 3.11 and Node.js 20
-for the examples.
+You need Linux, [Rust](https://rustup.rs) to build Dolly, Python 3.11 and Node.js 20
+for the examples, and [bubblewrap](docs/confinement.md#requirements), which keeps
+modules away from your files.
 
 ```sh
 git clone https://github.com/Huasushis/Dolly && cd Dolly
@@ -85,12 +86,13 @@ again and counted once. Continue with the
 | For | |
 |---|---|
 | Module authors | [Writing a module](docs/module-guide.md) · [Testing a module](docs/testing-modules.md) · [Protocol](docs/protocol.md), for other languages |
-| Users | [Package, template and deployment files](docs/files.md) · [Running instances](docs/instances.md) · [Network services](docs/services.md) · [Commands](docs/cli.md) |
+| Users | [Package, template and deployment files](docs/files.md) · [Running instances](docs/instances.md) · [Network services](docs/services.md) · [What a module can do](docs/confinement.md) · [Commands](docs/cli.md) |
 | Contributors | [How Dolly works](docs/architecture.md) · [What was checked and measured](docs/evidence.md) · [Contributing](CONTRIBUTING.md) |
 
 ## What Dolly is not
 
-- Not a sandbox. Modules run with your rights. Install only what you trust.
+- Not a virtual machine. Modules are [confined](docs/confinement.md) to what you give
+  them, but share the kernel with your other programs.
 - Not a distributed system. All modules of an instance run on one machine.
 - Not made for very high rates. Each message is written to storage several
   times. Expect hundreds to about a thousand messages per second, see the

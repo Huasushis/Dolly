@@ -179,7 +179,8 @@ def lost_manager(site):
         site.start_manager()
         site.until("one", lambda s: s["observed"].get("ready") and s["observed"]["managed"])
         root = Path(before["root"])
-        assert len(module_processes(root)) == 4, module_processes(root)
+        # For each of four modules: bubblewrap outside and inside, and the program.
+        assert len(module_processes(root)) == 12, module_processes(root)
     return "a killed manager leaves instances alone, also in the middle of a start"
 
 

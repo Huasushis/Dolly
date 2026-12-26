@@ -102,6 +102,8 @@ enum ModuleCommand {
         /// Show the module's diagnostic output for passed cases too.
         #[arg(long, short)]
         verbose: bool,
+        #[command(flatten)]
+        confinement: Confinement,
     },
 }
 
@@ -114,8 +116,7 @@ enum Language {
 
 #[derive(Subcommand)]
 enum PackageCommand {
-    /// Copy packages into the package directory. Do this only for packages you
-    /// trust: their programs run with your rights.
+    /// Copy packages into the package directory and show what they ask for.
     Install {
         #[arg(required = true)]
         directories: Vec<PathBuf>,
@@ -124,6 +125,14 @@ enum PackageCommand {
     List,
     /// Delete an installed release.
     Remove { name: String, release: String },
+}
+
+#[derive(clap::Args)]
+struct Confinement {
+    /// Run the modules with all your rights instead of confining them. Only
+    /// for packages you trust like your own programs.
+    #[arg(long, env = "DOLLY_UNCONFINED", value_parser = clap::builder::FalseyValueParser::new())]
+    unconfined: bool,
 }
 
 #[derive(clap::Args)]
@@ -141,6 +150,8 @@ struct RunArguments {
     /// Do not copy the modules' diagnostic output to standard error.
     #[arg(long, short)]
     quiet: bool,
+    #[command(flatten)]
+    confinement: Confinement,
     /// Identity of this run, set by the manager.
     #[arg(long, hide = true)]
     epoch: Option<String>,

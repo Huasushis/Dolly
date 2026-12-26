@@ -13,7 +13,8 @@ instance directory. It contains everything needed to find the cause.
 
 ## Changing the code
 
-You need Rust, Python 3.11 or newer, and Node.js 20 or newer. The Rust version is
+You need Rust, Python 3.11 or newer, Node.js 20 or newer, and
+[bubblewrap](docs/confinement.md#requirements). The Rust version is
 installed by `rustup` when you build.
 
 ```sh

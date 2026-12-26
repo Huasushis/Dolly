@@ -29,7 +29,8 @@ jobs:
             target
           key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: rustup show
-      # The check with a full file system mounts a small one of its own.
+      - run: sudo apt-get install --yes bubblewrap
+      # Modules are confined with user namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: python3 conformance/check_all.py
 

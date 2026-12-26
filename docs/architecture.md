@@ -69,6 +69,8 @@ in it: the worker carries it out for the module, also while the module is busy.
 8. An instance has at most one worker. The worker holds a lock on the directory
    that the kernel releases when it ends.
 9. If it is unclear what happened, Dolly says so and does not guess.
+10. A module cannot use anything outside its own directories unless the deployment
+    file names it.
 
 ## Who is next
 
@@ -116,10 +118,18 @@ modules. The state is visible, and nothing is lost.
 
 ## Module processes
 
-A module runs in a session of its own, without a terminal, and gets nothing from
-the environment of the worker except `PATH`. It is killed by the kernel if the
-worker dies. The worker collects processes that a module leaves behind and ends
-them, before a new process of the module starts.
+A module runs in namespaces of its own, set up by bubblewrap, see
+[what a module can do](confinement.md). It is killed by the kernel if the worker
+dies. The kernel also ends every process inside when the first one ends. The worker
+waits for that before it starts the module again. If processes cannot be ended, the
+module is not started again.
+
+Connections to services lead to sockets that the worker opens inside the module's
+network before the program starts. A thread of the worker passes the data on to the
+address in the deployment file.
+
+Without confinement, the worker collects processes that a module leaves behind and
+ends them.
 
 A new process always has a higher generation. If the old one were still running,
 it could no longer change anything.

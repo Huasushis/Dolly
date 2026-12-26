@@ -134,5 +134,22 @@ fn main() -> Result<()> {
         }
         Ok(())
     });
+    if let Some(folder) = module.config().folders.get("shared") {
+        // The text arrives in one file and leaves, with the secret, in another.
+        let text = std::fs::read_to_string(folder.join("in.txt"))?;
+        let secret = module.secret("key").ok_or("no secret")?;
+        std::fs::write(folder.join("out.txt"), format!("{text} {secret}"))?;
+    }
+    if let Some(listener) = module.listener("talk") {
+        std::thread::spawn(move || -> std::io::Result<()> {
+            use std::io::{Read, Write};
+            loop {
+                let (mut connection, _) = listener.accept()?;
+                let mut heard = [0; 5];
+                connection.read_exact(&mut heard)?;
+                connection.write_all(&[b"heard ", &heard[..]].concat())?;
+            }
+        });
+    }
     module.run()
 }

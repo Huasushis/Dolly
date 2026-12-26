@@ -184,6 +184,5 @@ implement the locks and flushes it depends on.
 ## Access
 
 There is no network port. The manager and instances listen on Unix sockets that
-only your user can open. Modules run with your rights, so install only packages
-you trust. They are not in a sandbox. For stronger separation run an instance in
-a [container](services.md#trying-it-with-containers) or as another user.
+only your user can open, and modules cannot see them. What modules can do is
+described in [What a module can do on your machine](confinement.md).

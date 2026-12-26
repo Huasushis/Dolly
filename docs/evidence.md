@@ -10,6 +10,7 @@ python3 conformance/check_all.py
 - [Failures](#failures)
 - [Module authors](#module-authors)
 - [Network services](#network-services)
+- [Confinement](#confinement)
 - [Many instances](#many-instances)
 - [Speed](#speed)
 - [What was not checked](#what-was-not-checked)
@@ -70,6 +71,29 @@ sockets are included.
 | a container | the machine | docker |
 
 The data of the instance survives the replacement of its container.
+
+## Confinement
+
+`check_confinement.py` runs a module written to [break
+out](../conformance/confinement/main.py). It makes 31 attempts: reading the home
+directory, the instance or `/proc` of other processes, following a link to a private
+file, changing the system or its own package, reaching the internet, a local port,
+a Unix socket or an abstract one, sending signals to the worker, becoming another
+user, and nine requests to the kernel such as creating a namespace, mounting,
+tracing and `io_uring`. All fail.
+
+An attempt could also fail because it is made wrongly. So the same module runs
+without confinement, too, and there the attempts on files, sockets and processes
+succeed.
+
+| Also checked | Result |
+|---|---|
+| Three services, two folders and a secret are given | They can be used. Everything else stays closed, also a link inside a folder that leads out of it |
+| Unrestricted network access is given | The network is open, the sockets of the desktop and all files stay closed |
+| The module starts a process that detaches itself and ignores signals | It ends with the module |
+| A module uses more memory, processes or files than permitted | It is ended, with the reason in its status |
+| Requests that would undermine the confinement: links, Dolly's own directories, a folder another module could replace, a secret others can read | Refused before the start |
+| Bubblewrap is not installed | Nothing runs |
 
 ## Many instances
 
@@ -184,5 +208,4 @@ again within a tenth of a second after sending stops.
 - Real power failures, and storage devices that report too early.
 - Other systems than Linux on x86-64.
 - Operation over weeks.
-- Defence against hostile modules. There is none, see
-  [Access](instances.md#access).
+- Errors in the kernel or in bubblewrap that would let a module break out.

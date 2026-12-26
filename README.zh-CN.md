@@ -15,7 +15,7 @@ Dolly 在单台 Linux 机器上运行。项目还很年轻：文件格式和协�
 
 ## 试一试
 
-构建 Dolly 需要 [Rust](https://rustup.rs)，运行示例需要 Python 3.11 和 Node.js 20。
+需要 Linux。构建 Dolly 需要 [Rust](https://rustup.rs)，运行示例需要 Python 3.11 和 Node.js 20，另外需要 [bubblewrap](docs/confinement.md#requirements)，它把模块与你的文件隔离开。
 
 ```sh
 git clone https://github.com/Huasushis/Dolly && cd Dolly
@@ -71,14 +71,14 @@ module.run()
 | 读者 | |
 |---|---|
 | 模块作者 | [编写模块](docs/module-guide.zh-CN.md) · [测试模块](docs/testing-modules.md) · [协议](docs/protocol.md)（用于其他语言） |
-| 使用者 | [包、模板与部署文件](docs/files.md) · [运行实例](docs/instances.md) · [网络服务](docs/services.md) · [命令](docs/cli.md) |
+| 使用者 | [包、模板与部署文件](docs/files.md) · [运行实例](docs/instances.md) · [网络服务](docs/services.md) · [模块能做什么](docs/confinement.md) · [命令](docs/cli.md) |
 | 贡献者 | [Dolly 如何工作](docs/architecture.md) · [检查与测量结果](docs/evidence.md) · [参与贡献](CONTRIBUTING.md) |
 
 除模块作者指南外，其他文档目前只有英文版。
 
 ## Dolly 不是什么
 
-- 不是沙箱。模块以你的权限运行，只安装你信任的包。
+- 不是虚拟机。模块[被隔离](docs/confinement.md)，只能使用你给它的东西，但和你的其他程序共用同一个内核。
 - 不是分布式系统。一个实例的所有模块都在同一台机器上运行。
 - 不适合极高的消息速率。每条消息会多次写入存储，预期为每秒数百到一千条左右，见[测量结果](docs/evidence.md#speed)。
 

@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "summary": "Uses a folder, a secret and a listener, also after a restart",
+  "folders": {"shared": {"in.txt": "one"}},
+  "secrets": {"key": "two\r\n"},
+  "steps": [
+    {"expectFile": {"folder": "shared", "name": "out.txt", "is": "one two"}},
+    {"connect": {"listener": "talk", "send": "three", "receive": "heard three"}},
+    {"restart": {"kill": true}},
+    {"connect": {"listener": "talk", "send": "again", "receive": "heard again"}}
+  ]
+}

@@ -219,6 +219,7 @@ dependencies = [
  "dolly-store",
  "dolly-wire",
  "getrandom",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

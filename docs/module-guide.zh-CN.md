@@ -296,6 +296,30 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 
 超时应当覆盖整个操作，包括域名解析。如果服务没有响应，就抛出错误。消息会留在原处，模块会在停顿片刻后重启并再次尝试。
 
+如果事先无法知道地址（例如网页爬虫），可以在清单中写 `"network": true`。这样的模块只有在用户允许它使用整个网络时才会运行，很多人不会允许，所以能不用就不用。
+
+## 文件夹、密钥与监听地址
+
+模块自身文件之外的其他东西也用同样的方式获得：清单中写出角色，由[部署文件](confinement.md)决定它对应什么。
+
+```json
+{
+  "folders": {"photos": {"write": false, "required": true, "description": "Pictures to sort"}},
+  "secrets": {"token": {"required": true, "description": "Key for the album service"}},
+  "listeners": {"web": {"protocol": "http", "required": false}}
+}
+```
+
+| | Python | JavaScript | Rust |
+|---|---|---|---|
+| 文件夹的路径 | `module.folders["photos"]` | `module.folders.photos` | `module.config().folders["photos"]` |
+| 密钥的文字 | `module.secrets["token"]` | `module.secrets.token` | `module.secret("token")` |
+| 接受连接的套接字 | `module.listeners["web"]` | `server.listen(module.listeners.web)` | `module.listener("web")` |
+
+没有写 `required` 的角色可能不存在。只申请模块确实需要的东西，因为安装时会把清单列给用户看。说明文字可以帮助用户选对文件夹或密钥。
+
+不要打印或发送密钥，也不要把它放进状态。模块重启期间监听地址仍然接受连接，客户端只需等待，不会失败。
+
 ## 文件与日志
 
 - 工作目录（同时也是 `HOME`）只属于这个模块，会一直保留。`TMPDIR` 用于临时文件。
@@ -369,4 +393,4 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 - [ ] 包和参数都有说明文字。
 - [ ] 参数、状态和日志里都没有密码。
 
-模块以启动它的用户的权限运行。Dolly 能让模块之间的数据和错误互不影响，但不能保护用户免受恶意模块的侵害。
+Dolly 会把模块与用户的其他文件和网络隔离开，见[模块能做什么](confinement.md)（英文）。

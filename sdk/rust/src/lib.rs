@@ -92,6 +92,19 @@ pub struct Config {
     pub values: BTreeMap<String, Value>,
     /// Addresses of bound services, by role.
     pub services: BTreeMap<String, Service>,
+    /// Paths of the folders this module was given, by role.
+    #[serde(default)]
+    pub folders: BTreeMap<String, std::path::PathBuf>,
+    /// Descriptors, taken by `Module::new`.
+    #[serde(default)]
+    secrets: BTreeMap<String, i32>,
+    #[serde(default)]
+    listeners: BTreeMap<String, Listening>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Listening {
+    fd: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,9 +302,20 @@ struct Now {
     writable: Vec<String>,
 }
 
+/// Replaces a descriptor the host passed on by one that programs started later
+/// do not get, and closes the original.
+fn take(number: i32) -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: the host opened it for this use, and it is taken only once.
+    let original = unsafe { OwnedFd::from_raw_fd(number) };
+    Ok(original.try_clone()?)
+}
+
 /// Connects handlers to the host and runs them one at a time.
 pub struct Module {
     config: Config,
+    secrets: BTreeMap<String, String>,
+    listeners: BTreeMap<String, std::net::TcpListener>,
     inputs: BTreeMap<String, Vec<String>>,
     outputs: BTreeMap<String, Vec<String>>,
     output_names: Arc<Vec<String>>,
@@ -319,8 +343,21 @@ impl Module {
             .map_err(|_| "this program is a Dolly module; start it with: dolly module test")?
             .parse()?;
         let config = std::fs::read(format!("/proc/self/fd/{number}"))?;
+        let config: Config = serde_json::from_slice(&config)?;
+        let mut secrets = BTreeMap::new();
+        for (role, number) in &config.secrets {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::fs::File::from(take(*number)?), &mut text)?;
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            secrets.insert(role.clone(), text.strip_suffix('\r').unwrap_or(text).to_string());
+        }
+        let mut listeners = BTreeMap::new();
+        for (role, given) in &config.listeners {
+            listeners.insert(role.clone(), take(given.fd)?.into());
+        }
         let connection = Connection::new(std::io::stdin(), std::io::stdout());
-        Module::with(serde_json::from_slice(&config)?, connection, inputs, outputs)
+        let module = Module::with(config, connection, inputs, outputs)?;
+        Ok(Module { secrets, listeners, ..module })
     }
 
     /// Uses another configuration and connection, for tests.
@@ -337,6 +374,8 @@ impl Module {
         let outputs = table(outputs);
         Ok(Module {
             config,
+            secrets: BTreeMap::new(),
+            listeners: BTreeMap::new(),
             inputs: table(inputs),
             output_names: Arc::new(outputs.keys().cloned().collect()),
             outputs,
@@ -360,6 +399,17 @@ impl Module {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// A password, key or similar this module was given, without a final line
+    /// break. Not part of `config`, so that printing that does not reveal it.
+    pub fn secret(&self, role: &str) -> Option<&str> {
+        self.secrets.get(role).map(String::as_str)
+    }
+
+    /// Takes the socket that already accepts connections for this role.
+    pub fn listener(&mut self, role: &str) -> Option<std::net::TcpListener> {
+        self.listeners.remove(role)
     }
 
     /// For starting work from other threads.

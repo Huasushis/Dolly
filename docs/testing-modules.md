@@ -33,6 +33,8 @@ A case is a JSON file in the `tests` directory of the package:
 | `set` | Parameters, as in a template |
 | `unconnected` | Ports that nothing is connected to, for example `["sum"]` |
 | `services` | Stand-ins for services, by role, see below |
+| `folders` | Contents of the folders the module is given: `{"photos": {"a.txt": "text"}}`. The folder is new for every case |
+| `secrets` | Secrets by role: `{"token": "text"}` |
 | `timeoutMs` | Limit for each step. 5000 if absent |
 | `steps` | What happens, one after the other |
 
@@ -45,6 +47,8 @@ A case is a JSON file in the `tests` directory of the package:
 | `{"expectState": {"at": "/total", "is": 5}}` | Waits until the saved state has this value. `at` is a place inside the state, written as a JSON Pointer. Without it the whole state is compared |
 | `{"expectIdle": {}}` | Waits until the module has nothing left to do |
 | `{"expectNothing": {"out": "y"}}` | Waits until the module has nothing left to do, and fails if a message was sent |
+| `{"connect": {"listener": "web", "send": "…", "receive": "…"}}` | Connects to a listener of the module, sends the text, and compares the beginning of the answer. Every listener in the manifest has an address in a test |
+| `{"expectFile": {"folder": "photos", "name": "b.txt", "is": "…"}}` | Waits until a file in a folder has exactly this text |
 | `{"restart": {}}` | Stops the process in an orderly way. A new one continues |
 | `{"restart": {"kill": true}}` | Kills the process at once, as a crash would |
 

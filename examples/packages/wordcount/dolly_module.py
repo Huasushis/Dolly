@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import socket
 import struct
 import sys
 import threading
@@ -272,6 +273,19 @@ class Module:
         self.values: dict[str, Any] = config["values"]
         #: Addresses of bound services, by role.
         self.services: dict[str, dict[str, Any]] = config["services"]
+        #: Paths of the folders this module was given, by role.
+        self.folders: dict[str, str] = config.get("folders", {})
+        #: Passwords, keys and similar, by role, without a final line break.
+        #: Not part of `config`, so that printing that does not reveal them.
+        self.secrets: dict[str, str] = {}
+        for role, number in config.get("secrets", {}).items():
+            with os.fdopen(number, "rb") as f:  # and closed for programs started later
+                self.secrets[role] = f.read().decode().removesuffix("\n").removesuffix("\r")
+        #: Sockets that already accept connections, by role.
+        self.listeners: dict[str, socket.socket] = {}
+        for role, given in config.get("listeners", {}).items():
+            self.listeners[role] = socket.socket(fileno=given["fd"])
+            self.listeners[role].set_inheritable(False)
         self.inputs, self.outputs = inputs or {}, outputs or {}
         self.connection = connection or Connection.standard()
         self._sources: list[_Source] = []

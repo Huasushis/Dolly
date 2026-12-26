@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "services": {
+    "factor": {"kind":"remote","protocol":"scale-1","host":"factor.example.com","port":7800,"timeout_ms":5000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}

@@ -14,7 +14,9 @@ RUN apt-get update \
     && install -d -o 65532 -g 65532 /data
 COPY --from=build /source/target/release/dolly /usr/local/bin/dolly
 USER 65532:65532
-ENV DOLLY_HOME=/data/home
+# A container may not create the namespaces that confine single modules. It is the
+# boundary itself, for all modules together. See docs/confinement.md.
+ENV DOLLY_HOME=/data/home DOLLY_UNCONFINED=1
 WORKDIR /data
 VOLUME /data
 ENTRYPOINT ["dolly"]

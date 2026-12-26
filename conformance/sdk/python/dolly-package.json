@@ -41,5 +41,22 @@
       "default": 0,
       "description": "Number of unrequested messages"
     }
+  },
+  "folders": {
+    "shared": {
+      "write": true,
+      "required": false
+    }
+  },
+  "secrets": {
+    "key": {
+      "required": false
+    }
+  },
+  "listeners": {
+    "talk": {
+      "protocol": "test-1",
+      "required": false
+    }
   }
 }

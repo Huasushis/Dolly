@@ -51,6 +51,7 @@ COMPUTING = {
 RUNNING = {
     "instances": check("run"),
     "manager": check("manager"),
+    "confinement": check("confinement"),
     "full disk": check("full_disk"),
     "SDKs and examples": check("sdk"),
 }

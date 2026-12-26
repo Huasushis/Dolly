@@ -45,10 +45,13 @@ fn bind(deployment: Value) -> Result<dolly_config::deploy::Bindings, String> {
 fn every_example_deployment_reaches_only_the_bound_module() {
     for name in ["local", "container", "gateway", "published", "unix"] {
         let bound = bind(document(&format!("examples/deployments/{name}.json"))).unwrap();
-        assert_eq!(bound["U"].keys().collect::<Vec<_>>(), ["scale"], "{name}");
-        assert!(["L", "R", "V"].iter().all(|m| bound[*m].is_empty()), "{name}");
+        assert_eq!(bound["U"].services.keys().collect::<Vec<_>>(), ["scale"], "{name}");
+        assert!(["L", "R", "V"].iter().all(|m| bound[*m] == Default::default()), "{name}");
     }
-    assert!(bind(serde_json::to_value(Deployment::default()).unwrap()).unwrap()["U"].is_empty());
+    assert!(
+        bind(serde_json::to_value(Deployment::default()).unwrap()).unwrap()["U"]
+            == Default::default()
+    );
 }
 
 #[test]

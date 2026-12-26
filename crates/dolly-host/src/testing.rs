@@ -7,12 +7,14 @@
 //! The format of a case is documented in `docs/testing-modules.md`.
 
 use crate::engine::{self, Handle};
+use crate::grants;
 use crate::logs::ModuleLog;
-use crate::process;
+use crate::process::{self, Method};
 use crate::supervisor::{Directive, ModuleStatus, Phase, Supervised, Supervisor};
 use crate::{HostError, Result, fail, new_id, worker};
+use dolly_config::deploy::Listener;
 use dolly_config::manifest::Start;
-use dolly_config::{Installed, Library, Template};
+use dolly_config::{Deployment, Installed, Library, Template};
 use dolly_graph::{Feedback, Graph, Hub, Ports};
 use dolly_store::{Commit, Limits, Store};
 use dolly_wire::start::ServiceAddress;
@@ -20,6 +22,7 @@ use dolly_wire::{ErrorCode, Message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,6 +48,11 @@ pub struct Case {
     /// Stand-ins for services: what each connection receives and answers.
     #[serde(default)]
     pub services: BTreeMap<String, Vec<ServiceExchange>>,
+    /// Contents of the folders the module is given: role, file name, text.
+    #[serde(default)]
+    pub folders: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
     /// Limit for every single step.
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
@@ -75,6 +83,11 @@ pub enum Step {
     ExpectIdle(Empty),
     /// Like `expectIdle`, and no message may be waiting at an output.
     ExpectNothing(Output),
+    /// Connects to a listener of the module, sends a text and compares the
+    /// beginning of the answer.
+    Connect(Connect),
+    /// Waits until a file in a folder of the module has this text.
+    ExpectFile(ExpectedFile),
     /// Ends the process and lets a new one continue.
     Restart(Restart),
 }
@@ -118,6 +131,22 @@ pub struct Output {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Connect {
+    pub listener: String,
+    pub send: String,
+    pub receive: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedFile {
+    pub folder: String,
+    pub name: String,
+    pub is: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Restart {
     /// Kill the process at once instead of asking it to stop.
     #[serde(default)]
@@ -149,10 +178,17 @@ struct Tester {
     version: u64,
     /// Failures caused by the case itself.
     kills: usize,
+    listeners: BTreeMap<String, std::net::SocketAddr>,
+    folders: BTreeMap<String, std::path::PathBuf>,
 }
 
 /// Runs one case with a fresh, temporary instance.
-pub async fn run(package: &Installed, case: &Case, echo: bool) -> Result<Outcome> {
+pub async fn run(
+    package: &Installed,
+    case: &Case,
+    echo: bool,
+    unconfined: bool,
+) -> Result<Outcome> {
     if case.format != 1 {
         return fail(format!("format {} is not supported, expected 1", case.format));
     }
@@ -200,6 +236,48 @@ pub async fn run(package: &Installed, case: &Case, echo: bool) -> Result<Outcome
     if let Some(role) = case.services.keys().find(|r| !services.contains_key(*r)) {
         return fail(format!("the package has no service role {role:?}"));
     }
+    let mut deployment = Deployment::default();
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text)
+            .and_then(|()| std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)))
+            .map_err(|e| HostError(format!("{}: {e}", path.display())))
+    };
+    let given = deployment.folders.entry(MODULE.into()).or_default();
+    for (role, files) in &case.folders {
+        let folder = place(&format!("folder-{role}"))?.canonicalize().expect("just created");
+        for (name, text) in files {
+            write(&folder.join(name), text)?;
+        }
+        given.insert(role.clone(), folder);
+    }
+    let folders = given.clone();
+    let given = deployment.secrets.entry(MODULE.into()).or_default();
+    for (role, text) in &case.secrets {
+        let path = directory.path().canonicalize().expect("exists").join(format!("secret-{role}"));
+        write(&path, text)?;
+        given.insert(role.clone(), path);
+    }
+    let any = Listener { host: std::net::Ipv4Addr::LOCALHOST.into(), port: 0 };
+    let listeners = package.manifest.listeners.keys().map(|role| (role.clone(), any.clone()));
+    deployment.listeners.insert(MODULE.into(), listeners.collect());
+    if package.manifest.network {
+        deployment.network.insert(MODULE.into());
+    }
+    // The stand-ins were made above; the rest is checked as in an instance.
+    let mut without_services = package.clone();
+    without_services.manifest.services.clear();
+    let mut grants = deployment.bind(&plan, &Library::of(without_services))?;
+    grants.get_mut(MODULE).expect("one module").services = services;
+    let mut prepared = grants::prepare(grants, &[], None)?;
+    let given = prepared.remove(MODULE).expect("one module");
+    let addresses = given.listeners.iter();
+    let listeners = addresses.map(|(r, l)| (r.clone(), l.local_addr().expect("is bound")));
+    let listeners = listeners.collect();
+    let method = Method {
+        confine: if unconfined { None } else { Some(crate::confine::check()?) },
+        groups: None,
+    };
+    let reach = given.reach.clone();
 
     let on_demand = package.manifest.run.start == Start::OnDemand;
     let status = Arc::new(Mutex::new(ModuleStatus {
@@ -220,7 +298,11 @@ pub async fn run(package: &Installed, case: &Case, echo: bool) -> Result<Outcome
         module: plan.modules[MODULE].clone(),
         cfg: 1,
         run: new_id("e"),
-        services,
+        method,
+        grants: given.grants,
+        listeners: given.listeners,
+        reach: given.reach,
+        remains: Vec::new(),
         connected,
         data,
         cache,
@@ -232,8 +314,16 @@ pub async fn run(package: &Installed, case: &Case, echo: bool) -> Result<Outcome
     let supervising = tokio::spawn(supervisor.run());
     let generation = engine.call(|e| e.start_generation(TESTER)).await??;
     let seat = engine.seat(MODULE).clone();
-    let module = Supervised { status, directives, log: log.clone(), on_demand, seat };
-    let mut tester = Tester { engine: engine.clone(), module, generation, version: 0, kills: 0 };
+    let module = Supervised { status, directives, log: log.clone(), on_demand, seat, reach };
+    let mut tester = Tester {
+        engine: engine.clone(),
+        module,
+        generation,
+        version: 0,
+        kills: 0,
+        listeners,
+        folders,
+    };
 
     let mut failure = None;
     for (i, step) in case.steps.iter().enumerate() {
@@ -451,6 +541,43 @@ impl Tester {
                 match self.engine.seat(TESTER).view.borrow().heads.get(&o.output) {
                     None => Ok(()),
                     Some(head) => Err(format!("unexpected message {}", complete(&head.message))),
+                }
+            }
+            Step::Connect(c) => {
+                let Some(address) = self.listeners.get(&c.listener) else {
+                    return Err(format!("the module has no listener {:?}", c.listener));
+                };
+                let mut received = vec![0; c.receive.len()];
+                let talk = async {
+                    let mut stream = tokio::net::TcpStream::connect(address).await?;
+                    stream.write_all(c.send.as_bytes()).await?;
+                    stream.read_exact(&mut received).await
+                };
+                match timeout_at(deadline, talk).await {
+                    Ok(Ok(_)) if received == c.receive.as_bytes() => Ok(()),
+                    Ok(Ok(_)) => Err(format!(
+                        "expected {:?}, received {:?}",
+                        c.receive,
+                        String::from_utf8_lossy(&received)
+                    )),
+                    Ok(Err(e)) => Err(format!("the connection failed: {e}")),
+                    Err(_) => Err("no complete answer in time".into()),
+                }
+            }
+            Step::ExpectFile(f) => {
+                let Some(folder) = self.folders.get(&f.folder) else {
+                    return Err(format!("the case has no folder {:?}", f.folder));
+                };
+                let path = folder.join(&f.name);
+                loop {
+                    let found = std::fs::read_to_string(&path);
+                    if found.as_ref().is_ok_and(|text| *text == f.is) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("{}: {found:?} instead of {:?}", f.name, f.is));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
             Step::Restart(r) => {

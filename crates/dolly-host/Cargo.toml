@@ -15,7 +15,8 @@ dolly-schedule.workspace = true
 dolly-store.workspace = true
 dolly-wire.workspace = true
 getrandom = "0.4"
-rustix = { version = "1.1", features = ["fs", "process", "mm", "pipe", "net", "thread"] }
+libc = "0.2"
+rustix = { version = "1.1", features = ["event", "param", "time", "fs", "process", "mm", "pipe", "net", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

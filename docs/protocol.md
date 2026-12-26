@@ -10,7 +10,8 @@ The word **host** means the Dolly process that started the module.
 
 Dolly starts the program from the package manifest, with
 
-- the module's data directory as working directory,
+- [a file system of its own](confinement.md#what-a-module-sees), with the module's
+  data directory as working directory,
 - standard input and output connected to the host, for the protocol,
 - standard error connected to the module's log,
 - a nearly empty environment: `PATH`, `LANG`, `HOME` (the data directory),
@@ -33,7 +34,10 @@ process lives:
   "connected": {"in": ["x"], "out": []},
   "run": "e-51b7a2c4",
   "values": {"factor": 2, "enabled": true},
-  "services": {"scale": {"host": "127.0.0.1", "port": 17800, "protocol": "scale-1", "timeout_ms": 3000}}
+  "services": {"scale": {"host": "127.0.0.1", "port": 17800, "protocol": "scale-1", "timeout_ms": 3000}},
+  "folders": {"photos": "/folders/photos"},
+  "secrets": {"token": 5},
+  "listeners": {"web": {"fd": 6, "protocol": "http", "host": "127.0.0.1", "port": 8080}}
 }
 ```
 
@@ -47,6 +51,12 @@ process lives:
 | `run` | Identity of this run of the host. All modules of an instance see the same value, and it changes when the host is started again |
 | `values` | All parameters |
 | `services` | Bound services by role, with `host` and `port`, or `path`. Roles without a service are absent |
+| `folders` | Paths of the folders the module was given, by role |
+| `secrets` | By role, the number of an open descriptor from which the secret can be read to its end |
+| `listeners` | By role, `fd`: the number of a TCP socket that already accepts connections, and the address others use |
+
+Close the descriptors of secrets after reading them, and mark those of listeners as
+not inherited. Otherwise programs that the module starts get them, too.
 
 Ignore unknown fields here: later versions may add some.
 

@@ -18,6 +18,7 @@ or Rust. Any other language works too, with the [protocol](protocol.md).
 - [Actions outside Dolly](#actions-outside-dolly)
 - [Parameters](#parameters)
 - [Network services](#network-services)
+- [Folders, secrets and listeners](#folders-secrets-and-listeners)
 - [Files and logging](#files-and-logging)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Publishing and updating a package](#publishing-and-updating-a-package)
@@ -342,8 +343,8 @@ Do not use parameters for passwords. They are stored and displayed.
 
 ## Network services
 
-A module may open connections itself. If it needs a particular service, declare a
-role for it, and let whoever runs the instance decide where that service is:
+A module cannot reach the network by default. If it needs a service, declare a role
+for it, and let whoever runs the instance decide where that service is:
 
 <!-- file: examples/packages/tally/dolly-package.json -->
 ```text
@@ -352,19 +353,50 @@ role for it, and let whoever runs the instance decide where that service is:
 
 `module.services.get("scale")` then contains `host` and `port`, or `path` for a
 Unix socket, and `timeout_ms`, and is absent if nothing is bound. The addresses
-come from a [deployment file](services.md) and are valid from where your module
-runs. Do not fall back to a guessed address: the user would not notice that the
+come from a [deployment file](services.md). Use the host name exactly as given: it
+is prepared for your module, and also right for certificates. Do not fall back to a guessed address: the user would not notice that the
 wrong service is used.
 
 Use the timeout for the whole operation, including the name lookup. If the
 service does not answer, raise an error. The message stays, the module is
 restarted after a pause, and tries again.
 
+If the addresses cannot be known in advance, as for a web crawler, write
+`"network": true` into the manifest. Your module then only runs for people who
+allow it to use their whole network. Many will not, so avoid it if you can.
+
+## Folders, secrets and listeners
+
+Everything else outside the module's own files works the same way: the manifest
+names a role, the [deployment file](confinement.md) says what it stands for.
+
+```json
+{
+  "folders": {"photos": {"write": false, "required": true, "description": "Pictures to sort"}},
+  "secrets": {"token": {"required": true, "description": "Key for the album service"}},
+  "listeners": {"web": {"protocol": "http", "required": false}}
+}
+```
+
+| | Python | JavaScript | Rust |
+|---|---|---|---|
+| Path of a folder | `module.folders["photos"]` | `module.folders.photos` | `module.config().folders["photos"]` |
+| Text of a secret | `module.secrets["token"]` | `module.secrets.token` | `module.secret("token")` |
+| Socket that accepts connections | `module.listeners["web"]` | `server.listen(module.listeners.web)` | `module.listener("web")` |
+
+Roles that are not `required` may be absent. Ask only for what the module needs:
+installing it displays the list. The description helps people to choose the right
+folder or key.
+
+Never print or send a secret, and do not keep it in the state. A listener keeps
+accepting connections while the module restarts, so clients wait instead of failing.
+
 ## Files and logging
 
 - The working directory, which is also `HOME`, belongs to this module alone and
   is kept. `TMPDIR` is for temporary files.
-- Do not write into the package directory. All instances share it.
+- The package directory cannot be written to. The rest of the user's files does not
+  exist for your module, see [what a module sees](confinement.md#what-a-module-sees).
 - Whatever you print goes to the module's log. In Rust use `eprintln!`, because
   standard output carries the protocol there. The log is limited to 16 KiB per
   second and keeps about 2 MiB.
@@ -455,6 +487,5 @@ For larger data, write a file to a place both modules know, and send its name.
 - [ ] Parameters and the package have descriptions.
 - [ ] No passwords in parameters, state or log.
 
-A module runs with the rights of the user who starts it. Dolly separates modules
-from each other's data and mistakes, but it does not protect the user from a
-hostile one.
+Dolly keeps your module away from the user's other files and the network, see
+[what a module can do](confinement.md).

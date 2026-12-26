@@ -41,6 +41,26 @@ pub struct StartConfig {
     pub values: BTreeMap<String, Value>,
     /// Services bound to this module, by role. Unbound optional roles are absent.
     pub services: BTreeMap<String, ServiceAddress>,
+    /// Folders given to this module, by role, as absolute paths.
+    #[serde(default)]
+    pub folders: BTreeMap<String, String>,
+    /// Secrets given to this module, by role: numbers of open descriptors to
+    /// read them from.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, i32>,
+    /// Sockets that already accept connections, by role.
+    #[serde(default)]
+    pub listeners: BTreeMap<String, Listening>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listening {
+    /// Number of the open descriptor.
+    pub fd: i32,
+    pub protocol: String,
+    /// The address others can connect to.
+    pub host: String,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

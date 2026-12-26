@@ -1,4 +1,6 @@
 // Uses every feature of the Node.js SDK. See ../README.md.
+import fs from "node:fs";
+import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Module } from "./dolly-module.mjs";
 
@@ -84,5 +86,19 @@ module.onWritable("extra", (step) => {
     step.send("extra", { number: ++step.state.extras });
   }
 });
+
+if (module.folders.shared) {
+  // The text arrives in one file and leaves, with the secret, in another.
+  const folder = module.folders.shared;
+  const text = fs.readFileSync(`${folder}/in.txt`, "utf8");
+  fs.writeFileSync(`${folder}/out.txt`, `${text} ${module.secrets.key}`);
+}
+
+const server = net.createServer((socket) => {
+  socket.on("data", (data) => socket.end(`heard ${data}`));
+  socket.on("error", () => {});
+});
+server.listen(module.listeners.talk);
+server.unref();
 
 await module.run();

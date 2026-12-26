@@ -7,6 +7,7 @@ use dolly_host::worker::{self, Options, Report, StopReason};
 use dolly_host::{HostError, Result, client, instance, process, testing};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -120,14 +121,21 @@ fn module(c: &Context, command: ModuleCommand) -> Result<ExitCode> {
                 }
             });
         }
-        ModuleCommand::Test { directory, only, verbose } => {
-            return test(c, &directory, only.as_deref(), verbose);
+        ModuleCommand::Test { directory, only, verbose, confinement } => {
+            let unconfined = confinement.unconfined;
+            return test(c, &directory, only.as_deref(), verbose, unconfined);
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn test(c: &Context, directory: &Path, only: Option<&str>, verbose: bool) -> Result<ExitCode> {
+fn test(
+    c: &Context,
+    directory: &Path,
+    only: Option<&str>,
+    verbose: bool,
+    unconfined: bool,
+) -> Result<ExitCode> {
     process::adopt_orphans();
     let package = dolly_config::library::inspect(directory)?;
     let mut cases = testing::cases(directory)?;
@@ -138,7 +146,7 @@ fn test(c: &Context, directory: &Path, only: Option<&str>, verbose: bool) -> Res
     let mut results = Vec::new();
     let mut failed = 0;
     for (name, case) in &cases {
-        let outcome = runtime()?.block_on(testing::run(&package, case, false));
+        let outcome = runtime()?.block_on(testing::run(&package, case, false, unconfined));
         let outcome = outcome.map_err(|e| HostError(format!("case {name}: {e}")))?;
         let failure = outcome.failure.as_ref();
         failed += usize::from(failure.is_some());
@@ -174,11 +182,14 @@ fn package(c: &Context, command: PackageCommand) -> Result<()> {
                 let p = library.install(directory)?;
                 installed.push(json!({
                     "package": p.manifest.name, "release": p.manifest.release, "digest": p.digest,
+                    "asks": asks(&p.manifest),
                 }));
             }
             c.show(&json!(installed), || {
                 for p in &installed {
                     println!("installed {} {}", text(&p["package"]), text(&p["release"]));
+                    let asks = p["asks"].as_array().expect("made above");
+                    asks.iter().for_each(|a| println!("  {}", text(a)));
                 }
             });
         }
@@ -208,6 +219,34 @@ fn package(c: &Context, command: PackageCommand) -> Result<()> {
     Ok(())
 }
 
+/// What a package cannot do without an entry in a deployment file, in words.
+fn asks(m: &dolly_config::Manifest) -> Vec<String> {
+    let when = |required: bool| if required { "needs" } else { "can use" };
+    let about = |d: &str| if d.is_empty() { String::new() } else { format!(": {d}") };
+    let mut all = Vec::new();
+    for (role, s) in &m.services {
+        all.push(format!("{} a service {role:?} ({})", when(s.required), s.protocol));
+    }
+    for (role, f) in &m.folders {
+        let how = if f.write { "read and write" } else { "read" };
+        all.push(format!(
+            "{} a folder {role:?} to {how}{}",
+            when(f.required),
+            about(&f.description)
+        ));
+    }
+    for (role, s) in &m.secrets {
+        all.push(format!("{} a secret {role:?}{}", when(s.required), about(&s.description)));
+    }
+    for (role, l) in &m.listeners {
+        all.push(format!("{} an address to accept connections, {role:?}", when(l.required)));
+    }
+    if m.network {
+        all.push("needs unrestricted access to the network and to this machine's ports".into());
+    }
+    all
+}
+
 fn deployment(file: Option<&Path>) -> Result<Deployment> {
     Ok(file.map(dolly_config::read).transpose()?.unwrap_or_default())
 }
@@ -218,12 +257,13 @@ fn plan(c: &Context, template: &Path, deploy: Option<&Path>) -> Result<()> {
     let plan = template.compile(&library, 1, &BTreeMap::new())?;
     let bindings = deployment(deploy)?.bind(&plan, &library)?;
     let routes = dolly_graph::compile(&plan.graph).expect("checked by the template").routes;
-    let value = json!({"modules": plan.modules, "graph": plan.graph, "services": bindings});
+    let value = json!({"modules": plan.modules, "graph": plan.graph, "grants": bindings});
     c.show(&value, || {
         for (name, m) in &plan.modules {
             let values = serde_json::to_string(&m.values).expect("serializes");
             println!("{name}: {} {} {values}", m.package, m.release);
-            for (role, s) in &bindings[name] {
+            let grants = &bindings[name];
+            for (role, s) in &grants.services {
                 let place = match (&s.path, &s.host, s.port) {
                     (Some(path), _, _) => path.clone(),
                     (_, Some(host), Some(port)) if host.contains(':') => format!("[{host}]:{port}"),
@@ -232,6 +272,19 @@ fn plan(c: &Context, template: &Path, deploy: Option<&Path>) -> Result<()> {
                     }
                 };
                 println!("  service {role} ({}) at {place}", s.protocol);
+            }
+            for (role, f) in &grants.folders {
+                let how = if f.write { "reads and writes" } else { "reads" };
+                println!("  folder {role}: {how} {}", f.path.display());
+            }
+            for (role, path) in &grants.secrets {
+                println!("  secret {role} from {}", path.display());
+            }
+            for (role, l) in &grants.listeners {
+                println!("  accepts connections for {role} at {}", SocketAddr::new(l.host, l.port));
+            }
+            if grants.network {
+                println!("  may use the network of this machine without restriction");
             }
         }
         for (output, hubs) in &routes {
@@ -284,6 +337,7 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
         deadline: arguments.deadline.map(|s| Duration::from_secs_f64(s.clamp(0.0, 1e9))),
         echo_logs: !arguments.quiet,
         epoch: arguments.epoch,
+        unconfined: arguments.confinement.unconfined,
         observer: None,
     };
     let report = runtime.block_on(async {
