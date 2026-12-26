@@ -1,0 +1,36 @@
+# An instance in one container uses a service in another one. The name `factor`
+# is resolved on the network `work`, which has no way out.
+#
+#   podman-compose -f examples/container/compose.yaml up --build
+#   (or: docker compose -f examples/container/compose.yaml up --build)
+services:
+  factor:
+    image: docker.io/library/python:3-alpine
+    command: ["python", "-I", "-B", "/factor.py", "--listen", "0.0.0.0", "--port", "7800"]
+    volumes: ["./factor.py:/factor.py:ro,z"]
+    networks: [work]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  instance:
+    image: localhost/dolly
+    build:
+      context: ../..
+      dockerfile: Containerfile
+    entrypoint: ["sh", "/examples/container/run.sh"]
+    volumes: ["..:/examples:ro,z", "data:/data"]
+    networks: [work]
+    depends_on: [factor]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:
+
+networks:
+  work:
+    internal: true

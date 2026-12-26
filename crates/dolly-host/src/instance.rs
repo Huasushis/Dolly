@@ -355,11 +355,13 @@ impl Instance {
         let mut modules = serde_json::Map::new();
         for (name, resolved) in &configuration.modules {
             let s = store.snapshot(name)?;
+            let state: Value = serde_json::from_str(&s.state)
+                .map_err(|e| HostError(format!("the state of {name} is damaged: {e}")))?;
             let entry = json!({
                 "mid": configuration.members[name].mid,
                 "label": configuration.template.modules[name].label,
                 "package": resolved.package, "release": resolved.release, "values": resolved.values,
-                "gen": s.generation, "v": s.version, "paused": s.paused,
+                "gen": s.generation, "v": s.version, "paused": s.paused, "state": state,
             });
             modules.insert(name.clone(), entry);
         }

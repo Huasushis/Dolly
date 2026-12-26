@@ -49,7 +49,7 @@ def run(package):
 
 if __name__ == "__main__":
     DOLLY = build_binary("dolly-cli", "dolly")
-    examples = [p for p in sorted((ROOT / "examples/packages").iterdir())]
+    examples = [*sorted((ROOT / "examples/packages").iterdir()), ROOT / "conformance/minimal"]
     for package in examples:
         for name in ("dolly_module.py", "dolly-module.mjs"):
             copy = package / name

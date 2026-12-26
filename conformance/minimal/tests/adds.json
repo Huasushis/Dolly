@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "summary": "Adds, also across an orderly restart and a crash",
+  "steps": [
+    {"send": {"in": "x", "data": {"v": 2}}},
+    {"restart": {}},
+    {"send": {"in": "x", "data": {"v": 3}}},
+    {"restart": {"kill": true}},
+    {"send": {"in": "x", "data": {"v": 4}}},
+    {"expectState": {"is": 9}}
+  ]
+}

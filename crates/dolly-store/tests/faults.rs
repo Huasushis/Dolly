@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use dolly_store::{Change, Commit, Fault, Limits, Operation, Store, StoreError};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
@@ -174,4 +174,61 @@ fn child_process() {
     let mut s = Store::open(Path::new(&file)).unwrap();
     s.inject(Some(Fault { step: step.parse().unwrap(), abort: true }));
     perform(&mut s, action).unwrap();
+}
+
+/// A power failure can leave any part of the log after the last flush. Every
+/// answered commit survives, and what is left is a state that existed.
+#[test]
+fn power_loss_undoes_only_the_last_unflushed_steps() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &branching(), &small());
+    s.defer_flush();
+    let wal = |d: &Scratch| PathBuf::from(format!("{}-wal", d.file().display()));
+    let log = |d: &Scratch| std::fs::metadata(wal(d)).unwrap().len();
+    let mut flushed = (0, log(&dir));
+    let mut history = vec![contents(&dir.file())];
+    let mut tried = 0;
+    for n in 1..=12 {
+        offer(&mut s, "A", "x", n).unwrap();
+        history.push(contents(&dir.file()));
+        // Exchange and consume until nothing is left to do.
+        loop {
+            let modules: Vec<String> = s.modules().map(String::from).collect();
+            if let Some(m) = modules.iter().find(|m| s.can_exchange(m)) {
+                step(&mut s, m);
+            } else {
+                let mut ready = modules.iter().flat_map(|m| {
+                    let ports = s.snapshot(m).unwrap().ready;
+                    ports.into_iter().map(move |p| (m.clone(), p))
+                });
+                let Some((module, port)) = ready.next() else { break };
+                drop(ready);
+                consume(&mut s, &module, &port);
+            }
+            history.push(contents(&dir.file()));
+        }
+        if n % 3 == 0 {
+            s.flush().unwrap();
+            assert!(!s.is_unflushed());
+            flushed = (history.len() - 1, log(&dir));
+        } else {
+            assert!(s.is_unflushed());
+        }
+        let end = log(&dir);
+        for part in 0..=4 {
+            let left = flushed.1 + (end - flushed.1) * part / 4;
+            let copy = Scratch::new();
+            std::fs::copy(dir.file(), copy.file()).unwrap();
+            let cut = wal(&copy);
+            std::fs::copy(wal(&dir), &cut).unwrap();
+            std::fs::File::options().write(true).open(&cut).unwrap().set_len(left).unwrap();
+            let recovered = Store::open(&copy.file()).unwrap();
+            recovered.audit().unwrap();
+            let found = contents(&copy.file());
+            let at = history.iter().rposition(|h| *h == found);
+            assert!(at.is_some_and(|i| i >= flushed.0), "after commit {n}, {left} of {end} bytes");
+            tried += 1;
+        }
+    }
+    assert_eq!(tried, 60);
 }

@@ -8,15 +8,20 @@
 //! module, a socket or a person; when there is nothing to do it sleeps until
 //! the next command.
 //!
-//! What a module may see is copied into a [`View`] after every change. Reads
-//! are answered from there and do not involve this thread.
+//! Every step is a transaction of its own, but flushing to the storage device
+//! takes far longer than the transaction. Consecutive steps therefore share
+//! one flush: their results are held back until it is done. A lone commit is
+//! flushed at once, so nobody waits in the hope of company.
+//!
+//! What a module may see is copied into a [`View`] when results are released.
+//! Reads are answered from there and do not involve this thread.
 
 use dolly_graph::split_address;
 use dolly_schedule::{Arbiter, Ticket};
 use dolly_store::{Arrival, Commit, Committed, Exchange, MessageStatus, Store, StoreError};
 use dolly_wire::{ErrorCode, Rejection};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +33,10 @@ const COMMANDS_PER_TURN: usize = 32;
 /// An idle engine checks this often whether a wake-up was missed. Finding one
 /// is a bug; the counter `missed` makes it visible.
 const SAFETY_CHECK: Duration = Duration::from_secs(60);
+/// Results are released after this many steps or this much time, even if more
+/// steps are possible.
+const MAX_HELD_STEPS: usize = 64;
+const MAX_HELD_TIME: Duration = Duration::from_millis(5);
 /// A single transaction taking longer than this is counted as slow.
 const SLOW_STEP: Duration = Duration::from_millis(250);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(5);
@@ -91,6 +100,8 @@ pub struct Event {
     /// Nanoseconds since the engine started.
     pub start: u64,
     pub end: u64,
+    /// When modules could see the result.
+    pub released: u64,
     pub kind: EventKind,
 }
 
@@ -116,24 +127,35 @@ pub struct Counters {
     pub failed: u64,
     pub slow: u64,
     pub longest_step_ms: u64,
+    pub flushes: u64,
+    pub flushing_micros: u64,
+    pub longest_flush_ms: u64,
     /// Wake-ups that only the safety check noticed. Expected to be 0.
     pub missed: u64,
 }
 
 enum Command {
-    Commit {
-        module: String,
-        commit: Box<Commit>,
-        reply: oneshot::Sender<Result<Committed, Rejection>>,
-    },
+    Commit { module: String, commit: Box<Commit>, reply: oneshot::Sender<Answer> },
     Notify(String),
     Call(Box<dyn FnOnce(&mut Engine) + Send>),
     Stop,
 }
 
+/// Results of steps that modules must not see yet.
+#[derive(Default)]
+struct Held {
+    steps: usize,
+    since: Option<Instant>,
+    changed: BTreeSet<String>,
+    answers: Vec<(oneshot::Sender<Answer>, Answer)>,
+    events: Vec<Event>,
+}
+
+type Answer = Result<Committed, Rejection>;
+
 struct Pending {
     commit: Box<Commit>,
-    reply: oneshot::Sender<Result<Committed, Rejection>>,
+    reply: oneshot::Sender<Answer>,
 }
 
 pub struct Engine {
@@ -141,6 +163,7 @@ pub struct Engine {
     private: Arbiter<String>,
     exchange: Arbiter<String>,
     pending: BTreeMap<String, Pending>,
+    held_back: Held,
     /// Which arbiter goes first while both have work.
     private_first: bool,
     /// No exchange for anyone, because the instance is stopping.
@@ -206,9 +229,10 @@ impl Handle {
 /// Starts the writer thread. The receiver yields the store after a stop, or
 /// the error that ended the thread.
 pub fn start(
-    store: Store,
+    mut store: Store,
     observer: Option<Observer>,
 ) -> Result<(Handle, oneshot::Receiver<Result<Store, StoreError>>), StoreError> {
+    store.defer_flush();
     let names: Vec<String> = store.modules().map(String::from).collect();
     let mut seats = BTreeMap::new();
     for name in &names {
@@ -237,6 +261,7 @@ pub fn start(
         private: Arbiter::new(),
         exchange: Arbiter::new(),
         pending: BTreeMap::new(),
+        held_back: Held::default(),
         private_first: true,
         held: false,
         failures: 0,
@@ -282,12 +307,22 @@ impl Engine {
         loop {
             for _ in 0..COMMANDS_PER_TURN {
                 match inbox.try_recv() {
-                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                    Ok(command) => self.accept(command),
+                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return self.release(),
+                    Ok(command) => self.accept(command)?,
                     Err(TryRecvError::Empty) => break,
                 }
             }
             if self.turn()? {
+                let held = &self.held_back;
+                let long = held.since.is_some_and(|t| t.elapsed() >= MAX_HELD_TIME);
+                if long || held.steps >= MAX_HELD_STEPS {
+                    self.release()?;
+                }
+                continue;
+            }
+            if self.held_back.steps > 0 {
+                // New requests may have arrived during the flush.
+                self.release()?;
                 continue;
             }
             self.progress.notify_waiters();
@@ -297,14 +332,39 @@ impl Engine {
             let pause = next.map_or(SAFETY_CHECK, |t| Duration::from_nanos(t.saturating_sub(now)));
             match inbox.recv_timeout(pause.min(SAFETY_CHECK)) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Ok(command) => self.accept(command),
+                Ok(command) => self.accept(command)?,
                 Err(RecvTimeoutError::Timeout) if next.is_none() => self.look_for_missed_work(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
-    fn accept(&mut self, command: Command) {
+    /// Makes the results of all steps so far durable and then visible.
+    fn release(&mut self) -> Result<(), StoreError> {
+        if self.store.is_unflushed() {
+            let started = Instant::now();
+            self.store.flush()?;
+            let took = started.elapsed();
+            let longest = self.counters.longest_flush_ms.max(took.as_millis() as u64);
+            self.counters.flushes += 1;
+            self.counters.flushing_micros += took.as_micros() as u64;
+            self.counters.longest_flush_ms = longest;
+        }
+        let held = std::mem::take(&mut self.held_back);
+        for module in &held.changed {
+            self.refresh(module)?;
+        }
+        for (reply, answer) in held.answers {
+            let _ = reply.send(answer);
+        }
+        let released = self.now();
+        if let Some(observer) = &mut self.observer {
+            held.events.into_iter().for_each(|e| observer(Event { released, ..e }));
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, command: Command) -> Result<(), StoreError> {
         match command {
             Command::Commit { module, commit, reply } => {
                 // A replaced process may leave one behind; its sender is gone.
@@ -312,9 +372,14 @@ impl Engine {
                 self.pending.insert(module, Pending { commit, reply });
             }
             Command::Notify(module) => self.offer(&module),
-            Command::Call(f) => f(self),
+            Command::Call(f) => {
+                // It may show stored data to somebody.
+                self.release()?;
+                f(self);
+            }
             Command::Stop => unreachable!("handled by the caller"),
         }
+        Ok(())
     }
 
     /// Requests an exchange turn if there is something to exchange.
@@ -360,8 +425,11 @@ impl Engine {
     }
 
     fn observe(&mut self, ticket: Ticket<String>, end: u64, kind: EventKind) {
-        if let Some(observer) = &mut self.observer {
-            observer(Event { module: ticket.id, start: ticket.start, end, kind });
+        self.held_back.steps += 1;
+        self.held_back.since.get_or_insert_with(Instant::now);
+        if self.observer.is_some() {
+            let event = Event { module: ticket.id, start: ticket.start, end, released: 0, kind };
+            self.held_back.events.push(event);
         }
     }
 
@@ -376,7 +444,7 @@ impl Engine {
                 self.counters.commits += u64::from(!done.repeated);
                 self.counters.repeated += u64::from(done.repeated);
                 if !done.repeated {
-                    self.refresh(module)?;
+                    self.held_back.changed.insert(module.clone());
                     self.offer(module);
                 }
                 (Ok(done.clone()), EventKind::Commit(done))
@@ -393,7 +461,7 @@ impl Engine {
             }
             Err(e) => return Err(e),
         };
-        let _ = reply.send(answer);
+        self.held_back.answers.push((reply, answer));
         Ok(kind)
     }
 
@@ -432,7 +500,7 @@ impl Engine {
             }
         }
         self.failures = 0;
-        self.refresh(module)?;
+        self.held_back.changed.insert(module.to_string());
         self.offer(module);
         Ok(EventKind::Exchange(done))
     }

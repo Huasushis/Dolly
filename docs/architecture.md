@@ -1,0 +1,171 @@
+# How Dolly works
+
+For people who want to change Dolly, or to judge whether it does what it says.
+
+- [Processes](#processes)
+- [The way of a message](#the-way-of-a-message)
+- [Rules that always hold](#rules-that-always-hold)
+- [Who is next](#who-is-next)
+- [Storage](#storage)
+- [Loops](#loops)
+- [Module processes](#module-processes)
+- [Many instances](#many-instances)
+- [Crates](#crates)
+
+## Processes
+
+```text
+manager (optional) ── starts, watches ──> worker, one per instance
+                                            ├── module process
+                                            ├── module process
+                                            └── …
+```
+
+A **worker** is the `dolly run` process of one instance. It alone opens the
+database of the instance. Modules talk only to their worker, through pipes, never
+to each other. The manager is not involved in any message.
+
+Inside the worker, one thread, the **writer**, does everything that changes the
+database. It never waits for a module, a socket or a person. Connections to the
+modules are served by other threads, which pass requests to the writer and read
+from copies it publishes. So a module that does not read its pipe delays nobody.
+
+## The way of a message
+
+```text
+sender's state ─┐
+                ├─ step ─> output queue ─ publish ─> hub ─ receive ─> input queue ─ step ─> receiver's state
+```
+
+1. **Step** (`apply`): the module's new state, and the message in the queue of the
+   output, are saved in one transaction.
+2. **Publish**: the first message of that queue is put on every hub the output is
+   connected to, in one transaction. It gets the next number on each hub. If one of
+   the hubs is full, it waits, and is on none of them.
+3. **Receive**: a receiver's position on the hub moves forward by one. The message
+   is now in the queue of that input. Each receiver has its own position, so they
+   do not wait for each other until the hub is full.
+4. **Step**: the receiver's new state and the consumption are saved in one
+   transaction.
+
+The text of a message is stored once. Queues and hubs contain numbers. It is
+deleted when the last receiver has consumed it.
+
+Publishing and receiving are called an **exchange**. A module does not take part
+in it: the worker carries it out for the module, also while the module is busy.
+
+## Rules that always hold
+
+1. A step is saved completely or not at all.
+2. A command saved once is not carried out again, even if it is repeated.
+3. Everything published on a hub has one order, the same for all its receivers.
+4. A message that was sent reaches every connected receiver exactly once.
+5. Nothing is discarded to make room. If a queue is full, its sender waits.
+6. Only the newest process of a module can change its data. This is checked
+   inside the transaction, with the number of the process, the **generation**.
+7. A module is told that a step is saved only after it is on the storage device.
+   The same is true for everything that follows from a step, such as a message
+   that another module sees.
+8. An instance has at most one worker. The worker holds a lock on the directory
+   that the kernel releases when it ends.
+9. If it is unclear what happened, Dolly says so and does not guess.
+
+## Who is next
+
+There are two kinds of work for the writer: steps of modules, and exchanges.
+They take turns, so that neither can hold up the other.
+
+Among the modules of each kind, the one that has used the least time so far comes
+next. A module that was idle does not collect credit for that: it begins where
+the others are. Every module with something to do gets its turn after a limited
+amount of work by the others. An exchange that turns out to be impossible is
+charged and tried again when the reason may have gone.
+
+Within a module, its possible exchanges take turns in a fixed order.
+
+This is stride scheduling. The implementation in `dolly-schedule` uses integers
+only, and is compared with the reference model step by step.
+
+## Storage
+
+One SQLite database per instance, `state/local.db`, in write-ahead mode. It
+contains the configuration, the states, the queues and the results of commands.
+
+Flushing to the storage device takes milliseconds, and a transaction takes a
+fraction of one. So consecutive transactions share a flush. The writer keeps
+their results back until the flush is done, at most 64 transactions or 5
+milliseconds. A single step is flushed at once.
+
+The log is written in order. After a power failure some of the last transactions
+may be missing, but never one from the middle. Those that are missing were not
+reported to anybody.
+
+If a flush fails, the worker ends. What is on the device is then unknown, and is
+read anew at the next start.
+
+## Loops
+
+Modules that send to each other could wait for each other forever, or produce
+messages without end. The template therefore has to name every loop, as a
+strongly connected component of the graph, and give it a budget. Each message
+published within the loop uses one unit, in the same transaction.
+
+A budget limits the number of messages. It does not prove that a loop cannot
+come to a standstill because all its queues are full. That depends on the
+modules. The state is visible, and nothing is lost.
+
+## Module processes
+
+A module runs in a session of its own, without a terminal, and gets nothing from
+the environment of the worker except `PATH`. It is killed by the kernel if the
+worker dies. The worker collects processes that a module leaves behind and ends
+them, before a new process of the module starts.
+
+A new process always has a higher generation. If the old one were still running,
+it could no longer change anything.
+
+## Many instances
+
+The manager stores what each instance should be doing. Every second, and after
+each command, it compares this with what it sees, and acts on the difference.
+
+What it sees is one of four things:
+
+| | Condition |
+|---|---|
+| stopped | Nobody holds the lock of the directory |
+| starting | The manager started a worker that is not ready |
+| running | A worker answers with the expected identity |
+| unresolved | Anything else |
+
+**Unresolved** is a state specific to Dolly. A process number alone does not prove
+anything, because numbers are used again. So if the lock is held and no worker
+answers correctly, the manager neither starts a second worker nor ends a process.
+
+Each run of a worker has an identity, the **epoch**. An operating system has no
+such name: a process number is reused, and the start time alone does not tell who
+started it. The manager stores the epoch before it creates the process. The
+worker locks the directory and then asks the manager whether this epoch is still
+wanted, before it reads any data. If the manager has made a different decision in
+the meantime, the worker ends without having done anything.
+
+Commands carry an identifier. Its result is stored, by the worker in the same
+transaction as the change. If the manager does not learn the result, it asks the
+worker again, instead of repeating the command.
+
+## Crates
+
+| Crate | Contents | Depends on |
+|---|---|---|
+| `dolly-json` | JSON with strict rules | |
+| `dolly-schedule` | Decides who is next | |
+| `dolly-graph` | Checks and compares connections | |
+| `dolly-wire` | Types and limits of the protocol, no input or output | `dolly-json` |
+| `dolly-store` | The database, and every transaction on it | `json`, `graph`, `wire` |
+| `dolly-config` | Package, template and deployment files | `json`, `graph`, `wire`, `store` |
+| `dolly-host` | The worker: writer thread, connections, processes | all above |
+| `dolly-manager` | The manager | `config`, `host` |
+| `dolly-cli` | The command `dolly` | all above |
+
+Start reading with `dolly-store/src/private.rs`, the steps, and `exchange.rs`,
+publishing and receiving. Everything else exists to call these two correctly.

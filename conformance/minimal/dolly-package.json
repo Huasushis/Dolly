@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "minimal",
+  "release": "1.0.0",
+  "summary": "Adds up numbers without an SDK, as printed in docs/protocol.md",
+  "stateFormat": 1,
+  "run": {"runtime": "python", "entry": "main.py"},
+  "ports": {"in": ["x"], "out": []}
+}

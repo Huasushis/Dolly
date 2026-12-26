@@ -1,0 +1,189 @@
+# Running instances
+
+An **instance** is one running application: modules, their connections and their
+data, in one directory. Two instances never share anything but installed
+packages.
+
+- [By hand](#by-hand)
+- [With the manager](#with-the-manager)
+- [Watching](#watching)
+- [Changing a template](#changing-a-template)
+- [When a module fails](#when-a-module-fails)
+- [Copying, moving, backing up](#copying-moving-backing-up)
+- [What survives what](#what-survives-what)
+- [Access](#access)
+
+All commands are listed in [cli.md](cli.md).
+
+## By hand
+
+```sh
+dolly package install my-package
+dolly init work/one template.json
+dolly run work/one                      # until Ctrl+C
+dolly run work/one --until-idle         # until nothing is left to do
+dolly inspect work/one                  # while it is stopped
+```
+
+`run` stays in the foreground and shows the output of the modules. After Ctrl+C
+the modules have five seconds to finish. Unprocessed messages stay for the next
+run.
+
+## With the manager
+
+The manager runs many instances in the background, and starts them again if
+they fail.
+
+```sh
+dolly manager                           # in a terminal of its own, or as a service
+dolly instance create one template.json
+dolly instance start one
+dolly instance list
+dolly instance stop one
+```
+
+`dolly instance register NAME DIRECTORY` hands over an instance that already
+exists. `forget` takes it away again, without deleting anything.
+
+The manager only starts, stops and watches. It takes no part in the exchange of
+messages. **If it ends, all instances keep running**, and the next manager finds
+them again. An instance you run by hand in the foreground is displayed, but the
+manager neither stops nor restarts it.
+
+To run the manager as a service of your user, save this as
+`~/.config/systemd/user/dolly.service`:
+
+```ini
+[Unit]
+Description=Dolly manager
+
+[Service]
+ExecStart=%h/.cargo/bin/dolly manager
+# Instances are independent of the manager and must survive its end.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Then run `systemctl --user enable --now dolly`. After a restart of the machine
+the manager starts all instances that were supposed to run. To have that happen
+before you log in, run `loginctl enable-linger`.
+
+### Repeating a command safely
+
+Every changing command has an identifier. If the answer gets lost, it is printed,
+and `dolly instance operation ID` shows what happened. For scripts, choose it
+yourself: `dolly instance start one --op nightly-17` acts once, however often it
+is called. `--seq` refuses the command if somebody else has changed the instance
+in the meantime.
+
+## Watching
+
+`dolly instance status NAME` shows what the instance should be doing, what it is
+doing, and for each module:
+
+| Phase | Meaning |
+|---|---|
+| `starting` | The process was started and has not introduced itself |
+| `ready` | Working |
+| `asleep` | An on-demand module without work. There is no process |
+| `backoff` | Failed. Will be started again shortly |
+| `quarantined` | Failed three times within a minute, or was switched off |
+| `finished` | Ended by itself, as intended |
+| `stopped` | The instance is stopping |
+
+With `--json` it also shows the queues and counters. A queue that is always full
+belongs to a module that is slower than its senders. `dolly instance log NAME
+MODULE` shows what a module printed, and `dolly instance events` what the
+manager did.
+
+The state **unresolved** means that something holds the directory of the
+instance, but does not answer as expected. The manager then does nothing,
+because starting a second process could damage the data. Find out which process
+it is. If it ends, the manager continues by itself.
+
+## Changing a template
+
+```sh
+dolly instance plan one new-template.json
+dolly instance apply one p-1f0c…
+```
+
+`plan` shows the difference and changes nothing. A plan is valid for 15 minutes
+and only as long as the instance is not changed otherwise.
+
+| Change | While running? |
+|---|---|
+| Parameters, labels | Yes. Only modules whose parameters changed are restarted |
+| Release of a package | Stop the instance first |
+| Modules, hubs, loops, limits | Stop the instance first, and add `--connections` to `apply` |
+
+Messages are never thrown away. If a message is still waiting on a connection
+that would disappear, the change is refused and the message is named. Start the
+instance again and let it process the message. A module you remove loses its
+state; its files stay in the directory.
+
+Without the manager, use `dolly apply DIRECTORY TEMPLATE --base N`, where `N` is
+the version `cfg` shown by `inspect`.
+
+`dolly instance pause` stops the exchange of messages, for the whole instance or
+for some modules. The programs continue to run, and nothing is lost.
+
+## When a module fails
+
+A module that fails is started again after a short pause. After three failures
+within a minute it is quarantined. The other modules continue, and its messages
+wait. Look at its log, solve the cause, and run
+
+```sh
+dolly instance restart-module one U
+```
+
+If the whole instance ends unexpectedly three times within a minute, the manager
+gives up, and the instance is shown as `blocked`. `dolly instance start` tries
+again.
+
+## Copying, moving, backing up
+
+| Goal | How |
+|---|---|
+| A second, independent instance with the same template | `dolly clone OLD NEW --label "…"`. It starts without data |
+| Move an instance | Stop it, move the directory, then `dolly adopt DIRECTORY` |
+| Back up | Stop it, then copy the whole directory. To restore, put it back and use `dolly adopt` |
+
+Dolly notices when the directory of an instance was copied, and refuses to run
+it. Otherwise two processes would continue the same work, and send the same
+messages twice. `adopt` confirms that the original no longer exists.
+
+| In the directory | |
+|---|---|
+| `instance.json` | Identity |
+| `state/local.db` | Configuration, states and messages (SQLite) |
+| `state/modules/ID/data` | Files of each module |
+| `state/cache` | Temporary files |
+| `state/logs` | Output of the modules |
+
+## What survives what
+
+| Event | Effect |
+|---|---|
+| A module crashes | It is started again and continues with its last saved step |
+| The instance is killed | The same, for all modules |
+| The manager is killed | Instances are not affected |
+| The machine loses power | Every step whose module was told that it is saved is still there. This assumes that the storage device keeps its promise when it reports data as written |
+| The disk is full, or `storeBytes` is reached | Nothing new is sent, modules wait. Free some space, and they continue |
+
+What Dolly cannot do is described under
+[Actions outside Dolly](module-guide.md#actions-outside-dolly).
+
+The database must be on a local file system. Network file systems often do not
+implement the locks and flushes it depends on.
+
+## Access
+
+There is no network port. The manager and instances listen on Unix sockets that
+only your user can open. Modules run with your rights, so install only packages
+you trust. They are not in a sandbox. For stronger separation run an instance in
+a [container](services.md#trying-it-with-containers) or as another user.

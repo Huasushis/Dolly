@@ -1,0 +1,147 @@
+# Files: package, template, deployment
+
+Dolly is configured with JSON files. All of them have `"format": 1`, reject
+unknown fields and repeated keys, and are limited to 256 KiB. Names start with a
+letter, followed by up to 62 letters, digits, `_` or `-`.
+
+| File | Written by | Says |
+|---|---|---|
+| [Package manifest](#package-manifest) | the author of a module | what the module can do |
+| [Instance template](#instance-template) | whoever builds an application | which modules run and how they are connected |
+| [Deployment file](#deployment-file) | whoever runs it on a machine | where network services are |
+
+They are separate so that each can be passed on without the others. A template
+contains no addresses, and a package no assumptions about its neighbours.
+
+## Package manifest
+
+`dolly-package.json` in the directory of the package:
+
+<!-- file: examples/packages/tally/dolly-package.json -->
+```json
+{
+  "format": 1,
+  "name": "tally",
+  "release": "1.0.0",
+  "summary": "Adds up received numbers, multiplied by a factor",
+  "stateFormat": 1,
+  "run": {"runtime": "node", "entry": "main.mjs"},
+  "ports": {"in": ["x"], "out": ["sum"]},
+  "fields": {
+    "factor": {
+      "kind": "int", "min": 1, "max": 1000, "default": 1,
+      "description": "Used unless the service role \"scale\" is bound"
+    },
+    "enabled": {"kind": "bool", "default": true, "description": "Count, or only consume"}
+  },
+  "services": {"scale": {"protocol": "scale-1", "required": false}}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | Name of the package |
+| `release` | Version, in the form `1.2.3`. An installed release never changes |
+| `summary` | One line for people choosing a package. Optional |
+| `stateFormat` | Version of the layout of the module's state, see the [module guide](module-guide.md#publishing-and-updating-a-package) |
+| `run.runtime` | `python` runs the entry with `python3`, `node` with `node`, `native` runs it directly |
+| `run.entry` | The program, as a path inside the package |
+| `run.start` | `resident`, the default: runs as long as the instance. `on-demand`: is started when a message arrives |
+| `ports.in`, `ports.out` | Names of the inputs and outputs, up to 32 each |
+| `fields` | Parameters, see the [module guide](module-guide.md#parameters). Optional |
+| `services` | Services the module connects to, by role. Optional. `protocol` is a name you choose for what is spoken over the connection, and `required` says whether the module works without it |
+
+Check a package with `dolly module check DIRECTORY`.
+
+## Instance template
+
+An **instance** is one running application: a set of modules, their connections
+and their data. A template describes it:
+
+<!-- file: examples/templates/two-meters.json -->
+```json
+{
+  "format": 1,
+  "label": "Two meters, two tallies",
+  "defaults": {"tally": {"factor": 2}},
+  "modules": {
+    "L": {"package": "meter", "label": "Left", "set": {"step": 2}},
+    "R": {"package": "meter", "label": "Right", "set": {"step": 3}},
+    "U": {"package": "tally", "label": "Upper"},
+    "V": {"package": "tally", "label": "Lower", "set": {"factor": 5}}
+  },
+  "hubs": {
+    "H": {"from": ["L.v", "R.v"], "to": ["U.x", "V.x"], "capacity": 4}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `label` | A name for people, up to 80 characters |
+| `defaults` | Parameters for all modules of a package, by package name. Optional |
+| `modules` | Up to 64 modules, by a name you choose. `package` names an installed package. `release` selects a version; without it a new module gets the highest one installed, and an existing one keeps its own. `set` contains parameters |
+| `hubs` | Connections, see below |
+| `feedback` | Permitted loops, see below. Optional |
+| `limits` | Sizes of queues, see below. Optional |
+
+A parameter in `set` wins over `defaults`, and that over the default of the
+package.
+
+### Hubs
+
+A **hub** connects outputs to inputs. Every message from any of the outputs in
+`from` reaches every input in `to`, in the same order for all of them. Ports are
+written as `Module.port`. A hub does not wait for several senders and combines
+nothing. The word is specific to Dolly. It is not a topic or channel as in other
+message systems, because its members are fixed before anything runs.
+
+`capacity` is the number of messages that may wait for the slowest receiver.
+When it is reached, the senders have to wait. Between 4 and 64 is usually right.
+A higher number does not make a slow module faster.
+
+An output may lead to several hubs, and an input may be fed by several. Two hubs
+must not connect the same output to the same input.
+
+### Loops
+
+If messages can return to their origin through other modules, they might circle
+forever. Dolly refuses such a template until you confirm the loop:
+
+```json
+{"feedback": [{"members": ["Planner", "Worker"], "budget": 1000}]}
+```
+
+`members` are all modules of the loop. Every message sent between them uses up
+one unit of the budget. At zero, sending inside the loop stops, and nothing is
+lost, until someone runs `dolly instance refill`. Choose a number that normal
+work does not reach within the time in which somebody would notice an error.
+
+### Limits
+
+| Field | Default | Meaning |
+|---|---|---|
+| `queueItems` | 8 | Messages waiting in one output, or in one input from one hub |
+| `queueBytes` | 1 MiB | Bytes of these messages |
+| `hubBytes` | 8 MiB | Bytes on one hub |
+| `storeBytes` | 1 GiB | Size of the database of the instance. Above it nothing new is sent, while waiting messages can still be processed |
+
+An empty queue accepts any single message, however large.
+
+Check a template with `dolly plan TEMPLATE`. It shows the connections without
+starting anything.
+
+## Deployment file
+
+Says where the services are that modules need. See [Network services](services.md).
+
+<!-- file: examples/deployments/container.json -->
+```json
+{
+  "format": 1, "zone": "container", "networks": ["work"],
+  "services": {
+    "factor": {"kind":"compose","network":"work","protocol":"scale-1","host":"factor","port":7800,"timeout_ms":3000}
+  },
+  "bindings": {"U":{"scale":"factor"}}
+}
+```

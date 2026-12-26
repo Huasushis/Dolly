@@ -100,7 +100,8 @@ impl Store {
             .filter(|(hub, port)| several(port) && self.mirror.last_source.get(port) != Some(hub));
 
         let turn = turn.cloned();
-        self.transact(Flush::Now, |w, _| {
+        let flush = if self.deferred { Flush::Later } else { Flush::Now };
+        self.transact(flush, |w, _| {
             if let Some((hub, input)) = &taken {
                 w.one(
                     "UPDATE subscription SET consumed = consumed + 1 WHERE hub = ?1 AND port = ?2",
@@ -140,6 +141,7 @@ impl Store {
                 (module, c.version as i64, &state, &command),
             )
         })?;
+        self.unflushed |= flush == Flush::Later;
 
         let mirror = &mut self.mirror;
         let mut consumed = None;

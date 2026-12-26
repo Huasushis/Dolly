@@ -2,5 +2,4 @@
 __pycache__/
 *.pyc
 node_modules/
-/evidence/tmp/
 .DS_Store

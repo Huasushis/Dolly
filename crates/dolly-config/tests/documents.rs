@@ -218,6 +218,9 @@ fn installing_copies_verifies_and_never_replaces() {
     let example = repository().join("examples/packages/meter");
     for file in fs::read_dir(example).unwrap() {
         let file = file.unwrap();
+        if file.file_type().unwrap().is_dir() {
+            continue;
+        }
         fs::copy(file.path(), source.join(file.file_name())).unwrap();
     }
     fs::create_dir(source.join("__pycache__")).unwrap();

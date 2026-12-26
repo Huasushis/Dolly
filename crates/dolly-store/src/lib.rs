@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -366,6 +367,10 @@ impl<'a> Writer<'a> {
     }
 }
 
+fn flush_failed(e: std::io::Error) -> StoreError {
+    StoreError::Corrupt(format!("saved data could not be flushed to the device: {e}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Flush {
     /// Return only after the data reached the storage device.
@@ -377,6 +382,12 @@ enum Flush {
 pub struct Store {
     db: Connection,
     flush: Flush,
+    /// Commits of modules are flushed by `flush` instead of one by one.
+    deferred: bool,
+    /// A commit was made that may not have reached the storage device.
+    unflushed: bool,
+    /// The write-ahead log, for flushing it.
+    log: Option<File>,
     /// Key for tokens and references, so that modules cannot make them up.
     secret: [u8; 32],
     graph: Graph,
@@ -504,7 +515,44 @@ impl Store {
         let writer = Writer::begin(&mut self.db, &self.steps)?;
         let value = write(&writer, &self.mirror)?;
         writer.commit()?;
+        if flush == Flush::Now {
+            // The log is written in order, so this flush covered all of it.
+            self.unflushed = false;
+        }
         Ok(value)
+    }
+
+    /// Lets commits of modules return before they are flushed. The caller must
+    /// call [`flush`](Self::flush) before it tells anybody about the result of
+    /// a commit or of anything that followed it. Several commits then share
+    /// one flush, which takes far longer than the commits themselves.
+    ///
+    /// Every commit is still a transaction of its own. A power failure undoes
+    /// the last ones that were not flushed, never one without all later ones.
+    pub fn defer_flush(&mut self) {
+        self.deferred = true;
+    }
+
+    /// Whether something is waiting for [`flush`](Self::flush).
+    pub fn is_unflushed(&self) -> bool {
+        self.unflushed
+    }
+
+    /// Returns when all commits have reached the storage device. After an
+    /// error nobody knows which did: the store must not be used any more.
+    pub fn flush(&mut self) -> Result<()> {
+        if self.unflushed {
+            if self.log.is_none() {
+                // Opening the file a second time is harmless: SQLite holds its
+                // locks on the two other files.
+                let path = format!("{}-wal", self.db.path().unwrap_or_default());
+                self.log = Some(File::open(&path).map_err(flush_failed)?);
+            }
+            let log = self.log.as_ref().expect("opened above");
+            log.sync_data().map_err(flush_failed)?;
+            self.unflushed = false;
+        }
+        Ok(())
     }
 
     fn keyed(&self, parts: &[&[u8]]) -> [u8; 16] {

@@ -2,6 +2,8 @@
 
 mod commands;
 mod managed;
+#[cfg(test)]
+mod reference;
 mod scaffold;
 
 use clap::{Parser, Subcommand, ValueEnum};
