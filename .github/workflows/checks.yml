@@ -50,4 +50,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
+      # One part runs an instance outside of containers.
+      - run: sudo apt-get install --yes bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: python3 conformance/check_container.py --engine docker --build

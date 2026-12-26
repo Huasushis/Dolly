@@ -169,6 +169,23 @@ def killed_hosts(site):
     return f"{rounds} killed hosts, {left // 2 + right // 3} messages counted exactly once"
 
 
+def survivor(site):
+    """A process of a killed host that the kernel did not end. A new host ends
+    it, and leaves processes of other instances alone."""
+    site.examples()
+    root = site.init("a", TEMPLATE)
+    mine = next(p.name for p in (root / "state/modules").iterdir())
+    waiting = [subprocess.Popen(["sleep", "60"], env={"DOLLY_MODULE_ID": mid})
+               for mid in (mine, mine + "0")]
+    try:
+        site.settle(root)
+        assert waiting[0].wait(1) == -signal.SIGKILL
+        assert waiting[1].poll() is None
+    finally:
+        [p.kill() for p in waiting]
+    return "a process left over from a killed host is ended before the next run"
+
+
 def left_behind(site):
     """A module starts a process that detaches itself. It ends with the module."""
     program = (
@@ -324,7 +341,8 @@ size, = struct.unpack(">I", f.read(4))
 print(json.dumps(json.loads(f.read(size))["ok"]))
 """
 
-PARTS = [foreign_clients, killed_hosts, left_behind, lambda site: asyncio.run(services(site))]
+PARTS = [foreign_clients, killed_hosts, left_behind, survivor,
+         lambda site: asyncio.run(services(site))]
 
 
 def run(part):

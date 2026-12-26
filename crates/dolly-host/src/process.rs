@@ -544,3 +544,33 @@ pub fn left_over(mids: &BTreeSet<String>) -> Vec<i32> {
     };
     processes().filter(belongs).collect()
 }
+
+/// Ends what is left over from an earlier host and returns what remains. Only
+/// for the owner of the instance's lock: then that host is certainly gone.
+///
+/// Normally the kernel has ended everything already. But bubblewrap has a
+/// moment, before it starts the module, in which its inner process waits
+/// forever if the outer one is killed.
+pub async fn end_left_over(mids: &BTreeSet<String>) -> Vec<i32> {
+    let mut left = left_over(mids);
+    for round in 0..100 {
+        if left.is_empty() {
+            break;
+        }
+        if round >= 5 {
+            for pid in left.iter().filter_map(|p| Pid::from_raw(*p)) {
+                // The descriptor names one process, even if its number is used
+                // again. So look once more who it is, now that it is held.
+                let flags = rustix::process::PidfdFlags::empty();
+                if let Ok(process) = rustix::process::pidfd_open(pid, flags)
+                    && left_over(mids).contains(&pid.as_raw_nonzero().get())
+                {
+                    let _ = rustix::process::pidfd_send_signal(&process, Signal::KILL);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        left = left_over(mids);
+    }
+    left
+}

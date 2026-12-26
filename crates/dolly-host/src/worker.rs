@@ -122,19 +122,11 @@ pub async fn run(
     let store = instance.store()?;
     let configuration = Configuration::read(&store)?;
     let mids = configuration.members.values().map(|m| m.mid.clone()).collect();
-    let mut left = process::left_over(&mids);
-    // Modules of a host that was just killed need a moment to disappear.
-    for _ in 0..60 {
-        if left.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        left = process::left_over(&mids);
-    }
+    let left = process::end_left_over(&mids).await;
     if !left.is_empty() {
         return fail(format!(
-            "processes {left:?} of an earlier run still exist and may use the data of this \
-             instance; end them first"
+            "processes {left:?} of an earlier run cannot be ended and may use the data of this \
+             instance"
         ));
     }
     let plan = check_plan(&configuration, &store, &library)?;
