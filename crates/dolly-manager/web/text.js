@@ -62,6 +62,7 @@ const chinese = {
   "If one of {0} is slow, all of {1} have to wait.": "只要 {0} 中有一个变慢，{1} 就都得等待。",
   "There is a budget for {0}, but these do not form a loop.": "为 {0} 设置了预算，但它们并不构成环。",
   "Metrics": "指标",
+  "The draft is being checked.": "正在检查草稿。",
   "Nothing changes.": "没有任何变化。",
   "Somebody else has changed this instance: it is at version {0}, the draft was made for version {1}. Start again from the current configuration.": "这个实例已被别人修改：现在是版本 {0}，而草稿基于版本 {1}。请从当前配置重新开始。",
   "Apply the change": "应用变更",

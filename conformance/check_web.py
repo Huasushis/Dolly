@@ -310,6 +310,25 @@ def use(site, b, pictures):
     b.reload()
     b.until("document.querySelector('[data-box=\"Bell\"]')?.getAttribute('transform') === args[0]", moved)
 
+    # Buttons stay where they are when a slow answer comes.
+    b.run("""(() => {
+        const real = window.fetch;
+        const slow = new Promise((go) => { window.answer = go; });
+        window.fetch = async (url, options) => {
+            if (String(url).endsWith('/api/validate')) await slow;
+            return real(url, options);
+        };
+    })()""")
+    b.click(".tabs a", "Overview")
+    page("Saved steps")
+    b.click(".tabs a", "Connections")
+    page("The draft is being checked.")
+    where = "document.querySelector('.plan button, button.primary').getBoundingClientRect().y"
+    before = b.run(where)
+    b.run("window.answer()")
+    page("The draft is valid.")
+    assert b.run(where) == before, "the button has moved"
+
     # Somebody else changes the instance: the draft must not undo that.
     b.click('[data-hub="v"]')
     b.fill('.side input[type="number"]', "5")

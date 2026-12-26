@@ -11,7 +11,9 @@ import { graphView } from "./graph.js";
  */
 export function editor({ draft, places = {}, editable, on = {} }) {
   const side = h("aside", { class: "side", "aria-label": t("Properties") });
-  const verdict = h("div", { class: "verdict", role: "status" });
+  // Has its place from the beginning. Otherwise the buttons below would move
+  // when the answer comes, perhaps just when somebody clicks.
+  const verdict = h("div", { class: "verdict", role: "status" }, state("busy", t("The draft is being checked.")));
   const json = h("textarea", { class: "json", rows: 24, spellcheck: "false", "aria-label": t("Template as JSON") });
   let chosen;
   let checking;

@@ -143,8 +143,10 @@ function overview({ name, act, cleanup }, content) {
   content.replaceChildren(
     h("div", { class: "tiles" }, Object.values(tiles)),
     h("div", { class: "charts" }, charts),
-    h("section", {}, h("h2", {}, t("Modules")), waits, modules),
-    h("section", {}, h("h2", {}, t("Queues")), queues), loopSection);
+    h("section", {}, h("h2", {}, t("Modules")), modules), loopSection,
+    // These come and go. Below all buttons, they do not move any of them.
+    waits,
+    h("section", {}, h("h2", {}, t("Queues")), queues));
 
   let before;
   let graph;
