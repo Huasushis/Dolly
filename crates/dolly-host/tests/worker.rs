@@ -199,7 +199,10 @@ async fn on_demand_modules_start_only_for_a_message() {
     used["hubs"] = json!({"H": {"from": ["T.t"], "to": ["W.text"], "capacity": 1}});
     let root = site.init("used", used);
     let report = site.until_idle(&root).await;
-    assert_eq!(report.modules["W"].state, json!({"jobs": {}, "finished": [0, 2, 4]}));
+    // The texts are counted at the same time, so they can end in any order.
+    let mut state = report.modules["W"].state.clone();
+    state["finished"].as_array_mut().unwrap().sort_by_key(|n| n.as_u64());
+    assert_eq!(state, json!({"jobs": {}, "finished": [0, 2, 4]}));
 }
 
 /// Runs an instance next to a conversation with its control socket.

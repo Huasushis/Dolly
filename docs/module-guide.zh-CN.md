@@ -258,7 +258,7 @@ def report(step):
         step.send("count", {"words": step.state["finished"].pop(0)})
 ```
 
-注意其中对任务数量的限制。没有它，状态会不断增长，直到超出上限。完整程序见 [examples/packages/wordcount](../examples/packages/wordcount/main.py)。
+注意其中对任务数量的限制。没有它，状态会不断增长，直到超出上限。同时运行的任务谁先结束并不一定，所以结果的顺序不是消息的顺序。完整程序见 [examples/packages/wordcount](../examples/packages/wordcount/main.py)。
 
 `call_soon(handler)` 可以把你自己的线程中的事件（例如从套接字收到的消息）变成一个步骤。它可以在任何线程上调用。
 

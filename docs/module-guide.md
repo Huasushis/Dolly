@@ -305,7 +305,8 @@ def report(step):
 ```
 
 Note the limit on the number of jobs. Without it, the state would grow until it
-exceeds its limit. The complete program is in
+exceeds its limit. Jobs that run at the same time can end in any order, so the results
+are not in the order of the messages. The complete program is in
 [examples/packages/wordcount](../examples/packages/wordcount/main.py).
 
 `call_soon(handler)` turns an event from a thread of your own, such as a message
