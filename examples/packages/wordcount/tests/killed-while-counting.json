@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "A text that was being counted is counted again by the next process",
+  "set": {"delayMs": 300},
+  "steps": [
+    {"send": {"in": "text", "data": {"a": "one two three"}}},
+    {"restart": {"kill": true}},
+    {"expect": {"out": "count", "data": {"words": 3}}},
+    {"expectNothing": {"out": "count"}}
+  ]
+}

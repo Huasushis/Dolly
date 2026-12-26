@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "@NAME@",
+  "release": "0.1.0",
+  "summary": "Multiplies numbers",
+  "stateFormat": 1,
+  "run": {"runtime": "native", "entry": "bin/module"},
+  "ports": {"in": ["x"], "out": ["y"]},
+  "fields": {
+    "factor": {
+      "kind": "int", "min": 1, "max": 1000, "default": 2,
+      "description": "Multiplier"
+    }
+  }
+}

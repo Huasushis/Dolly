@@ -1,0 +1,106 @@
+"""Uses every feature of the Python SDK. See ../README.md."""
+
+import time
+
+import dolly_module
+
+JSON = ["text", "json"]
+module = dolly_module.Module(
+    inputs={"echo": JSON, "hold": JSON, "release": JSON, "slow": JSON, "later": JSON, "kinds": JSON},
+    outputs={
+        "echoed": JSON, "held": JSON, "done": JSON, "rung": JSON,
+        "seen": [*JSON, "image/png"], "extra": JSON,
+    },
+)
+
+
+@module.on_start
+def start(step):
+    fresh = {"starts": 0, "stops": 0, "echoes": 0, "extras": 0, "ticks": 0,
+             "released": 0, "accepted": 0, "jobs": {}, "finished": []}
+    step.state = step.state or fresh
+    step.state["starts"] += 1
+    for ref, ms in step.state["jobs"].items():
+        work(ref, ms)
+
+
+@module.on_stop
+def stop(step):
+    step.state["stops"] += 1
+
+
+@module.on_message("echo", sends="echoed")
+def echo(step):
+    print("a line that must not damage the protocol")
+    step.state["echoes"] += 1
+    step.send("echoed", {"v": step.message.data["v"], "n": step.state["echoes"]})
+
+
+@module.on_message("hold", sends="held")
+def hold(step):
+    if step.state["released"] == 0:
+        step.keep()
+        return
+    step.state["released"] -= 1
+    step.send("held", step.message.data)
+
+
+@module.on_message("release")
+def release(step):
+    step.state["released"] += 1
+
+
+def work(ref, ms):
+    module.in_background(lambda: time.sleep(ms / 1000), lambda step, result: finish(step, ref, result))
+
+
+def finish(step, ref, result):
+    result.result()
+    step.state["finished"].append(step.state["jobs"].pop(ref))
+
+
+@module.on_message("slow")
+def slow(step):
+    step.state["accepted"] += 1
+    step.state["jobs"][step.message.ref] = step.message.data["ms"]
+    work(step.message.ref, step.message.data["ms"])
+
+
+@module.on_writable("done")
+def done(step):
+    if step.state["finished"]:
+        step.send("done", {"ms": step.state["finished"].pop(0)})
+
+
+@module.on_message("later")
+def later(step):
+    ms = step.message.data["ms"]
+    module.call_later(ms / 1000, lambda step: step.send("rung", {"ms": ms}))
+
+
+if module.values["ticks"]:
+
+    @module.every(0.05)
+    def tick(step):
+        if step.state["ticks"] < module.values["ticks"]:
+            step.state["ticks"] += 1
+            step.send("rung", {"tick": step.state["ticks"]})
+
+
+@module.on_message("kinds", sends="seen")
+def kinds(step):
+    m = step.message
+    if m.data.get("send") == "typed":
+        step.send("seen", {"x": "AAEC"}, type={"x": "image/png"}, alt={"x": "three bytes"})
+    else:
+        step.send("seen", {"data": m.data, "type": m.type, "alt": m.alt, "missing": m.missing})
+
+
+@module.on_writable("extra")
+def extra(step):
+    if step.state["extras"] < module.values["extras"]:
+        step.state["extras"] += 1
+        step.send("extra", {"number": step.state["extras"]})
+
+
+module.run()

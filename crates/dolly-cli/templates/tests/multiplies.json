@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "summary": "Multiplies by the factor and numbers the results",
+  "set": {"factor": 3},
+  "steps": [
+    {"send": {"in": "x", "data": {"value": 5}}},
+    {"expect": {"out": "y", "data": {"value": 15, "number": 1}}},
+    {"send": {"in": "x", "data": {"value": 7}}},
+    {"expect": {"out": "y", "data": {"value": 21, "number": 2}}},
+    {"expectNothing": {"out": "y"}}
+  ]
+}

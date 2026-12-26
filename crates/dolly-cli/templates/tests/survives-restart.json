@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "summary": "Continues counting after the process was killed",
+  "steps": [
+    {"send": {"in": "x", "data": {"value": 1}}},
+    {"expect": {"out": "y", "data": {"value": 2, "number": 1}}},
+    {"restart": {"kill": true}},
+    {"send": {"in": "x", "data": {"value": 1}}},
+    {"expect": {"out": "y", "data": {"value": 2, "number": 2}}},
+    {"expectState": {"is": 2}}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "summary": "Sends the running total the configured number of times",
+  "set": {"step": 3, "count": 4},
+  "steps": [
+    {"expect": {"out": "v", "data": {"v": 3}}},
+    {"expect": {"out": "v", "data": {"v": 6}}},
+    {"restart": {"kill": true}},
+    {"expect": {"out": "v", "data": {"v": 9}}},
+    {"expect": {"out": "v", "data": {"v": 12}}},
+    {"expectNothing": {"out": "v"}}
+  ]
+}

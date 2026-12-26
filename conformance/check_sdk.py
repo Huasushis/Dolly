@@ -1,0 +1,62 @@
+"""Runs the SDK cases against the Python, Node.js and Rust versions of the same
+module, and the cases of the example packages."""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from common import ROOT, build_binary
+
+SDK = ROOT / "conformance/sdk"
+COPIES = {
+    "python": ROOT / "sdk/python/dolly_module.py",
+    "node": ROOT / "sdk/node/dolly-module.mjs",
+}
+
+
+def assemble(language, directory):
+    """Puts the package together as an author would ship it."""
+    package = directory / language
+    if language == "rust":
+        package.mkdir()
+        shutil.copy(SDK / "rust/dolly-package.json", package)
+        shutil.copy(build_binary("sdk-probe", "probe"), package / "probe")
+    else:
+        shutil.copytree(SDK / language, package)
+        shutil.copy(COPIES[language], package)
+    shutil.copytree(SDK / "cases", package / "tests")
+    return package
+
+
+def run(package):
+    command = [str(DOLLY), "--json", "module", "test", str(package)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    try:
+        cases = json.loads(result.stdout)
+    except ValueError:
+        raise SystemExit(f"{package.name}: {result.stderr or result.stdout}") from None
+    failed = [c for c in cases if not c["passed"]]
+    for c in failed:
+        print(f"{package.name}/{c['case']}: step {c['step']}: {c['message']}")
+        print("\n".join(f"    | {line}" for line in c["log"][-15:]))
+    print(f"{package.name}: {len(cases) - len(failed)} of {len(cases)} cases passed")
+    return not failed
+
+
+if __name__ == "__main__":
+    DOLLY = build_binary("dolly-cli", "dolly")
+    examples = [p for p in sorted((ROOT / "examples/packages").iterdir())]
+    for package in examples:
+        for name in ("dolly_module.py", "dolly-module.mjs"):
+            copy = package / name
+            original = next(o for o in COPIES.values() if o.name == name)
+            if copy.exists() and copy.read_bytes() != original.read_bytes():
+                raise SystemExit(f"{copy} differs from {original}")
+    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
+        packages = [assemble(language, Path(directory)) for language in ("python", "node", "rust")]
+        ok = all(list(pool.map(run, packages + examples)))
+    sys.exit(0 if ok else 1)

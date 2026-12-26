@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "summary": "The bound service replaces the factor",
+  "set": {"factor": 2},
+  "services": {"scale": [{"receive": "SCALE/1\n", "send": "SCALE/1 3\n"}]},
+  "steps": [
+    {"send": {"in": "x", "data": {"v": 5}}},
+    {"expect": {"out": "sum", "data": {"sum": 15}}}
+  ]
+}

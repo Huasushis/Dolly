@@ -1,9 +1,9 @@
 //! What each command does.
 
-use crate::{Cli, Command, ModuleCommand, PackageCommand, RunArguments};
+use crate::{Cli, Command, Language, ModuleCommand, PackageCommand, RunArguments};
 use dolly_config::{Deployment, Library, Template};
 use dolly_host::worker::{self, Options, Report, StopReason};
-use dolly_host::{HostError, Result, instance, process};
+use dolly_host::{HostError, Result, instance, process, testing};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -98,11 +98,59 @@ fn module(c: &Context, command: ModuleCommand) -> Result<ExitCode> {
             let value = json!({"package": m.name, "release": m.release, "digest": package.digest});
             c.show(&value, || println!("{} {} is valid", m.name, m.release));
         }
-        ModuleCommand::New { .. } | ModuleCommand::Test { .. } => {
-            return Err(HostError("not available yet".into()));
+        ModuleCommand::New { directory, language, name } => {
+            crate::scaffold::create(&directory, language, name.as_deref())?;
+            c.show(&json!({"created": directory}), || {
+                let d = directory.display();
+                match language {
+                    Language::Rust => println!("created {d}\nbuild it: sh {d}/build.sh"),
+                    _ => println!("created {d}\ntry it: dolly module test {d}"),
+                }
+            });
+        }
+        ModuleCommand::Test { directory, only, verbose } => {
+            return test(c, &directory, only.as_deref(), verbose);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn test(c: &Context, directory: &Path, only: Option<&str>, verbose: bool) -> Result<ExitCode> {
+    process::adopt_orphans();
+    let package = dolly_config::library::inspect(directory)?;
+    let mut cases = testing::cases(directory)?;
+    cases.retain(|(name, _)| only.is_none_or(|o| name.contains(o)));
+    if cases.is_empty() {
+        return Err(HostError(format!("no test cases in {}", directory.join("tests").display())));
+    }
+    let mut results = Vec::new();
+    let mut failed = 0;
+    for (name, case) in &cases {
+        let outcome = runtime()?.block_on(testing::run(&package, case, false));
+        let outcome = outcome.map_err(|e| HostError(format!("case {name}: {e}")))?;
+        let failure = outcome.failure.as_ref();
+        failed += usize::from(failure.is_some());
+        results.push(json!({
+            "case": name, "passed": failure.is_none(),
+            "step": failure.and_then(|f| f.step), "message": failure.map(|f| &f.message),
+            "log": outcome.log,
+        }));
+        if c.json {
+            continue;
+        }
+        match failure {
+            None => println!("pass  {name}"),
+            Some(f) => {
+                let step = f.step.map(|s| format!("step {s}: ")).unwrap_or_default();
+                println!("FAIL  {name}\n      {step}{}", f.message.replace('\n', "\n      "));
+            }
+        }
+        if failure.is_some() || verbose {
+            outcome.log.iter().for_each(|line| println!("      | {line}"));
+        }
+    }
+    c.show(&json!(results), || println!("{} passed, {failed} failed", cases.len() - failed));
+    Ok(if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn package(c: &Context, command: PackageCommand) -> Result<()> {

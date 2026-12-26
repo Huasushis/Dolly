@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "summary": "Counts its messages. The time differs on every run, so only the state is compared",
+  "unconnected": ["tick"],
+  "steps": [
+    {"expectState": {"is": 1}},
+    {"expectState": {"is": 2}}
+  ]
+}

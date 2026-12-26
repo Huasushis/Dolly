@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "Jobs that were not finished are started again",
+  "steps": [
+    {"send": {"in": "slow", "data": {"ms": 400}}},
+    {"expectState": {"at": "/accepted", "is": 1}},
+    {"restart": {"kill": true}},
+    {"expect": {"out": "done", "data": {"ms": 400}}},
+    {"expectNothing": {"out": "done"}}
+  ]
+}

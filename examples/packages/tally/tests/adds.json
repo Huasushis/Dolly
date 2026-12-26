@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "Adds with its own factor",
+  "set": {"factor": 2},
+  "steps": [
+    {"send": {"in": "x", "data": {"v": 5}}},
+    {"send": {"in": "x", "data": {"v": 6}}},
+    {"expect": {"out": "sum", "data": {"sum": 10}}},
+    {"expect": {"out": "sum", "data": {"sum": 22}}}
+  ]
+}

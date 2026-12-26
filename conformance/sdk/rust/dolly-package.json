@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "name": "probe",
+  "release": "1.0.0",
+  "summary": "Uses every feature of an SDK",
+  "stateFormat": 1,
+  "run": {
+    "runtime": "native",
+    "entry": "probe"
+  },
+  "ports": {
+    "in": [
+      "echo",
+      "hold",
+      "release",
+      "slow",
+      "later",
+      "kinds"
+    ],
+    "out": [
+      "echoed",
+      "held",
+      "done",
+      "rung",
+      "seen",
+      "extra"
+    ]
+  },
+  "fields": {
+    "ticks": {
+      "kind": "int",
+      "min": 0,
+      "max": 9,
+      "default": 0,
+      "description": "Number of timed messages"
+    },
+    "extras": {
+      "kind": "int",
+      "min": 0,
+      "max": 1000,
+      "default": 0,
+      "description": "Number of unrequested messages"
+    }
+  }
+}

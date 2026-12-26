@@ -1,0 +1,512 @@
+//! Runs a module package against written test cases.
+//!
+//! The module runs exactly as in an instance: as its own process, with the
+//! real storage and scheduling. Only the other end is replaced: a module named
+//! `tester`, played by this code, is connected to every port.
+//!
+//! The format of a case is documented in `docs/testing-modules.md`.
+
+use crate::engine::{self, Handle};
+use crate::logs::ModuleLog;
+use crate::process;
+use crate::supervisor::{Directive, ModuleStatus, Phase, Supervised, Supervisor};
+use crate::{HostError, Result, fail, new_id, worker};
+use dolly_config::manifest::Start;
+use dolly_config::{Installed, Library, Template};
+use dolly_graph::{Feedback, Graph, Hub, Ports};
+use dolly_store::{Commit, Limits, Store};
+use dolly_wire::start::ServiceAddress;
+use dolly_wire::{ErrorCode, Message};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, timeout_at};
+
+/// One test case, the contents of `tests/NAME.json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Case {
+    pub format: u64,
+    /// What the case shows, for people.
+    #[serde(default)]
+    pub summary: String,
+    /// Parameters, as in a template.
+    #[serde(default)]
+    pub set: BTreeMap<String, Value>,
+    /// Ports that nothing is connected to.
+    #[serde(default)]
+    pub unconnected: BTreeSet<String>,
+    /// Stand-ins for services: what each connection receives and answers.
+    #[serde(default)]
+    pub services: BTreeMap<String, Vec<ServiceExchange>>,
+    /// Limit for every single step.
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+    pub steps: Vec<Step>,
+}
+
+fn default_timeout() -> u64 {
+    5000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceExchange {
+    pub receive: String,
+    pub send: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Step {
+    /// Sends a message to an input of the module.
+    Send(Sent),
+    /// Takes the next message from an output and compares it.
+    Expect(Expected),
+    /// Waits until the module's saved state has this value.
+    ExpectState(ExpectedState),
+    /// Waits until the module has nothing left to do.
+    ExpectIdle(Empty),
+    /// Like `expectIdle`, and no message may be waiting at an output.
+    ExpectNothing(Output),
+    /// Ends the process and lets a new one continue.
+    Restart(Restart),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Sent {
+    #[serde(rename = "in")]
+    pub input: String,
+    /// `data`, `type` and `alt` of the message.
+    #[serde(flatten)]
+    pub message: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Expected {
+    #[serde(rename = "out")]
+    pub output: String,
+    #[serde(flatten)]
+    pub message: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedState {
+    /// A place inside the state, such as `/total`. Everything if absent.
+    #[serde(default)]
+    pub at: String,
+    pub is: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    #[serde(rename = "out")]
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restart {
+    /// Kill the process at once instead of asking it to stop.
+    #[serde(default)]
+    pub kill: bool,
+}
+
+/// Why a case failed.
+#[derive(Debug, Clone)]
+pub struct Failure {
+    /// Counted from 1. `None` if no particular step is to blame.
+    pub step: Option<usize>,
+    pub message: String,
+    /// What the module wrote to its diagnostic output.
+    pub log: Vec<String>,
+}
+
+pub struct Outcome {
+    pub failure: Option<Failure>,
+    pub log: Vec<String>,
+}
+
+const MODULE: &str = "module";
+const TESTER: &str = "tester";
+
+struct Tester {
+    engine: Handle,
+    module: Supervised,
+    generation: u64,
+    version: u64,
+    /// Failures caused by the case itself.
+    kills: usize,
+}
+
+/// Runs one case with a fresh, temporary instance.
+pub async fn run(package: &Installed, case: &Case, echo: bool) -> Result<Outcome> {
+    if case.format != 1 {
+        return fail(format!("format {} is not supported, expected 1", case.format));
+    }
+    let library = Library::in_place(&[&package.directory])?;
+    let template: Template = serde_json::from_value(json!({
+        "format": 1, "label": "test",
+        "modules": {MODULE: {"package": package.manifest.name, "label": MODULE, "set": case.set}},
+    }))
+    .expect("has the right form");
+    let plan = template.compile(&library, 1, &BTreeMap::new())?;
+    let graph = connect(&package.manifest.ports, &case.unconnected)?;
+    let connected = worker::connected(&graph, MODULE);
+
+    let directory = tempfile::Builder::new()
+        .prefix("dolly-test-")
+        .tempdir()
+        .map_err(|e| HostError(format!("cannot create a temporary directory: {e}")))?;
+    let place = |name: &str| -> Result<_> {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).map_err(|e| HostError(format!("{}: {e}", path.display())))?;
+        Ok(path)
+    };
+    let (data, cache, logs) = (place("data")?, place("cache")?, place("logs")?);
+    let mid = new_id("m");
+    let identities = BTreeMap::from([(MODULE.into(), mid.clone()), (TESTER.into(), new_id("m"))]);
+    let database = directory.path().join("local.db");
+    let store = Store::create(&database, &graph, &Limits::default(), &identities, &Value::Null)?;
+    let (engine, finished) = engine::start(store, None)?;
+
+    let mut services = BTreeMap::new();
+    let mut stand_ins = Vec::new();
+    for (role, need) in &package.manifest.services {
+        match case.services.get(role) {
+            Some(exchanges) => {
+                let (address, task) = stand_in(&need.protocol, exchanges.clone()).await?;
+                services.insert(role.clone(), address);
+                stand_ins.push(task);
+            }
+            None if need.required => {
+                return fail(format!("the case has no stand-in for the required service {role:?}"));
+            }
+            None => {}
+        }
+    }
+    if let Some(role) = case.services.keys().find(|r| !services.contains_key(*r)) {
+        return fail(format!("the package has no service role {role:?}"));
+    }
+
+    let on_demand = package.manifest.run.start == Start::OnDemand;
+    let status = Arc::new(Mutex::new(ModuleStatus {
+        phase: if on_demand { Phase::Asleep } else { Phase::Starting },
+        generation: 0,
+        pid: None,
+        failures: 0,
+        last_error: None,
+    }));
+    let log = Arc::new(ModuleLog::new(&logs, MODULE, echo));
+    let (directives, inbox) = mpsc::unbounded_channel();
+    let (stop, stopped) = watch::channel(false);
+    let supervisor = Supervisor {
+        engine: engine.clone(),
+        name: MODULE.into(),
+        mid,
+        package: package.clone(),
+        module: plan.modules[MODULE].clone(),
+        cfg: 1,
+        run: new_id("e"),
+        services,
+        connected,
+        data,
+        cache,
+        log: log.clone(),
+        status: status.clone(),
+        directives: inbox,
+        stop: stopped,
+    };
+    let supervising = tokio::spawn(supervisor.run());
+    let generation = engine.call(|e| e.start_generation(TESTER)).await??;
+    let seat = engine.seat(MODULE).clone();
+    let module = Supervised { status, directives, log: log.clone(), on_demand, seat };
+    let mut tester = Tester { engine: engine.clone(), module, generation, version: 0, kills: 0 };
+
+    let mut failure = None;
+    for (i, step) in case.steps.iter().enumerate() {
+        let deadline = Instant::now() + Duration::from_millis(case.timeout_ms);
+        if let Err(message) = tester.perform(step, deadline).await {
+            failure = Some((Some(i + 1), message));
+            break;
+        }
+    }
+    let _ = stop.send(true);
+    let _ = supervising.await;
+    let left = process::end_orphans().await;
+    engine.stop();
+    let _ = finished.await;
+    stand_ins.iter().for_each(tokio::task::JoinHandle::abort);
+
+    let end = tester.status();
+    if failure.is_none() && end.failures > tester.kills {
+        let reason = end.last_error.unwrap_or_else(|| "see the log".into());
+        failure = Some((None, format!("every step passed, but the process failed once: {reason}")));
+    }
+    if failure.is_none() && !left.is_empty() {
+        failure = Some((None, format!("processes {left:?} started by the module did not end")));
+    }
+    let log = log.recent(100);
+    let failure = failure.map(|(step, message)| Failure { step, message, log: log.clone() });
+    Ok(Outcome { failure, log })
+}
+
+/// Joins every port of the module with a port of the same name of the tester.
+fn connect(ports: &Ports, unconnected: &BTreeSet<String>) -> Result<Graph> {
+    let known = |p: &&String| ports.inputs.contains(p) || ports.outputs.contains(p);
+    if let Some(port) = unconnected.iter().find(|p| !known(p)) {
+        return fail(format!("the module has no port {port:?}"));
+    }
+    let mut hubs = BTreeMap::new();
+    let used = |list: &[String]| -> Vec<String> {
+        list.iter().filter(|p| !unconnected.contains(*p)).cloned().collect()
+    };
+    let (inputs, outputs) = (used(&ports.inputs), used(&ports.outputs));
+    for (kind, list, from, to) in
+        [("in", &inputs, TESTER, MODULE), ("out", &outputs, MODULE, TESTER)]
+    {
+        for (i, port) in list.iter().enumerate() {
+            let hub = Hub {
+                from: vec![format!("{from}.{port}")],
+                to: vec![format!("{to}.{port}")],
+                capacity: 16,
+            };
+            hubs.insert(format!("{kind}{i}"), hub);
+        }
+    }
+    let both = !inputs.is_empty() && !outputs.is_empty();
+    let members = vec![MODULE.to_string(), TESTER.to_string()];
+    Ok(Graph {
+        rev: 1,
+        ports: BTreeMap::from([
+            (MODULE.into(), ports.clone()),
+            (TESTER.into(), Ports { inputs: ports.outputs.clone(), outputs: ports.inputs.clone() }),
+        ]),
+        hubs,
+        feedback: if both { vec![Feedback { members, budget: 1_000_000 }] } else { Vec::new() },
+    })
+}
+
+/// Listens on this machine and follows the script on every connection.
+async fn stand_in(
+    protocol: &str,
+    exchanges: Vec<ServiceExchange>,
+) -> Result<(ServiceAddress, tokio::task::JoinHandle<()>)> {
+    let cannot = |e: std::io::Error| HostError(format!("cannot start a stand-in service: {e}"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(cannot)?;
+    let address = ServiceAddress {
+        host: Some("127.0.0.1".into()),
+        port: Some(listener.local_addr().map_err(cannot)?.port()),
+        path: None,
+        protocol: protocol.to_string(),
+        timeout_ms: 2000,
+    };
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let exchanges = exchanges.clone();
+            tokio::spawn(async move {
+                for exchange in exchanges {
+                    let mut received = vec![0; exchange.receive.len()];
+                    if stream.read_exact(&mut received).await.is_err()
+                        || received != exchange.receive.as_bytes()
+                        || stream.write_all(exchange.send.as_bytes()).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok((address, task))
+}
+
+fn message(fields: &serde_json::Map<String, Value>) -> std::result::Result<Message, String> {
+    Message::from_value(Value::Object(fields.clone())).map_err(|e| e.to_string())
+}
+
+/// Data, the format of every entry, and descriptions.
+fn complete(message: &Message) -> Value {
+    let all = message.formats().into_iter().map(String::from).chain(["text".into()]).collect();
+    let mut fields = message.view(&all).to_fields();
+    fields.remove("missing");
+    Value::Object(fields)
+}
+
+impl Tester {
+    fn status(&self) -> ModuleStatus {
+        self.module.status.lock().expect("no panic while held").clone()
+    }
+
+    /// Waits until `look` returns a value. Fails when the module cannot
+    /// continue, or at the deadline with the text of `waiting`.
+    async fn until<T>(
+        &self,
+        deadline: Instant,
+        waiting: impl Fn() -> String,
+        mut look: impl FnMut() -> Option<T>,
+    ) -> std::result::Result<T, String> {
+        let mut views = [TESTER, MODULE].map(|m| self.engine.seat(m).view.subscribe());
+        loop {
+            let progress = self.engine.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            views.iter_mut().for_each(|v| drop(v.borrow_and_update()));
+            if let Some(found) = look() {
+                return Ok(found);
+            }
+            let status = self.status();
+            if status.phase == Phase::Quarantined {
+                let reason = status.last_error.unwrap_or_default();
+                return Err(format!("the module failed repeatedly: {reason}"));
+            }
+            let [tester, module] = &mut views;
+            let change = async {
+                tokio::select! {
+                    _ = tester.changed() => {}
+                    _ = module.changed() => {}
+                    () = progress => {}
+                }
+            };
+            if timeout_at(deadline, change).await.is_err() {
+                return Err(waiting());
+            }
+        }
+    }
+
+    async fn commit(
+        &mut self,
+        deadline: Instant,
+        take: Option<String>,
+        send: Option<(String, Message)>,
+    ) -> std::result::Result<(), String> {
+        loop {
+            let commit = Commit {
+                generation: self.generation,
+                version: self.version + 1,
+                state: Value::Null,
+                take: take.clone(),
+                send: send.clone(),
+            };
+            match self.engine.commit(TESTER, commit).await {
+                Ok(_) => {
+                    self.version += 1;
+                    return Ok(());
+                }
+                Err(r) if r.code == ErrorCode::WouldBlock => {
+                    let port = &send.as_ref().expect("only sending can block").0;
+                    let seat = self.engine.seat(TESTER);
+                    let look = || seat.view.borrow().writable.contains(port).then_some(());
+                    let full =
+                        || format!("input {port:?} is full, the module does not take messages");
+                    self.until(deadline, full, look).await?;
+                }
+                Err(r) => return Err(r.to_string()),
+            }
+        }
+    }
+
+    async fn perform(&mut self, step: &Step, deadline: Instant) -> std::result::Result<(), String> {
+        match step {
+            Step::Send(s) => {
+                let port = (s.input.clone(), message(&s.message)?);
+                self.commit(deadline, None, Some(port)).await
+            }
+            Step::Expect(e) => {
+                let expected = complete(&message(&e.message)?);
+                let seat = self.engine.seat(TESTER).clone();
+                let look = || seat.view.borrow().heads.get(&e.output).cloned();
+                let none = || format!("no message arrived from {:?}", e.output);
+                let head = self.until(deadline, none, look).await?;
+                self.commit(deadline, Some(head.token.clone()), None).await?;
+                let actual = complete(&head.message);
+                if actual == expected {
+                    return Ok(());
+                }
+                Err(format!("expected {expected}\n     but got {actual}"))
+            }
+            Step::ExpectState(e) => {
+                let seat = self.engine.seat(MODULE).clone();
+                let state = || -> Value {
+                    serde_json::from_str(&seat.view.borrow().state).expect("stored by the host")
+                };
+                let part = |s: &Value| s.pointer(&e.at).cloned().unwrap_or_default();
+                let other = || format!("expected state {}\n     but got {}", e.is, part(&state()));
+                self.until(deadline, other, || (part(&state()) == e.is).then_some(())).await
+            }
+            Step::ExpectIdle(_) => self.idle(deadline).await,
+            Step::ExpectNothing(o) => {
+                self.idle(deadline).await?;
+                match self.engine.seat(TESTER).view.borrow().heads.get(&o.output) {
+                    None => Ok(()),
+                    Some(head) => Err(format!("unexpected message {}", complete(&head.message))),
+                }
+            }
+            Step::Restart(r) => {
+                let ready = || self.status().phase == Phase::Ready;
+                let none = || "the module is not running".to_string();
+                self.until(deadline, none, || ready().then_some(())).await?;
+                let before = self.status();
+                if r.kill {
+                    self.kills += 1;
+                    let pid = before.pid.and_then(|p| rustix::process::Pid::from_raw(p as i32));
+                    if let Some(pid) = pid {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                } else {
+                    let _ = self.module.directives.send(Directive::Restart);
+                }
+                let again = || {
+                    let s = self.status();
+                    let running = s.phase == Phase::Ready && s.generation > before.generation;
+                    (running || s.phase == Phase::Asleep).then_some(())
+                };
+                self.until(deadline, || "no new process became ready".into(), again).await
+            }
+        }
+    }
+
+    async fn idle(&self, deadline: Instant) -> std::result::Result<(), String> {
+        let busy = || "the module still has work or a pending timer".to_string();
+        loop {
+            let quiet = || self.module.is_quiet().then(|| self.module.seat.view.borrow().clock);
+            let clock = self.until(deadline, busy, quiet).await?;
+            let engine = self.engine.call(|e| e.is_quiet()).await.unwrap_or(false);
+            if engine && quiet() == Some(clock) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(busy());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// Reads all cases of a package, sorted by name.
+pub fn cases(package: &Path) -> Result<Vec<(String, Case)>> {
+    let directory = package.join("tests");
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|e| HostError(format!("{}: {e}", directory.display())))?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            found.push((name, dolly_config::read(&path)?));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}

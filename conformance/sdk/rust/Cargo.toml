@@ -1,0 +1,18 @@
+[package]
+name = "sdk-probe"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "probe"
+path = "src/main.rs"
+
+[dependencies]
+dolly-module.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

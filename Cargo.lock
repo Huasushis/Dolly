@@ -233,6 +233,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dolly-module"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dolly-schedule"
 version = "0.1.0"
 
@@ -478,6 +486,14 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "sdk-probe"
+version = "0.0.0"
+dependencies = [
+ "dolly-module",
+ "serde",
 ]
 
 [[package]]

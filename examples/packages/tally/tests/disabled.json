@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "Consumes without counting, and works without a connected output",
+  "set": {"enabled": false},
+  "unconnected": ["sum"],
+  "steps": [
+    {"send": {"in": "x", "data": {"v": 5}}},
+    {"expectIdle": {}},
+    {"expectState": {"is": null}}
+  ]
+}

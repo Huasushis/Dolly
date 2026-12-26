@@ -1,4 +1,5 @@
 """Shared helpers for the comparison scripts."""
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +25,15 @@ def run_example(crate, example, lines, *arguments):
         input="\n".join(lines) + "\n", text=True, encoding="utf-8",
         stdout=subprocess.PIPE, cwd=ROOT, check=True)
     return done.stdout.split("\n")[:-1]
+
+
+def build_binary(crate, name):
+    """Builds a program and returns its path."""
+    built = subprocess.run(
+        [cargo(), "build", "--quiet", "--message-format=json", "-p", crate, "--bin", name],
+        stdout=subprocess.PIPE, text=True, cwd=ROOT, check=True)
+    messages = [json.loads(line) for line in built.stdout.splitlines()]
+    return Path(next(m["executable"] for m in messages if m.get("executable")))
 
 
 def random_graph(rng):

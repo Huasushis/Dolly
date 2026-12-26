@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "summary": "Readable entries, descriptions and gaps arrive separately",
+  "steps": [
+    {"send": {"in": "kinds", "data": {"t": "text", "j": [1], "p": "AAEC"}, "type": {"p": "image/png"}, "alt": {"p": "three bytes", "t": "note"}}},
+    {"expect": {"out": "seen", "data": {"data": {"t": "text", "j": [1]}, "type": {"t": "text", "j": "json"}, "alt": {"p": "three bytes", "t": "note"}, "missing": ["p"]}}},
+    {"send": {"in": "kinds", "data": {"send": "typed"}}},
+    {"expect": {"out": "seen", "data": {"x": "AAEC"}, "type": {"x": "image/png"}, "alt": {"x": "three bytes"}}}
+  ]
+}

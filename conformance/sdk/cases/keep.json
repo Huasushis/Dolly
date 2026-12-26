@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "summary": "A kept message stays first until something else changes",
+  "steps": [
+    {"send": {"in": "hold", "data": {"v": 1}}},
+    {"send": {"in": "hold", "data": {"v": 2}}},
+    {"expectNothing": {"out": "held"}},
+    {"send": {"in": "release", "data": {"v": 0}}},
+    {"expect": {"out": "held", "data": {"v": 1}}},
+    {"expectNothing": {"out": "held"}},
+    {"send": {"in": "release", "data": {"v": 0}}},
+    {"expect": {"out": "held", "data": {"v": 2}}}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "summary": "The stop handler runs before an orderly end, not after a kill",
+  "steps": [
+    {"expectState": {"at": "/stops", "is": 0}},
+    {"restart": {}},
+    {"expectState": {"at": "/stops", "is": 1}},
+    {"expectState": {"at": "/starts", "is": 2}},
+    {"restart": {"kill": true}},
+    {"expectState": {"at": "/starts", "is": 3}},
+    {"expectState": {"at": "/stops", "is": 1}}
+  ]
+}

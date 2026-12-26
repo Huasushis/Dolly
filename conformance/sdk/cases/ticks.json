@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "summary": "Repeated timers and counting in the state",
+  "set": {
+    "ticks": 3
+  },
+  "steps": [
+    {"expect": {"out": "rung", "data": {"tick": 1}}},
+    {"expect": {"out": "rung", "data": {"tick": 2}}},
+    {"expect": {"out": "rung", "data": {"tick": 3}}}
+  ]
+}

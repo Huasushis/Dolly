@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "summary": "Messages for an unconnected output are dropped, the step is saved",
+  "unconnected": [
+    "echoed"
+  ],
+  "set": {
+    "extras": 0
+  },
+  "steps": [
+    {"send": {"in": "echo", "data": {"v": 1}}},
+    {"expectState": {"at": "/echoes", "is": 1}},
+    {"expectIdle": {}}
+  ]
+}

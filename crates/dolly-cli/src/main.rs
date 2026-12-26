@@ -1,6 +1,7 @@
 //! The `dolly` command.
 
 mod commands;
+mod scaffold;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;

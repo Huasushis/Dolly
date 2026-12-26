@@ -1,0 +1,11 @@
+[package]
+name = "@NAME@"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "module"
+path = "src/main.rs"
+
+[dependencies]
+dolly-module = { git = "https://github.com/Huasushis/Dolly" }

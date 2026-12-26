@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "summary": "Three jobs of 300 ms run at once while other messages are answered",
+  "timeoutMs": 800,
+  "steps": [
+    {"send": {"in": "slow", "data": {"ms": 300}}},
+    {"send": {"in": "slow", "data": {"ms": 300}}},
+    {"send": {"in": "slow", "data": {"ms": 300}}},
+    {"send": {"in": "echo", "data": {"v": 0}}},
+    {"expect": {"out": "echoed", "data": {"v": 0, "n": 1}}},
+    {"expect": {"out": "done", "data": {"ms": 300}}},
+    {"expect": {"out": "done", "data": {"ms": 300}}},
+    {"expect": {"out": "done", "data": {"ms": 300}}},
+    {"expectIdle": {}},
+    {"expectState": {"at": "/jobs", "is": {}}}
+  ]
+}

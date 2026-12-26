@@ -1,0 +1,88 @@
+// Uses every feature of the Node.js SDK. See ../README.md.
+import { setTimeout as sleep } from "node:timers/promises";
+import { Module } from "./dolly-module.mjs";
+
+const json = ["text", "json"];
+const module = new Module({
+  inputs: { echo: json, hold: json, release: json, slow: json, later: json, kinds: json },
+  outputs: {
+    echoed: json, held: json, done: json, rung: json, seen: [...json, "image/png"], extra: json,
+  },
+});
+
+module.onStart((step) => {
+  step.state ??= {
+    starts: 0, stops: 0, echoes: 0, extras: 0, ticks: 0,
+    released: 0, accepted: 0, jobs: {}, finished: [],
+  };
+  step.state.starts++;
+  for (const [ref, ms] of Object.entries(step.state.jobs)) work(ref, ms);
+});
+
+module.onStop((step) => {
+  step.state.stops++;
+});
+
+module.onMessage("echo", { sends: "echoed" }, (step) => {
+  console.log("a line that must not damage the protocol");
+  process.stdout.write("neither must this\n");
+  step.state.echoes++;
+  step.send("echoed", { v: step.message.data.v, n: step.state.echoes });
+});
+
+module.onMessage("hold", { sends: "held" }, (step) => {
+  if (step.state.released === 0) return step.keep();
+  step.state.released--;
+  step.send("held", step.message.data);
+});
+
+module.onMessage("release", (step) => {
+  step.state.released++;
+});
+
+function work(ref, ms) {
+  module.inBackground(() => sleep(ms), (step, { error }) => {
+    if (error) throw error;
+    step.state.finished.push(step.state.jobs[ref]);
+    delete step.state.jobs[ref];
+  });
+}
+
+module.onMessage("slow", (step) => {
+  const { ref, data } = step.message;
+  step.state.accepted++;
+  step.state.jobs[ref] = data.ms;
+  work(ref, data.ms);
+});
+
+module.onWritable("done", (step) => {
+  if (step.state.finished.length > 0) step.send("done", { ms: step.state.finished.shift() });
+});
+
+module.onMessage("later", (step) => {
+  const { ms } = step.message.data;
+  module.callLater(ms / 1000, (step) => step.send("rung", { ms }));
+});
+
+if (module.values.ticks > 0) {
+  module.every(0.05, (step) => {
+    if (step.state.ticks < module.values.ticks) step.send("rung", { tick: ++step.state.ticks });
+  });
+}
+
+module.onMessage("kinds", { sends: "seen" }, (step) => {
+  const { data, type, alt, missing } = step.message;
+  if (data.send === "typed") {
+    step.send("seen", { x: "AAEC" }, { type: { x: "image/png" }, alt: { x: "three bytes" } });
+  } else {
+    step.send("seen", { data, type, alt, missing });
+  }
+});
+
+module.onWritable("extra", (step) => {
+  if (step.state.extras < module.values.extras) {
+    step.send("extra", { number: ++step.state.extras });
+  }
+});
+
+await module.run();

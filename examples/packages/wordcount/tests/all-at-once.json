@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "summary": "Four texts take as long as one. Starts only when a text arrives",
+  "set": {"delayMs": 300, "parallel": 4},
+  "timeoutMs": 900,
+  "steps": [
+    {"expectIdle": {}},
+    {"send": {"in": "text", "data": {"a": "one"}}},
+    {"send": {"in": "text", "data": {"a": "one two"}}},
+    {"send": {"in": "text", "data": {"a": "one", "b": "two three"}}},
+    {"send": {"in": "text", "data": {"a": "one two three four"}}},
+    {"expectState": {"at": "/jobs", "is": {}}},
+    {"expectIdle": {}}
+  ]
+}

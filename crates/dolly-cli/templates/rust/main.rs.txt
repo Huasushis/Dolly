@@ -1,0 +1,18 @@
+use dolly_module::{Module, Result, json};
+
+fn main() -> Result<()> {
+    // Every port from dolly-package.json, with the formats read or sent there.
+    let mut module = Module::new(&[("x", &["json"])], &[("y", &["json"])])?;
+    let factor = module.config().values["factor"].as_i64().unwrap_or(1);
+
+    module.on_message("x", Some("y"), move |step| {
+        // Saved together when this returns `Ok`: the state, the removal of
+        // the message, and the message sent.
+        let count = step.state.as_u64().unwrap_or(0) + 1;
+        step.state = count.into();
+        let value = step.message().data["value"].as_i64().ok_or("\"value\" is not an integer")?;
+        step.send("y", json!({"value": value * factor, "number": count}))
+    });
+
+    module.run()
+}

@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "Messages are answered in order, and output to the console does no harm",
+  "steps": [
+    {"send": {"in": "echo", "data": {"v": 1}}},
+    {"send": {"in": "echo", "data": {"v": "ü✓"}}},
+    {"expect": {"out": "echoed", "data": {"v": 1, "n": 1}}},
+    {"expect": {"out": "echoed", "data": {"v": "ü✓", "n": 2}}},
+    {"expectNothing": {"out": "echoed"}}
+  ]
+}

@@ -22,6 +22,7 @@ mod logs;
 pub mod process;
 pub mod session;
 pub mod supervisor;
+pub mod testing;
 pub mod worker;
 
 use std::fmt;

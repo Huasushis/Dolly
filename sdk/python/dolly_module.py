@@ -517,9 +517,14 @@ class Module:
                 after = min(after, 86_400_000)
             self.connection.request("wake", {"afterMs": after})
             self._alarm_at = wanted
-        self._wait_for_change(clock, limit, lambda: self._stopping or bool(self._soon))
+        self._wait_for_change(clock, limit, self._has_news)
         if wanted is not None and time.monotonic() >= wanted:
             self._alarm_at = None
+
+    def _has_news(self) -> bool:
+        """Whether another thread left something to do."""
+        first = min((t[0] for t in self._timers), default=self._alarm_at)
+        return self._stopping or bool(self._soon) or first != self._alarm_at
 
     def _wait_for_change(
         self, clock: int, limit: float | None, local: Callable[[], bool]

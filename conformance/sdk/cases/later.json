@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "summary": "Timers ring in the order of their times",
+  "steps": [
+    {"send": {"in": "later", "data": {"ms": 250}}},
+    {"send": {"in": "later", "data": {"ms": 60}}},
+    {"expect": {"out": "rung", "data": {"ms": 60}}},
+    {"expect": {"out": "rung", "data": {"ms": 250}}},
+    {"expectIdle": {}}
+  ]
+}
