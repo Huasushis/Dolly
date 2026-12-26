@@ -60,3 +60,11 @@ def random_graph(rng):
     if rng.random() < .1:
         g["feedback"].append({"members": rng.sample(names, 1), "budget": 1})
     return g
+
+
+def report_failure(name, output):
+    """Shows the end of the output on the summary page of GitHub Actions, which
+    can be read without signing in."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        text = output[-3000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+        print(f"::error title={name}::{text}", flush=True)

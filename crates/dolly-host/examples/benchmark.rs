@@ -253,21 +253,25 @@ fn run(pairs: usize, bytes: usize, pattern: Pattern, seconds: f64, seed: u64) ->
     let message = Message::from_value(json!({"data": {"k": text}})).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     reset_peak_memory();
-    let before = usage();
-    let started = Instant::now();
-    let (counters, drained) = runtime.block_on(async {
+    let (counters, drained, before, started) = runtime.block_on(async {
+        // Starting a module is flushed by itself. Do not measure that.
+        let mut modules = Vec::new();
+        for i in 0..pairs {
+            let receiver = Module::new(&engine, format!("R{i}")).await;
+            modules.push((Module::new(&engine, format!("S{i}")).await, receiver));
+        }
+        let earlier = engine.call(|e| e.counters().clone()).await.unwrap();
+        let before = usage();
+        let started = Instant::now();
         let mut receivers = JoinSet::new();
         let pause = match pattern {
             Pattern::SlowReceiver(_) => Duration::from_millis(5),
             _ => Duration::ZERO,
         };
-        for i in 0..pairs {
-            receivers.spawn(receiver(Module::new(&engine, format!("R{i}")).await, pause));
-        }
         let until = Instant::now() + Duration::from_secs_f64(seconds);
         let mut senders = JoinSet::new();
-        for i in 0..pairs {
-            let module = Module::new(&engine, format!("S{i}")).await;
+        for (i, (module, other)) in modules.into_iter().enumerate() {
+            receivers.spawn(receiver(other, pause));
             let message = message.clone();
             senders.spawn(async move {
                 (i, sender(module, pattern, pairs, message, until, seed * 1000 + i as u64).await)
@@ -290,7 +294,10 @@ fn run(pairs: usize, bytes: usize, pattern: Pattern, seconds: f64, seed: u64) ->
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let drained = started.elapsed().saturating_sub(sending);
-        (engine.call(|e| e.counters().clone()).await.unwrap(), drained)
+        let mut counters = engine.call(|e| e.counters().clone()).await.unwrap();
+        counters.flushes -= earlier.flushes;
+        counters.flushing_micros -= earlier.flushing_micros;
+        (counters, drained, before, started)
     });
     let elapsed = started.elapsed().as_secs_f64();
     let after = usage();

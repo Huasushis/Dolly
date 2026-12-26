@@ -18,7 +18,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
+
+from common import build_binary, report_failure
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "localhost/dolly"
@@ -109,15 +112,15 @@ def container_to_host(engine):
         with tempfile.TemporaryDirectory() as directory:
             os.chmod(directory, 0o755)
             deployment(directory, "gateway.json", port)
-            script = ("dolly package install /examples/packages/meter /examples/packages/tally"
+            script = ("{ dolly package install /examples/packages/meter /examples/packages/tally"
                       " && dolly init /data/i /examples/templates/two-meters.json"
-                      " && dolly run /data/i --deploy /deploy/deploy.json --until-idle --quiet"
-                      " && dolly --json inspect /data/i | tr -d '\\n'")
+                      " && dolly run /data/i --deploy /deploy/deploy.json --until-idle --quiet;"
+                      " } >&2 && dolly --json inspect /data/i")
             done = engine.run(
                 "run", "--rm", "--add-host", "host.docker.internal:host-gateway",
                 "-v", f"{ROOT}/examples:/examples:ro", "-v", f"{directory}:/deploy:ro",
                 "--entrypoint", "sh", IMAGE, "-c", script)
-        summary = json.loads(done.stdout[done.stdout.index("{"):])
+        summary = json.loads(done.stdout)
         found = numbers([m["state"] for _, m in sorted(summary["modules"].items())])
         assert found == [2, 3, 15, 25], found
         print(f"ok  service on the host, used from a container: {found}")
@@ -149,7 +152,6 @@ def wait_for_service(host, port):
 
 
 def run_on_host(name, port):
-    from common import build_binary
     dolly = build_binary("dolly-cli", "dolly")
     with tempfile.TemporaryDirectory(prefix="dolly-check-") as directory:
         def call(*arguments):
@@ -178,4 +180,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        report_failure("containers", traceback.format_exc())
+        raise

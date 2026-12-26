@@ -16,6 +16,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from common import report_failure
+
 ROOT = Path(__file__).resolve().parent.parent
 
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -62,6 +64,7 @@ def run(name, command):
     print(f"{result} {name} ({time.monotonic() - started:.1f} s)", flush=True)
     if done.returncode:
         print(done.stdout)
+        report_failure(name, done.stdout)
     return done.returncode == 0
 
 
