@@ -316,14 +316,16 @@ fn an_instance_is_free_as_soon_as_it_is_closed() {
     let site = Site::new(&[]);
     let root = site.init("a", two_meters());
     let opened = Instance::open(&root).unwrap();
-    let copies: Vec<_> = std::fs::read_dir("/proc/self/fd")
+    // All numbers first: a copy made meanwhile would appear in the list, too.
+    let numbers: Vec<i32> = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
         .filter(|f| std::fs::read_link(f.path()).is_ok_and(|to| to == root))
         .map(|f| f.file_name().into_string().unwrap().parse().unwrap())
-        // SAFETY: the descriptor belongs to `opened`, which is still alive.
-        .map(|n| unsafe { std::os::fd::BorrowedFd::borrow_raw(n) }.try_clone_to_owned().unwrap())
         .collect();
+    // SAFETY: the descriptors belong to `opened`, which is still alive.
+    let copy = |n: &i32| unsafe { std::os::fd::BorrowedFd::borrow_raw(*n) }.try_clone_to_owned();
+    let copies: Vec<_> = numbers.iter().map(|n| copy(n).unwrap()).collect();
     assert_eq!(copies.len(), 1);
     assert!(Instance::open(&root).unwrap_err().to_string().contains("in use"));
     drop(opened);
