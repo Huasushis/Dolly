@@ -80,9 +80,14 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
                 c.show(&result, || println!("configuration is now at version {}", result["cfg"]));
             }
         }
-        Command::Manager => {
-            let ready = || eprintln!("dolly: manager ready in {}", c.home.display());
-            runtime()?.block_on(dolly_manager::run(&c.home, interrupted(), ready))?;
+        Command::Manager { confinement } => {
+            let home = c.home.display();
+            let ready = |how: &str| {
+                eprintln!("dolly: manager ready in {home}, starts instances {how}");
+            };
+            let unconfined = confinement.unconfined;
+            let manager = dolly_manager::run(&c.home, unconfined, interrupted(), ready);
+            runtime()?.block_on(manager)?;
         }
         Command::Instance(command) => managed::execute(&c, command)?,
         Command::Adopt { root } => {
@@ -338,6 +343,7 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
         echo_logs: !arguments.quiet,
         epoch: arguments.epoch,
         unconfined: arguments.confinement.unconfined,
+        delegated: arguments.delegated,
         observer: None,
     };
     let report = runtime.block_on(async {

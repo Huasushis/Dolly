@@ -174,8 +174,10 @@ dolly adopt <ROOT>
 Run the manager in the foreground. Ending it does not end any instance.
 
 ```text
-dolly manager
+dolly manager [OPTIONS]
 ```
+
+- `--unconfined`: Run the modules with all your rights instead of confining them. Only for packages you trust like your own programs. Environment variable: `DOLLY_UNCONFINED`.
 
 ## `dolly instance create`
 

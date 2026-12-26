@@ -63,7 +63,7 @@ impl From<engine::Stopped> for HostError {
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
-pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T> {
+pub fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(HostError(message.into()))
 }
 

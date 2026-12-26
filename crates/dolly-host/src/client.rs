@@ -5,7 +5,7 @@ use crate::{HostError, Result, fail};
 use dolly_wire::frame::{self, Decoder};
 use rustix::fs::{Mode, OFlags};
 use serde_json::{Value, json};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -29,6 +29,25 @@ pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
     let _ = std::fs::remove_file(path);
     let (_directory, short) = short_path(path)?;
     UnixListener::bind(short)
+}
+
+/// The socket that systemd opened for this process, if it was started because
+/// somebody connected to it. See `sd_listen_fds(3)`.
+pub fn inherited_listener() -> std::io::Result<Option<UnixListener>> {
+    const FIRST: i32 = 3;
+    let is = |name: &str, value: u32| {
+        std::env::var(name).is_ok_and(|v| v.parse::<u32>().is_ok_and(|v| v == value))
+    };
+    if !is("LISTEN_PID", std::process::id()) || !is("LISTEN_FDS", 1) {
+        return Ok(None);
+    }
+    // SAFETY: by the protocol above this descriptor belongs to this process and
+    // nothing in it uses it.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(FIRST) };
+    rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC)?;
+    let listener = std::os::unix::net::UnixListener::from(descriptor);
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener).map(Some)
 }
 
 /// Whether the other end runs as the same user.

@@ -43,17 +43,12 @@ fn words(path: &Path) -> BTreeSet<String> {
 }
 
 impl Groups {
-    /// Takes over the group this process is in, if systemd says that it was
-    /// handed over. Groups made by somebody else are never touched.
+    /// Takes over the group this process is in. Only for a process that was
+    /// told that it may: groups made by somebody else are not to be touched.
     pub fn take() -> Result<Option<Groups>> {
         let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let Some(own) = own.lines().find_map(|l| l.strip_prefix("0::/")) else { return Ok(None) };
         let root = Path::new("/sys/fs/cgroup").join(own);
-        let mut mark = [0u8; 8];
-        match rustix::fs::getxattr(&root, "user.delegate", &mut mark[..]) {
-            Ok(1) if mark[0] == b'1' => {}
-            _ => return Ok(None),
-        }
         // A group with subgroups must not contain processes itself.
         let worker = root.join("worker");
         note(&worker, fs::create_dir(&worker))?;

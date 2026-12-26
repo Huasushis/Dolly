@@ -139,12 +139,13 @@ it could no longer change anything.
 The manager stores what each instance should be doing. Every second, and after
 each command, it compares this with what it sees, and acts on the difference.
 
-What it sees is one of four things:
+What it sees is one of five things:
 
 | | Condition |
 |---|---|
-| stopped | Nobody holds the lock of the directory |
-| starting | The manager started a worker that is not ready |
+| stopped | Nobody holds the lock of the directory, and systemd, if used, has no process of the instance left |
+| starting | The manager started a worker that does not answer yet |
+| ending | The worker stopped answering less than a minute ago, and some of its processes exist |
 | running | A worker answers with the expected identity |
 | unresolved | Anything else |
 
@@ -158,6 +159,11 @@ started it. The manager stores the epoch before it creates the process. The
 worker locks the directory and then asks the manager whether this epoch is still
 wanted, before it reads any data. If the manager has made a different decision in
 the meantime, the worker ends without having done anything.
+
+Where systemd is available, each worker is a service with a control group, the
+kernel's name for a set of processes that none of them can leave. The worker makes a
+group in it for each module. Only the manager decides about starting again, systemd
+does not.
 
 Commands carry an identifier. Its result is stored, by the worker in the same
 transaction as the change. If the manager does not learn the result, it asks the

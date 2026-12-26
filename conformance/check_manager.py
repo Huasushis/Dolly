@@ -1,5 +1,8 @@
 """Runs the manager with real instances and ends its processes at bad moments.
 
+Everything is done twice: with workers that are services of systemd, and with
+workers that are children of the manager.
+
 Only processes started here are ever killed: the manager by its handle, workers
 and modules by the process numbers they report themselves over their sockets.
 """
@@ -24,9 +27,12 @@ ENDLESS["defaults"]["meter"] = {"count": 0}
 class Managed(Site):
     """A site with a running manager."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, start_with):
         super().__init__(directory)
         self.manager = None
+        self.home.mkdir(exist_ok=True)
+        settings = {"format": 1, "startWith": start_with}
+        (self.home / "manager.json").write_text(json.dumps(settings))
 
     def start_manager(self):
         command = [str(DOLLY), "--home", str(self.home), "manager"]
@@ -258,22 +264,102 @@ def foreground(site):
     return "foreground runs are seen, unclear ones are left alone"
 
 
-def run(part):
+def systemctl(*arguments):
+    done = subprocess.run(["systemctl", "--user", *arguments], capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def in_service(site):
+    """What systemd contributes: the worker's group of processes, and a manager
+    that starts when somebody needs it."""
+    created = site.create("one", ENDLESS)["result"]
+    unit = f"dolly-{created['iid']}.service"
+    site.ask("start", "one")
+    group = Path("/sys/fs/cgroup" + systemctl("show", "--value", "-p", "ControlGroup", unit))
+    assert group.name == unit and group.parent.name == "dolly.slice", group
+    root = Path(created["root"])
+    members = {name: set(map(int, (group / name / "cgroup.procs").read_text().split()))
+               for name in ("worker", "module-L", "module-R", "module-U", "module-V")}
+    assert members.pop("worker") == {site.observed("one")["pid"]}
+    assert set().union(*members.values()) == set(module_processes(root)), members
+
+    # Systemd ends the instance in order, for example when the machine is shut
+    # down. The manager then brings about again what was asked for.
+    epoch = site.observed("one")["epoch"]
+    systemctl("stop", unit)
+    assert "stopped\n" in (root / "state/logs/worker.log").read_text()
+    site.until("one", lambda s: s["observed"].get("ready") and s["observed"]["epoch"] != epoch)
+    site.ask("stop", "one")
+    assert not group.exists()
+
+    # Limits are kept by the kernel, as far as the system lets users set them.
+    # Two processes more than the limit, because bubblewrap needs them.
+    deployment = {"format": 1, "limits": {"L": {"processes": 5, "memoryMb": 200}}}
+    (site.root / "limits.json").write_text(json.dumps(deployment))
+    site.ask("deploy", "one", site.root / "limits.json")
+    site.ask("start", "one")
+    available = (group / "cgroup.controllers").read_text().split()
+    for controller, file, value in (("pids", "pids.max", "7"),
+                                    ("memory", "memory.max", str(200 << 20))):
+        if controller in available:
+            assert (group / "module-L" / file).read_text().strip() == value
+    site.ask("stop", "one")
+    deployment["limits"]["L"] = {"cpuPercent": 50}
+    (site.root / "limits.json").write_text(json.dumps(deployment))
+    site.ask("deploy", "one", site.root / "limits.json")
+    if "cpu" in available:
+        site.ask("start", "one")
+        assert (group / "module-L/cpu.max").read_text().split() == ["50000", "100000"]
+        site.ask("stop", "one")
+    else:
+        assert "unexpectedly" in site.refused("start", "one")
+        assert "cpuPercent cannot be enforced" in (root / "state/logs/worker.log").read_text()
+    site.ask("deploy", "one")
+
+    # The manager as a service that is started by the first request.
+    site.manager.send_signal(signal.SIGTERM)
+    assert site.manager.wait(10) == 0
+    name = f"dolly-check-{os.getpid()}"
+    socket = site.home / "manager/manager.sock"
+    subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", f"--unit={name}",
+         f"--socket-property=ListenStream={socket}", "--socket-property=SocketMode=0600",
+         f"--setenv=PATH={os.environ['PATH']}",
+         DOLLY, "--home", site.home, "manager"], check=True)
+    try:
+        assert systemctl("is-active", f"{name}.service") == "inactive"
+        assert site.ask("start", "one")["state"] == "applied"
+        systemctl("stop", f"{name}.service")
+        assert site.observed("one")["ready"], "a new manager answers, the instance kept running"
+        site.ask("stop", "one")
+    finally:
+        systemctl("stop", f"{name}.socket", f"{name}.service")
+    site.start_manager()
+    kept = ", ".join(available) or "none"
+    return f"processes grouped, stopped in order, limited by the kernel ({kept}), manager on demand"
+
+
+def run(part, start_with):
     with tempfile.TemporaryDirectory(prefix="dolly-check-") as directory:
         started = time.monotonic()
-        site = Managed(directory)
+        site = Managed(directory, start_with)
         site.examples()
         site.start_manager()
         try:
             result = part(site)
         finally:
             site.close()
-        print(f"ok  {result} ({time.monotonic() - started:.1f} s)", flush=True)
+        print(f"ok  {start_with}: {result} ({time.monotonic() - started:.1f} s)", flush=True)
 
 
 if __name__ == "__main__":
     DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
     parts = [life, lost_manager, failing_worker, foreground]
+    runs = [(part, "processes") for part in parts]
+    if systemctl("show", "--value", "-p", "ControlGroup"):
+        runs += [(part, "systemd") for part in (*parts, in_service)]
+    else:
+        print("SKIPPED workers as services: this user has no running systemd", flush=True)
     with ThreadPoolExecutor(len(parts)) as pool:
-        for future in [pool.submit(run, part) for part in parts]:
+        for future in [pool.submit(run, *run_with) for run_with in runs]:
             future.result()

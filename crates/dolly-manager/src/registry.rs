@@ -1,6 +1,7 @@
 //! What the manager remembers: known instances, what they should be doing,
 //! and the results of operations. It never contains data of an instance.
 
+use crate::settings::{Keep, Restarts, Settings};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -9,13 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = rusqlite::Result<T>;
 
-/// A run that ends unexpectedly this often within the window is not repeated.
-pub const MAX_FAILURES: usize = 3;
-const FAILURE_WINDOW_MS: u64 = 60_000;
 const FIRST_DELAY_MS: u64 = 250;
-const PLAN_LIFETIME_S: i64 = 900;
-const OPERATION_LIFETIME_S: i64 = 30 * 86_400;
-const MAX_EVENTS: i64 = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Record {
@@ -69,6 +64,8 @@ pub struct Registry {
     /// Identifies this start of the machine. Times since boot from an earlier
     /// one mean nothing.
     boot: String,
+    restarts: Restarts,
+    keep: Keep,
 }
 
 fn now() -> i64 {
@@ -89,7 +86,7 @@ const COLUMNS: &str =
     "iid, name, root, deployment, up, seq, epoch, ending, blocked, boot, failures";
 
 impl Registry {
-    pub fn open(path: &Path) -> Result<Registry> {
+    pub fn open(path: &Path, settings: &Settings) -> Result<Registry> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -109,12 +106,14 @@ impl Registry {
                  id TEXT PRIMARY KEY, iid TEXT NOT NULL, base INTEGER NOT NULL,
                  template TEXT NOT NULL, at INTEGER NOT NULL) STRICT;",
         )?;
-        db.execute("DELETE FROM operation WHERE at < ?", [now() - OPERATION_LIFETIME_S])?;
-        db.execute("DELETE FROM plan WHERE at < ?", [now() - PLAN_LIFETIME_S])?;
+        let keep = settings.keep.clone();
+        db.execute("DELETE FROM operation WHERE at < ?", [now() - keep.operation_days * 86_400])?;
+        db.execute("DELETE FROM plan WHERE at < ?", [now() - keep.plan_minutes * 60])?;
         // An operation that was being carried out when the manager ended.
         db.execute("UPDATE operation SET state = 'unknown' WHERE state = 'accepted'", [])?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-        Ok(Registry { db, boot: boot.trim().to_string() })
+        let restarts = settings.restarts.clone();
+        Ok(Registry { db, boot: boot.trim().to_string(), restarts, keep })
     }
 
     fn record(&self, row: &Row) -> Result<Record> {
@@ -194,9 +193,9 @@ impl Registry {
         let mut blocked = record.blocked.clone();
         if !expected {
             let now = uptime_ms();
-            failures.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
+            failures.retain(|t| now.saturating_sub(*t) < self.restarts.within_seconds * 1000);
             failures.push(now);
-            if failures.len() >= MAX_FAILURES {
+            if failures.len() >= self.restarts.failures {
                 blocked = Some(format!("ended unexpectedly {} times", failures.len()));
             }
         }
@@ -222,7 +221,13 @@ impl Registry {
     pub fn next_start(record: &Record) -> u64 {
         match record.failures.last() {
             None => 0,
-            Some(last) => last + (FIRST_DELAY_MS << (record.failures.len() - 1).min(5)),
+            Some(last) => {
+                let delay = FIRST_DELAY_MS << (record.failures.len() - 1).min(5);
+                // Up to a quarter more, different for each instance: what made
+                // many of them fail together should not make them start together.
+                let spread = record.iid.bytes().map(u64::from).sum::<u64>() % 64;
+                last + delay + delay * spread / 256
+            }
         }
     }
 
@@ -232,7 +237,7 @@ impl Registry {
             params![now(), instance, kind, detail.to_string()],
         )?;
         let last = self.db.last_insert_rowid();
-        self.db.execute("DELETE FROM event WHERE id <= ?", [last - MAX_EVENTS]).map(drop)
+        self.db.execute("DELETE FROM event WHERE id <= ?", [last - self.keep.events]).map(drop)
     }
 
     pub fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
@@ -278,7 +283,8 @@ impl Registry {
             "INSERT INTO plan VALUES(?, ?, ?, ?, ?)",
             params![id, plan.iid, plan.base, plan.template.to_string(), now()],
         )?;
-        self.db.execute("DELETE FROM plan WHERE at < ?", [now() - PLAN_LIFETIME_S]).map(drop)
+        let oldest = now() - self.keep.plan_minutes * 60;
+        self.db.execute("DELETE FROM plan WHERE at < ?", [oldest]).map(drop)
     }
 
     pub fn plan(&self, id: &str) -> Result<Option<StoredPlan>> {
@@ -290,6 +296,6 @@ impl Registry {
                 template: json(&row.get::<_, String>(2)?),
             })
         };
-        self.db.query_row(sql, params![id, now() - PLAN_LIFETIME_S], read).optional()
+        self.db.query_row(sql, params![id, now() - self.keep.plan_minutes * 60], read).optional()
     }
 }

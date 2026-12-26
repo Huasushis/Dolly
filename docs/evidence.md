@@ -97,6 +97,8 @@ succeed.
 
 ## Many instances
 
+All of this is checked with workers as services of systemd, and as plain processes.
+
 `check_manager.py` kills the manager, workers and modules of real instances:
 
 - A killed manager does not affect instances. The next one finds them, with the

@@ -13,6 +13,8 @@
 //! it touches any data. A start that comes too late is therefore harmless.
 
 mod registry;
+mod services;
+mod settings;
 
 pub use registry::{Event, Record};
 
@@ -25,6 +27,8 @@ use registry::{Registry, StoredPlan};
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use services::Services;
+use settings::{Settings, StartWith};
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -40,7 +44,7 @@ use tokio::task::JoinSet;
 const INTERVAL: Duration = Duration::from_millis(1000);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(20);
-/// A started process that does not answer for this long is unresolved.
+/// A process that does not answer for this long is unresolved.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Socket of the manager that uses this directory for its data.
@@ -54,6 +58,10 @@ pub fn socket(home: &Path) -> PathBuf {
 pub enum Observed {
     Stopped,
     Starting {
+        epoch: String,
+    },
+    /// The worker does not answer any more, but its processes still exist.
+    Ending {
         epoch: String,
     },
     Running {
@@ -70,10 +78,23 @@ pub enum Observed {
     },
 }
 
-struct Child {
+/// The last known run of an instance, while its processes exist.
+struct Run {
     epoch: String,
-    started: Instant,
-    process: tokio::process::Child,
+    /// When it was started, or answered for the last time.
+    since: Instant,
+    answered: bool,
+    /// Absent if systemd takes care of it.
+    process: Option<tokio::process::Child>,
+}
+
+/// How workers are started.
+pub enum Starter {
+    Systemd(Services),
+    /// As children of the manager, which keep running if it ends. The kernel
+    /// ends the modules with their worker, because each of them is confined to
+    /// a process namespace of its own.
+    Processes,
 }
 
 struct Manager {
@@ -82,7 +103,10 @@ struct Manager {
     program: PathBuf,
     registry: Mutex<Registry>,
     observed: Mutex<BTreeMap<String, (Observed, Instant)>>,
-    children: Mutex<BTreeMap<String, Child>>,
+    runs: Mutex<BTreeMap<String, Run>>,
+    starter: Starter,
+    /// Workers run modules with all rights of the user.
+    unconfined: bool,
     /// One operation at a time for each instance.
     turns: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Look at all instances now.
@@ -193,11 +217,14 @@ struct Claim {
 }
 
 /// Runs a manager until `shutdown` completes. Instances are not stopped.
+/// `ready` gets a sentence about how instances are started.
 pub async fn run(
     home: &Path,
+    unconfined: bool,
     shutdown: impl Future<Output = ()>,
-    ready: impl FnOnce(),
+    ready: impl FnOnce(&str),
 ) -> Result<()> {
+    let settings = Settings::read(home)?;
     let directory = home.join("manager");
     let cannot = |e: std::io::Error| HostError(format!("{}: {e}", directory.display()));
     for path in [&directory, &directory.join("instances"), &directory.join("deployments")] {
@@ -207,25 +234,42 @@ pub async fn run(
     let lock = rustix::fs::open(&directory, flags, Mode::empty()).map_err(|e| cannot(e.into()))?;
     rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| HostError(format!("another manager uses {}", home.display())))?;
-    let registry = Registry::open(&directory.join("registry.db"))
+    let (starter, how) = match settings.start_with {
+        StartWith::Processes => (Starter::Processes, "as processes".to_string()),
+        with => match Services::find().await {
+            Ok(services) => (Starter::Systemd(services), "as services of systemd".into()),
+            Err(e) if with == StartWith::Auto => {
+                (Starter::Processes, format!("as processes, because {e}"))
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    let registry = Registry::open(&directory.join("registry.db"), &settings)
         .map_err(|e| HostError(format!("cannot open the registry: {e}")))?;
     let manager = Arc::new(Manager {
         home: home.to_path_buf(),
         program: std::env::current_exe().map_err(cannot)?,
         registry: Mutex::new(registry),
         observed: Mutex::default(),
-        children: Mutex::default(),
+        runs: Mutex::default(),
+        starter,
+        unconfined,
         turns: Mutex::default(),
         look: Notify::new(),
         _lock: lock,
     });
-    let listener = client::listen(&socket(home)).map_err(cannot)?;
+    let inherited = client::inherited_listener().map_err(cannot)?;
+    let own = inherited.is_none();
+    let listener = match inherited {
+        Some(listener) => listener,
+        None => client::listen(&socket(home)).map_err(cannot)?,
+    };
     let handler = manager.clone();
     let listening = tokio::spawn(control::listen(listener, move |op, p| {
         let manager = handler.clone();
         async move { manager.handle(&op, p).await }
     }));
-    ready();
+    ready(&how);
     let watching = async {
         loop {
             manager.look_at_all().await;
@@ -234,7 +278,9 @@ pub async fn run(
     };
     tokio::select! { () = watching => {}, () = shutdown => {} }
     listening.abort();
-    let _ = std::fs::remove_file(socket(home));
+    if own {
+        let _ = std::fs::remove_file(socket(home));
+    }
     Ok(())
 }
 
@@ -311,6 +357,11 @@ impl Manager {
             }
             let number = |k: &str| answer[k].as_u64().unwrap_or_default();
             let epoch = answer["epoch"].as_str().unwrap_or_default().to_string();
+            let mut runs = self.runs.lock().expect("no panic while held");
+            if let Some(run) = runs.get_mut(&record.iid) {
+                run.since = Instant::now();
+                run.answered = true;
+            }
             return Observed::Running {
                 managed: record.epoch.as_ref() == Some(&epoch),
                 epoch,
@@ -321,15 +372,8 @@ impl Manager {
                 rev: number("rev"),
             };
         }
-        let mut children = self.children.lock().expect("no panic while held");
-        if let Some(child) = children.get_mut(&record.iid) {
-            match child.process.try_wait() {
-                Ok(None) if child.started.elapsed() < START_TIMEOUT => {
-                    return Observed::Starting { epoch: child.epoch.clone() };
-                }
-                Ok(None) => return unresolved("the process runs but does not answer".into()),
-                _ => drop(children.remove(&record.iid)),
-            }
+        if let Some(seen) = self.observe_processes(record) {
+            return seen;
         }
         match instance::is_free(&record.root) {
             Ok(true) => match instance::read_identity(&record.root) {
@@ -340,6 +384,37 @@ impl Manager {
             Ok(false) => unresolved("the directory is in use, but nobody answers".into()),
             Err(e) => unresolved(e.0),
         }
+    }
+
+    /// What can be said of an instance that does not answer, if some of its
+    /// processes exist.
+    fn observe_processes(&self, record: &Record) -> Option<Observed> {
+        let in_service = match &self.starter {
+            Starter::Systemd(services) => services.has_processes(&record.iid),
+            Starter::Processes => false,
+        };
+        let mut runs = self.runs.lock().expect("no panic while held");
+        let child = runs.get_mut(&record.iid).and_then(|run| run.process.as_mut());
+        let is_child = child.is_some_and(|p| matches!(p.try_wait(), Ok(None)));
+        if !in_service && !is_child {
+            runs.remove(&record.iid);
+            return None;
+        }
+        // Unknown to this manager: an earlier one started it a moment ago.
+        let run = runs.entry(record.iid.clone()).or_insert_with(|| Run {
+            epoch: record.epoch.clone().unwrap_or_default(),
+            since: Instant::now(),
+            answered: false,
+            process: None,
+        });
+        let epoch = run.epoch.clone();
+        Some(match (run.since.elapsed() < START_TIMEOUT, run.answered) {
+            (true, false) => Observed::Starting { epoch },
+            (true, true) => Observed::Ending { epoch },
+            (false, _) => {
+                Observed::Unresolved { reason: "its processes exist, but do not answer".into() }
+            }
+        })
     }
 
     /// Returns whether the instance should be looked at again at once.
@@ -371,14 +446,19 @@ impl Manager {
                     });
                     return Ok(false);
                 }
-                self.launch(record)?;
+                self.launch(record).await?;
                 Ok(false)
             }
             _ => Ok(false),
         }
     }
 
-    fn launch(self: &Arc<Self>, record: &Record) -> std::result::Result<(), Refusal> {
+    async fn launch(self: &Arc<Self>, record: &Record) -> std::result::Result<(), Refusal> {
+        if let Starter::Systemd(services) = &self.starter
+            && !host(services.is_free(&record.iid).await)?
+        {
+            return refuse("NOT_NOW", "systemd still knows the last run");
+        }
         let epoch = new_id("e");
         storage(self.registry().reserve(record, &epoch))?;
         let mut command = std::process::Command::new(&self.program);
@@ -389,6 +469,9 @@ impl Manager {
             std::fs::write(&file, record.deployment.to_string())
                 .or_else(|e| refuse("FAILED", format!("{}: {e}", file.display())))?;
             command.arg("--deploy").arg(file);
+        }
+        if self.unconfined {
+            command.arg("--unconfined");
         }
         let log = record.root.join("state/logs/worker.log");
         let open = |truncate: bool| {
@@ -403,13 +486,23 @@ impl Manager {
         let large = std::fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20);
         let failed = |e: std::io::Error| Refusal { code: "FAILED", message: e.to_string() };
         let output = open(large).map_err(failed)?;
-        command.stdin(Stdio::null()).stdout(output.try_clone().map_err(failed)?).stderr(output);
-        // Its own process group: Ctrl+C for the manager does not reach it.
-        command.process_group(0);
-        let process =
-            tokio::process::Command::from(command).kill_on_drop(false).spawn().map_err(failed)?;
-        let child = Child { epoch: epoch.clone(), started: Instant::now(), process };
-        self.children.lock().expect("no panic while held").insert(record.iid.clone(), child);
+        let process = match &self.starter {
+            Starter::Systemd(services) => {
+                command.arg("--delegated");
+                host(services.start(&record.iid, &command, &log).await)?;
+                None
+            }
+            Starter::Processes => {
+                let errors = output.try_clone().map_err(failed)?;
+                command.stdin(Stdio::null()).stdout(output).stderr(errors);
+                // Its own process group: Ctrl+C for the manager does not reach it.
+                command.process_group(0);
+                let mut command = tokio::process::Command::from(command);
+                Some(command.kill_on_drop(false).spawn().map_err(failed)?)
+            }
+        };
+        let run = Run { epoch: epoch.clone(), since: Instant::now(), answered: false, process };
+        self.runs.lock().expect("no panic while held").insert(record.iid.clone(), run);
         self.note(record, Observed::Starting { epoch });
         // Look again soon, to see it become ready or fail.
         let manager = self.clone();

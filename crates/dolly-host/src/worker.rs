@@ -39,6 +39,8 @@ pub struct Options {
     /// Run modules with all rights of the user, instead of refusing to run
     /// where they cannot be confined.
     pub unconfined: bool,
+    /// This process was given a control group that it may divide.
+    pub delegated: bool,
     pub observer: Option<Observer>,
 }
 
@@ -139,7 +141,7 @@ pub async fn run(
     let bindings = options.deployment.bind(&plan, &library)?;
     let method = Method {
         confine: if options.unconfined { None } else { Some(confine::check()?) },
-        groups: Groups::take()?,
+        groups: if options.delegated { Groups::take()? } else { None },
     };
     let protected = [instance.root.as_path(), library.root()];
     let mut prepared = grants::prepare(bindings, &protected, method.groups.as_ref())?;

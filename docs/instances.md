@@ -50,7 +50,13 @@ messages. **If it ends, all instances keep running**, and the next manager finds
 them again. An instance you run by hand in the foreground is displayed, but the
 manager neither stops nor restarts it.
 
-To run the manager as a service of your user, save this as
+On a system with systemd, the manager starts every instance as a service of your
+user, `dolly-IDENTITY.service`. It then knows for certain when all processes of an
+instance have ended, and the kernel can [limit](confinement.md#limits) what each
+module uses. `systemctl --user status dolly.slice` shows all of them. Elsewhere, for
+example in a container, instances are ordinary processes.
+
+To run the manager itself as a service, save this as
 `~/.config/systemd/user/dolly.service`:
 
 ```ini
@@ -59,8 +65,6 @@ Description=Dolly manager
 
 [Service]
 ExecStart=%h/.cargo/bin/dolly manager
-# Instances are independent of the manager and must survive its end.
-KillMode=process
 Restart=on-failure
 
 [Install]
@@ -70,6 +74,42 @@ WantedBy=default.target
 Then run `systemctl --user enable --now dolly`. After a restart of the machine
 the manager starts all instances that were supposed to run. To have that happen
 before you log in, run `loginctl enable-linger`.
+
+The manager can also be started by the first command that needs it. Save this as
+`dolly.socket` in the same directory, and run
+`systemctl --user enable --now dolly.socket`:
+
+```ini
+[Socket]
+ListenStream=%h/.local/share/dolly/manager/manager.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
+```
+
+### Settings of the manager
+
+`manager.json` in the directory for packages and the manager, normally
+`~/.local/share/dolly`, is optional. It is read when the manager starts:
+
+```json
+{
+  "format": 1,
+  "startWith": "auto",
+  "restarts": {"failures": 3, "withinSeconds": 60},
+  "keep": {"events": 10000, "operationDays": 30, "planMinutes": 15}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `startWith` | `systemd`, `processes`, or `auto`: with systemd if possible |
+| `restarts` | An instance that ends unexpectedly this often within this time is not started again until you do it |
+| `keep` | How many events are kept, how long results of commands can be looked up, and how long a plan is valid |
+
+The values shown are the defaults.
 
 ### Repeating a command safely
 
@@ -99,6 +139,7 @@ belongs to a module that is slower than its senders. `dolly instance log NAME
 MODULE` shows what a module printed, and `dolly instance events` what the
 manager did.
 
+An instance itself is `starting`, `running`, `ending` or `stopped`.
 The state **unresolved** means that something holds the directory of the
 instance, but does not answer as expected. The manager then does nothing,
 because starting a second process could damage the data. Find out which process

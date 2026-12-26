@@ -74,7 +74,10 @@ enum Command {
     /// Accept an instance directory that was moved. Its original must be gone.
     Adopt { root: PathBuf },
     /// Run the manager in the foreground. Ending it does not end any instance.
-    Manager,
+    Manager {
+        #[command(flatten)]
+        confinement: Confinement,
+    },
     /// Work with instances through the running manager.
     #[command(subcommand)]
     Instance(managed::InstanceCommand),
@@ -158,6 +161,9 @@ struct RunArguments {
     /// Socket of the manager that has to confirm this run.
     #[arg(long, hide = true, requires = "epoch")]
     manager: Option<PathBuf>,
+    /// Systemd lets this process divide its control group.
+    #[arg(long, hide = true)]
+    delegated: bool,
 }
 
 fn main() -> ExitCode {

@@ -32,6 +32,11 @@ jobs:
       - run: sudo apt-get install --yes bubblewrap
       # Modules are confined with user namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The manager starts instances as services of the user, who has to be
+      # logged in for that.
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - run: python3 conformance/check_all.py
 
   containers:
