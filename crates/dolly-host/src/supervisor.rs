@@ -247,6 +247,8 @@ impl Supervisor {
 
     async fn run_once(&mut self) -> Exit {
         let name = self.name.clone();
+        // First, so that nobody sees the new generation with the old phase.
+        self.enter(Phase::Starting, |s| s.pid = None);
         // Persisted before the process exists, so that no two processes can
         // ever hold the same generation.
         let generation = match self.engine.call(move |e| e.start_generation(&name)).await {

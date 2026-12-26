@@ -309,6 +309,28 @@ async fn an_operator_can_change_a_running_instance() {
     assert!(!worker_socket(&root).exists());
 }
 
+/// As if another thread were creating a process at this moment: until the new
+/// program starts, a child has copies of all descriptors.
+#[test]
+fn an_instance_is_free_as_soon_as_it_is_closed() {
+    let site = Site::new(&[]);
+    let root = site.init("a", two_meters());
+    let opened = Instance::open(&root).unwrap();
+    let copies: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|f| std::fs::read_link(f.path()).is_ok_and(|to| to == root))
+        .map(|f| f.file_name().into_string().unwrap().parse().unwrap())
+        // SAFETY: the descriptor belongs to `opened`, which is still alive.
+        .map(|n| unsafe { std::os::fd::BorrowedFd::borrow_raw(n) }.try_clone_to_owned().unwrap())
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert!(Instance::open(&root).unwrap_err().to_string().contains("in use"));
+    drop(opened);
+    Instance::open(&root).unwrap();
+    drop(copies);
+}
+
 #[tokio::test]
 async fn stopping_and_starting_again_loses_and_repeats_nothing() {
     let site = Site::new(&[]);

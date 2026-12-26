@@ -93,7 +93,7 @@ again and counted once. Continue with the
 - Not a sandbox. Modules run with your rights. Install only what you trust.
 - Not a distributed system. All modules of an instance run on one machine.
 - Not made for very high rates. Each message is written to storage several
-  times. Expect hundreds to a few thousand messages per second, see the
+  times. Expect hundreds to about a thousand messages per second, see the
   [measurements](docs/evidence.md#speed).
 
 ## License

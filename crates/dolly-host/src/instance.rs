@@ -68,7 +68,7 @@ pub struct Member {
 pub struct Instance {
     pub root: PathBuf,
     pub identity: Identity,
-    _lock: OwnedFd,
+    _lock: DirectoryLock,
 }
 
 /// The difference between the current and a proposed configuration.
@@ -272,27 +272,45 @@ pub fn adopt(root: &Path) -> Result<Identity> {
 /// Error text for a directory that another process has locked.
 pub const IN_USE: &str = "the instance is in use by another process";
 
-fn lock(root: &Path) -> Result<(Identity, OwnedFd)> {
-    place(root)?;
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
-    let directory = io(root, rustix::fs::open(root, flags, Mode::empty()).map_err(Into::into))?;
-    match rustix::fs::flock(&directory, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::WOULDBLOCK) => return fail(format!("{}: {IN_USE}", root.display())),
-        Err(e) => return io(root, Err(e.into())),
+/// A lock on a directory that the kernel releases when this process ends.
+///
+/// Closing the descriptor is not enough to release it early: a child process
+/// that another thread is just creating has a copy of the descriptor for a
+/// moment. Unlocking applies to all copies.
+#[derive(Debug)]
+struct DirectoryLock(OwnedFd);
+
+impl DirectoryLock {
+    /// `None` if another process holds a lock that excludes this one.
+    fn take(root: &Path, operation: FlockOperation) -> Result<Option<DirectoryLock>> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
+        let directory = rustix::fs::open(root, flags, Mode::empty());
+        let directory = io(root, directory.map_err(Into::into))?;
+        match rustix::fs::flock(&directory, operation) {
+            Ok(()) => Ok(Some(DirectoryLock(directory))),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(e) => io(root, Err(e.into())),
+        }
     }
-    Ok((read_identity(root)?, directory))
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn lock(root: &Path) -> Result<(Identity, DirectoryLock)> {
+    place(root)?;
+    match DirectoryLock::take(root, FlockOperation::NonBlockingLockExclusive)? {
+        Some(lock) => Ok((read_identity(root)?, lock)),
+        None => fail(format!("{}: {IN_USE}", root.display())),
+    }
 }
 
 /// Whether no process has locked the directory at this moment.
 pub fn is_free(root: &Path) -> Result<bool> {
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
-    let directory = io(root, rustix::fs::open(root, flags, Mode::empty()).map_err(Into::into))?;
-    match rustix::fs::flock(&directory, FlockOperation::NonBlockingLockShared) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
-        Err(e) => io(root, Err(e.into())),
-    }
+    Ok(DirectoryLock::take(root, FlockOperation::NonBlockingLockShared)?.is_some())
 }
 
 /// Reads the identity without locking, for looking up a registered instance.
