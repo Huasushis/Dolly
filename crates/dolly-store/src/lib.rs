@@ -705,7 +705,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| (b as char).to_digit(16);
-    let canonical = text.len() % 2 == 0 && !text.bytes().any(|b| b.is_ascii_uppercase());
+    let canonical = text.len().is_multiple_of(2) && !text.bytes().any(|b| b.is_ascii_uppercase());
     canonical.then_some(())?;
     let (pairs, _) = text.as_bytes().as_chunks::<2>();
     pairs.iter().map(|[a, b]| Some((digit(*a)? * 16 + digit(*b)?) as u8)).collect()
