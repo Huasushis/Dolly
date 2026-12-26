@@ -233,6 +233,8 @@ updates of the package.
 - For more data, use [attachments](#attachments), or files in the working directory
   whose names are in the state. Write the file first, then refer to it. Files are
   not part of the transaction.
+- Numbers in the state that others may want to watch can be declared as
+  [metrics](files.md#metrics). Your program does nothing for that.
 - If a new version of your program needs another layout, see
   [Publishing](#publishing-and-updating-a-package).
 
@@ -552,7 +554,8 @@ For larger data, use [attachments](#attachments).
 - [ ] Malformed messages are consumed, not retried forever.
 - [ ] Effects outside Dolly may be repeated, or are recorded.
 - [ ] Parameters and the package have descriptions.
-- [ ] No passwords in parameters, state or log.
+- [ ] No passwords in parameters, state or log. The log hides a
+      [secret](#folders-secrets-and-listeners) only if it is printed exactly.
 
 Dolly keeps your module away from the user's other files and the network, see
 [what a module can do](confinement.md).

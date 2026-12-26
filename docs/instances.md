@@ -133,7 +133,8 @@ The manager contains a web console, which is off at first. Add `"web": {}` to
 dolly web open
 ```
 
-prints an address. Open it in a browser **on the same machine**, within five
+prints an address, or the reason if the console could not be started, for example
+because another program uses its port. Open it in a browser **on the same machine**, within five
 minutes. It works once and begins a session of twelve hours.
 
 ![A change of a running instance: the graph, and below it what the change means](console.png)

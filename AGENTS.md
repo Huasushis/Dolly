@@ -28,6 +28,7 @@ Terms specific to Dolly, and where they are defined:
 |---|---|
 | module, instance, template | [docs/files.md](docs/files.md) |
 | component, copy | [docs/files.md](docs/files.md#components) |
+| metric | [docs/files.md](docs/files.md#metrics) |
 | hub | [docs/files.md](docs/files.md#hubs) |
 | step | [docs/module-guide.md](docs/module-guide.md#steps-what-is-saved-together) |
 | generation (`gen`), connection version (`rev`), configuration version (`cfg`) | [docs/protocol.md](docs/protocol.md#hello) |

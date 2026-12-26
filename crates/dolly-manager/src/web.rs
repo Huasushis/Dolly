@@ -271,8 +271,8 @@ fn status_of(refusal: &Refusal) -> StatusCode {
 
 /// Serves the console until the task is aborted, or nothing if it is off.
 pub async fn serve(manager: Arc<Manager>) {
-    let listener =
-        manager.web.as_ref().and_then(|w| w.listener.lock().expect("no panic while held").take());
+    let Ok(web) = &manager.web else { return };
+    let listener = web.listener.lock().expect("no panic while held").take();
     let Some(listener) = listener else { return };
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {

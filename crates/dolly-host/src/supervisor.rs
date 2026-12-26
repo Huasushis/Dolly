@@ -402,6 +402,7 @@ impl Supervisor {
             Ok(running) => running,
             Err(e) => return Exit::Failed(e.to_string()),
         };
+        self.log.hide(&running.secrets);
         let pid = running.child.id().unwrap_or_default();
         self.log.host(&format!("generation {generation} started as process {pid}"));
         self.enter(Phase::Starting, |s| s.pid = Some(pid));

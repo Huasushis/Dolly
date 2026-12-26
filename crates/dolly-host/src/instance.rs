@@ -17,6 +17,7 @@
 use crate::activity::{self, Formats};
 use crate::{HostError, Result, fail, new_id};
 use dolly_config::deploy::{Bindings, Grants};
+use dolly_config::manifest::Metric;
 use dolly_config::{Deployment, Library, Plan, ResolvedModule, Template, check_label};
 use dolly_graph::{Difference, Graph, Hub};
 use dolly_store::{Change, Limits, Operation, Store};
@@ -205,6 +206,13 @@ impl Configuration {
             offered.insert(name.clone(), actions);
         }
         Value::Object(offered)
+    }
+
+    /// The metrics that the package of a module declares.
+    pub fn metrics(&self, library: &Library, name: &str) -> BTreeMap<String, Metric> {
+        let module = self.modules.get(name);
+        let package = module.and_then(|m| library.find(&m.package, Some(&m.release)).ok());
+        package.map(|p| p.manifest.metrics.clone()).unwrap_or_default()
     }
 
     pub fn identities(&self) -> BTreeMap<String, String> {

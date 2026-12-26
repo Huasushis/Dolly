@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 
 const directory = process.argv[2];
 const given = JSON.parse(readFileSync(0, "utf8"));
-const { Draft, arrange, boxHeight, BOX, health, instanceHealth, isName, modulesOf } = await import(`${directory}/draft.js`);
+const { Draft, arrange, boxHeight, BOX, health, instanceHealth, modulesOf } = await import(`${directory}/draft.js`);
 const { isTranslated, setLanguage, t } = await import(`${directory}/text.js`);
 
 // ----- editing -----
@@ -61,7 +61,6 @@ const copies = new Draft(given.template, given.packages);
 const boxes = Object.fromEntries(copies.boxes().map((b) => [b.name, b]));
 assert.deepEqual(boxes.A.members, ["A-Meter", "A-Sum"]);
 assert.deepEqual([boxes.A.in, boxes.A.out], [[], ["values"]]);
-assert.equal(copies.inner("A.values", "out"), "A-Meter.v");
 copies.setValue("A", "step", 7, "Meter");
 assert.equal(copies.template.copies.A.set.Meter.step, 7);
 copies.setValue("A", "step", undefined, "Meter");
@@ -91,7 +90,6 @@ const running = { state: "running", ready: true, attention: [] };
 assert.deepEqual(instanceHealth({ wanted: "running", observed: running }), ["good", "running"]);
 assert.deepEqual(instanceHealth({ wanted: "running", observed: { ...running, attention: ["A"] } }), ["warning", "attention"]);
 assert.deepEqual(instanceHealth({ wanted: "running", blocked: "failed", observed: { state: "stopped" } }), ["critical", "blocked"]);
-assert.ok(isName("A-b_1") && !isName("1a") && !isName("a.b") && !isName(""));
 
 // ----- languages -----
 

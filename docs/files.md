@@ -34,6 +34,7 @@ contains no addresses, and a package no assumptions about its neighbours.
     },
     "enabled": {"kind": "bool", "default": true, "description": "Count, or only consume"}
   },
+  "metrics": {"sum": {"summary": "Sum so far"}},
   "services": {"scale": {"protocol": "scale-1", "required": false}}
 }
 ```
@@ -50,6 +51,7 @@ contains no addresses, and a package no assumptions about its neighbours.
 | `ports.in`, `ports.out` | Names of the inputs and outputs, up to 32 each |
 | `fields` | Parameters, see the [module guide](module-guide.md#parameters). Optional |
 | `actions` | What an operator can ask the running module to do, see below. Optional |
+| `metrics` | Numbers that are interesting for whoever runs the module, see below. Optional |
 | `services` | Services the module connects to, by role. Optional. `protocol` is a name you choose for what is spoken over the connection, and `required` says whether the module cannot work without it |
 | `folders` | Folders of the user, by role: `{"photos": {"write": false, "required": true, "description": "…"}}`. Optional |
 | `secrets` | Passwords, keys and similar, by role: `{"token": {"required": true, "description": "…"}}`. Optional |
@@ -76,6 +78,25 @@ says what can be specified, written like parameters. Up to 32:
   }
 }
 ```
+
+### Metrics
+
+A **metric** is a number in the [saved state](module-guide.md#state) of a module that
+is worth watching. `at` says where it is in the state, as a
+[JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901). Without `at`, the whole state is
+the number. Up to 32:
+
+```json
+{
+  "metrics": {
+    "words": {"summary": "Words counted", "at": "/total/words"}
+  }
+}
+```
+
+The value appears in `dolly instance status`, in the web console, and as
+`dolly_module_metric` in `dolly instance metrics`. If there is no number at this place,
+nothing is shown.
 
 ## Instance template
 

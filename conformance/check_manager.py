@@ -212,11 +212,15 @@ def looking(site):
         assert site.shown("metrics") == text or state == "running"
         if state == "running":
             assert 'dolly_module_steps_total{instance="one",module="All"} 40' in text, text
+            total = site.ask("status", "one")["worker"]["modules"]["All"]["metrics"]["sum"]
+            assert total["value"] > 0 and total["summary"] == "Sum so far", total
+            line = 'dolly_module_metric{instance="one",metric="sum",module="All"} '
+            assert f"{line}{total['value']:g}" in text, text
             assert all(r["formats"] == "all" for r in graph["readable"]) and graph["formats"]
         else:
             assert 'dolly_instance_ready{instance="one"} 0' in text, text
     status = site.shown("status", "one")
-    assert "idle" in status, status
+    assert "idle" in status and "(Sum so far)" in status, status
 
     # Another template, and back to the first one by its version.
     component["copies"]["B"]["set"]["Meter"]["step"] = 100

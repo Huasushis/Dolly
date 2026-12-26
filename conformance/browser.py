@@ -153,6 +153,11 @@ class Browser:
     def open(self, url):
         self.command("browsingContext.navigate", context=self.context, url=url, wait="complete")
 
+    def reload(self):
+        """Returns when the new page is there. `location.reload()` would return
+        at once, and what follows could still see the old page."""
+        self.command("browsingContext.reload", context=self.context, wait="complete")
+
     def run(self, script, *values):
         """The value of an expression, in which `args` holds `values`."""
         code = f"(async (...args) => JSON.stringify((await ({script})) ?? null))"

@@ -15,7 +15,9 @@ instance directory. It contains everything needed to find the cause.
 
 You need Rust, Python 3.11 or newer, Node.js 20 or newer, and
 [bubblewrap](docs/confinement.md#requirements). The Rust version is
-installed by `rustup` when you build.
+installed by `rustup` when you build. The [web console](crates/dolly-manager/web) is
+plain JavaScript without a build step. Its check uses Firefox if it is installed, with
+a temporary profile.
 
 ```sh
 cargo build
@@ -28,7 +30,7 @@ python3 conformance/check_all.py --quick
 | `sdk` | Libraries for module authors |
 | `examples` | Packages, templates and deployment files. They are tested too |
 | `conformance` | Comparisons with reference models, and checks with real processes |
-| `docs` | Documentation. `docs/cli.md` is generated |
+| `docs` | Documentation. `docs/cli.md` and `docs/management.md` are generated |
 
 Please read [AGENTS.md](AGENTS.md) for the rules on names and tests. They apply to
 everybody.

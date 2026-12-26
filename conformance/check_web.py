@@ -10,6 +10,7 @@ With a directory, pictures of the pages are stored there.
 
 import http.client
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,26 @@ def requests(site):
     return "a session needs a code, a cookie and a token; other sites and guests are refused"
 
 
+def taken(site):
+    """The manager does its work even if the console cannot."""
+    port = Client(site.web("open")["url"]).port
+    site.manager.terminate()
+    assert site.manager.wait(10) == 0
+    settings = json.loads((site.home / "manager.json").read_text())
+    settings["web"]["listen"] = f"127.0.0.1:{port}"
+    (site.home / "manager.json").write_text(json.dumps(settings))
+    with socket.create_server(("127.0.0.1", port)):
+        command = [str(check_run.DOLLY), "--home", str(site.home), "manager"]
+        site.manager = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+        assert "cannot listen" in site.manager.stderr.readline()
+        assert "ready" in site.manager.stderr.readline()
+        site.create("one", ENDLESS)
+        assert site.ask("start", "one")["state"] == "applied"
+        refused = site.dolly("web", "open", check=False)
+        assert refused.returncode == 1 and "cannot listen" in refused.stderr, refused
+    return "if its port is taken, only the console is missing"
+
+
 def logic(site):
     owner = Client(url := site.web("open")["url"])
     owner.enter(url)
@@ -238,8 +259,14 @@ def use(site, b, pictures):
     page("Tally form a loop")
     b.click("button", "Permit it")
     page("The draft is valid.")
-    b.click("button", "Undo")
-    b.click("button", "Undo")
+    # Without the connection, the budget has nothing to do.
+    b.until("document.querySelector('[data-key=\"wire Tally.sum → v\"]').focus() ?? true")
+    b.press("\ue017")
+    page("There is a budget for Tally")
+    b.click(".verdict button", "Remove")
+    page("The draft is valid.")
+    for _ in range(4):
+        b.click("button", "Undo")
     page("The draft is valid.")
     picture("new")
     b.click("button", "Create")
@@ -258,7 +285,7 @@ def use(site, b, pictures):
     b.click('[data-hub="v"]')
     b.fill('.side input[type="number"]', "3")
     page("The draft differs from version 1")
-    b.run("location.reload()")  # a draft survives that
+    b.reload()  # a draft survives that
     page("The draft differs from version 1")
     b.fill(".tools select", "tally")
     wire("in Tally2.x", "hub v")
@@ -280,7 +307,7 @@ def use(site, b, pictures):
     b.drag([x, y], [x + 80, y + 40])
     moved = b.run("document.querySelector('[data-box=\"Bell\"]').getAttribute('transform')")
     b.until("performance.getEntriesByType('resource').some((r) => r.name.endsWith('/api/arrange'))")
-    b.run("location.reload()")
+    b.reload()
     b.until("document.querySelector('[data-box=\"Bell\"]')?.getAttribute('transform') === args[0]", moved)
 
     # Somebody else changes the instance: the draft must not undo that.
@@ -366,6 +393,7 @@ if __name__ == "__main__":
     check_manager.DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
     PICTURES = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     run(requests)
+    run(taken)
     run(logic)
     if Browser.program():
         run(console, PICTURES)

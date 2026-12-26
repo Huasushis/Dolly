@@ -13,5 +13,6 @@
     },
     "enabled": {"kind": "bool", "default": true, "description": "Count, or only consume"}
   },
+  "metrics": {"sum": {"summary": "Sum so far"}},
   "services": {"scale": {"protocol": "scale-1", "required": false}}
 }

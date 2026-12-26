@@ -128,6 +128,8 @@ pub struct Launch<'a> {
 pub struct Running {
     pub child: Child,
     pub watch: Watch,
+    /// What was given to it, by role. For the log, which must not show them.
+    pub secrets: BTreeMap<String, Vec<u8>>,
     /// The first process inside the confinement. When it has ended, the kernel
     /// has ended all others that were inside.
     inside: Option<(i32, OwnedFd)>,
@@ -270,8 +272,11 @@ pub async fn spawn(launch: Launch<'_>) -> Result<Running> {
         owned.push(descriptor);
         number
     };
+    let mut secrets = BTreeMap::new();
     for (role, path) in &grants.secrets {
-        config.secrets.insert(role.clone(), pass(sealed(&secret(path)?)?));
+        let contents = secret(path)?;
+        config.secrets.insert(role.clone(), pass(sealed(&contents)?));
+        secrets.insert(role.clone(), contents);
     }
     for (role, listener) in listeners {
         let copy = listener.try_clone().map_err(|e| HostError(format!("listener {role}: {e}")))?;
@@ -432,7 +437,7 @@ pub async fn spawn(launch: Launch<'_>) -> Result<Running> {
             return Err(e);
         }
     }
-    Ok(Running { child, watch, inside: first, _forwards: forwards, _sockets: sockets })
+    Ok(Running { child, watch, secrets, inside: first, _forwards: forwards, _sockets: sockets })
 }
 
 /// Sockets in a directory that the module sees as `/services`.

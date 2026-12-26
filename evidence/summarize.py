@@ -52,10 +52,11 @@ def main():
     print("### Sending as fast as possible\n")
     print("Median of the rounds, and the lowest and highest.\n")
     table(["Pairs", "Bytes", "Messages/s", "Processor", "Memory MiB", "Written per message KiB",
-           "Commits per flush", "Flush ms"],
+           "Commits per flush", "Flush ms", "Longest wait for a turn ms"],
           [[p, b, spread(g, "perSecond"), f"{middle(g, 'cpuPercent')} %",
             middle(g, "peakMemoryMiB"), round(middle(g, "writtenPerMessage") / 1024),
-            median(g, "commitsPerFlush"), spread(g, "meanFlushMs")] for p, b in sizes for g in [groups[p, b, "flood"]]])
+            median(g, "commitsPerFlush"), spread(g, "meanFlushMs"),
+            max(x["longestWaitMs"] for x in g)] for p, b in sizes for g in [groups[p, b, "flood"]]])
 
     print("### From the planned moment of sending until consumed\n")
     print("Milliseconds, p50 / p95 / p99.\n")

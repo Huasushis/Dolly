@@ -2,7 +2,7 @@
 // sees what it means, then it happens.
 import { button, change, confirm, fieldControl, h, labelled, look, note, run, state, when } from "./page.js";
 import { t } from "./text.js";
-import { BUDGET, Draft, arrange } from "./draft.js";
+import { BUDGET, Draft, arrange, splitAddress } from "./draft.js";
 import { graphView } from "./graph.js";
 
 /**
@@ -49,12 +49,15 @@ export function editor({ draft, places = {}, editable, on = {} }) {
       answer = { valid: false, problem: error.message, loops: [] };
     }
     if (asked !== round) return;
-    const { open } = draft.compareLoops(answer.loops ?? []);
+    // The manager names the loops only if something is wrong.
+    const { open, stale } = answer.loops ? draft.compareLoops(answer.loops) : { open: [], stale: [] };
     verdict.replaceChildren(
       answer.valid ? state("good", t("The draft is valid.")) : state("warning", answer.problem),
       ...open.map((members) => h("p", {},
         t("{0} form a loop. A loop needs a budget: the number of messages it may send before somebody refills it.", members.join(", ")), " ",
-        button(t("Permit it with {0} messages", BUDGET), () => { draft.setBudget(members, BUDGET); changed(); }))));
+        button(t("Permit it with {0} messages", BUDGET), () => { draft.setBudget(members, BUDGET); changed(); }))),
+      ...stale.map(({ members }) => h("p", {}, t("There is a budget for {0}, but these do not form a loop.", members.join(", ")), " ",
+        button(t("Remove"), () => { draft.dropBudget(members); changed(); }))));
   };
 
   // ----- properties of what was chosen -----
@@ -116,6 +119,7 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     ];
   };
 
+  const modulesOn = (addresses) => [...new Set(addresses.map((a) => splitAddress(a)[0]))].join(", ");
   const hubSide = (name) => {
     const hub = draft.section("hubs")[name];
     const capacity = h("input", { type: "number", min: 1, max: 1_000_000, required: true, value: hub.capacity, disabled: !editable });
@@ -131,6 +135,7 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     return [
       h("h3", {}, t("Hub {0}", name)),
       h("p", { class: "quiet" }, t("Every message from the outputs goes to all inputs. The capacity is how many may wait for the slowest reader.")),
+      h("p", { class: "quiet" }, t("If one of {0} is slow, all of {1} have to wait.", modulesOn(hub.to), modulesOn(hub.from))),
       labelled(t("Capacity"), capacity),
       ...ends(t("From"), "from"), ...ends(t("To"), "to"),
       removal(undefined, () => draft.removeHub(name)),

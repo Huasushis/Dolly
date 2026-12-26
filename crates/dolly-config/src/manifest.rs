@@ -28,6 +28,9 @@ pub struct Manifest {
     /// What an operator can ask the running module to do.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, Action>,
+    /// Numbers in the state of the module that people want to watch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metrics: BTreeMap<String, Metric>,
     /// Services the module connects to by itself, by role.
     #[serde(default)]
     pub services: BTreeMap<String, ServiceNeed>,
@@ -86,6 +89,27 @@ pub struct Action {
     /// What can be said in addition.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Field>,
+}
+
+/// A number in the saved state of the module. The host reads it there, so the
+/// module does not have to report anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    /// One line that says what is counted or measured.
+    pub summary: String,
+    /// Where it is in the state, as a JSON Pointer (RFC 6901). Empty if the
+    /// whole state is the number.
+    #[serde(default)]
+    pub at: String,
+}
+
+impl Metric {
+    /// `None` if there is no number at this place, for example before the
+    /// first step.
+    pub fn read(&self, state: &Value) -> Option<f64> {
+        state.pointer(&self.at)?.as_f64()
+    }
 }
 
 impl Action {
@@ -198,6 +222,17 @@ impl Manifest {
             check_fields(&action.fields)
                 .map_err(|e| crate::ConfigError(format!("action {name}: {e}")))?;
         }
+        ensure(self.metrics.len() <= 32, || "more than 32 metrics".into())?;
+        for (name, metric) in &self.metrics {
+            check_name("metric", name)?;
+            let length = metric.summary.chars().count();
+            ensure((1..=200).contains(&length), || {
+                format!("metric {name}: the summary needs 1 to 200 characters")
+            })?;
+            ensure(is_pointer(&metric.at), || {
+                format!("metric {name}: {:?} is not a JSON Pointer such as \"/total\"", metric.at)
+            })?;
+        }
         let counts =
             [self.services.len(), self.folders.len(), self.secrets.len(), self.listeners.len()];
         ensure(counts.iter().all(|n| *n <= 32), || {
@@ -219,6 +254,11 @@ fn check_fields(fields: &BTreeMap<String, Field>) -> Result<()> {
         field.validate().map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
     }
     Ok(())
+}
+
+fn is_pointer(text: &str) -> bool {
+    let escapes = text.split('~').skip(1).all(|rest| rest.starts_with(['0', '1']));
+    text.len() <= 256 && (text.is_empty() || text.starts_with('/')) && escapes
 }
 
 /// The program must be a plain relative path inside the package.

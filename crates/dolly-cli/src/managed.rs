@@ -499,6 +499,11 @@ fn print_status(s: &Value) {
             module["v"],
             ready.join(", ")
         );
+        for (metric, m) in module["metrics"].as_object().into_iter().flatten() {
+            if !m["value"].is_null() {
+                println!("    {metric}: {} ({})", m["value"], text(&m["summary"]));
+            }
+        }
         if let Some(error) = module["error"].as_str() {
             println!("    last failure: {error}");
         }

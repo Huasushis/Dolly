@@ -158,17 +158,7 @@ impl Manager {
     }
 
     fn web(&self) -> Checked<&web::Web> {
-        match &self.web {
-            Some(web) => Ok(web),
-            None => refuse(
-                "REFUSED",
-                format!(
-                    "the web console is off; to switch it on, add \"web\": {{}} to {} and restart \
-                     the manager",
-                    self.home.join("manager.json").display()
-                ),
-            ),
-        }
+        self.web.as_ref().or_else(|reason| refuse("REFUSED", reason.clone()))
     }
 
     pub(crate) fn describe(&self, record: &Record) -> Value {

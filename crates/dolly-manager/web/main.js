@@ -31,6 +31,7 @@ function listPage() {
       return element;
     } },
     { title: t("Should be"), text: (i) => t(i.wanted) },
+    { title: t("Version"), class: "number", text: (i) => i.observed?.cfg ?? "" },
     { title: t("Since"), text: (i) => when(i.since) },
     { title: t("Look at"), text: (i) => i.blocked ?? i.observed?.reason ?? (i.observed?.attention ?? []).join(", ") },
     { title: t("Directory"), class: "wrap", text: (i) => i.root },

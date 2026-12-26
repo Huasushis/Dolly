@@ -1,6 +1,6 @@
 //! Diagnostic output of the modules, limited in rate and size.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const MAX_LINE: usize = 4096;
 /// One full file is kept besides the current one.
 const MAX_FILE: u64 = 1 << 20;
-const RECENT_LINES: usize = 200;
+/// Kept in memory for whoever asks.
+const RECENT_LINES: usize = 1000;
+const RECENT_BYTES: usize = 256 << 10;
+/// Shorter secrets, or lines of them, are not looked for: they would hide
+/// ordinary words, and nobody should use them anyway.
+const SHORTEST_HIDDEN: usize = 6;
 /// Bytes a module may write at once, and per second after that.
 const BURST: f64 = 65_536.0;
 const RATE: f64 = 16_384.0;
@@ -28,9 +33,12 @@ struct Inner {
     file: Option<File>,
     written: u64,
     recent: VecDeque<String>,
+    recent_bytes: usize,
     allowance: f64,
     refilled: Instant,
     dropped: u64,
+    /// Lines of secrets, and what is written instead of them.
+    hidden: Vec<(String, String)>,
 }
 
 impl ModuleLog {
@@ -42,11 +50,29 @@ impl ModuleLog {
             file,
             written,
             recent: VecDeque::new(),
+            recent_bytes: 0,
             allowance: BURST,
             refilled: Instant::now(),
             dropped: 0,
+            hidden: Vec::new(),
         };
         ModuleLog { module: module.into(), path, echo, inner: Mutex::new(inner) }
+    }
+
+    /// Replaces these secrets wherever a module prints them from now on. The
+    /// log can be read by more people than the secret.
+    pub fn hide(&self, secrets: &BTreeMap<String, Vec<u8>>) {
+        let mut hidden = Vec::new();
+        for (role, secret) in secrets {
+            for line in String::from_utf8_lossy(secret).lines().map(str::trim) {
+                if line.chars().count() >= SHORTEST_HIDDEN {
+                    hidden.push((line.to_string(), format!("[secret {role}]")));
+                }
+            }
+        }
+        // One secret may contain another.
+        hidden.sort_by_key(|(line, _)| std::cmp::Reverse(line.len()));
+        self.inner.lock().expect("no panic while held").hidden = hidden;
     }
 
     /// A line from the host about the module. Never dropped.
@@ -77,6 +103,12 @@ impl ModuleLog {
     }
 
     fn write(&self, inner: &mut Inner, source: &str, text: &str) {
+        let mut text = std::borrow::Cow::from(text);
+        for (secret, replacement) in &inner.hidden {
+            if text.contains(secret) {
+                text = text.replace(secret, replacement).into();
+            }
+        }
         // Control characters could change the terminal that shows the log.
         let clean: String = text
             .chars()
@@ -96,10 +128,11 @@ impl ModuleLog {
             let _ = writeln!(file, "{line}");
             inner.written += line.len() as u64 + 1;
         }
-        if inner.recent.len() == RECENT_LINES {
-            inner.recent.pop_front();
-        }
+        inner.recent_bytes += line.len();
         inner.recent.push_back(line);
+        while inner.recent.len() > RECENT_LINES || inner.recent_bytes > RECENT_BYTES {
+            inner.recent_bytes -= inner.recent.pop_front().map_or(0, |line| line.len());
+        }
     }
 
     pub fn recent(&self, lines: usize) -> Vec<String> {
@@ -128,5 +161,40 @@ impl ModuleLog {
         if !line.is_empty() {
             self.module_line(&line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_hidden_and_the_past_is_limited() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = ModuleLog::new(directory.path(), "M", false);
+        let secrets = BTreeMap::from([
+            ("key".to_string(), b"hunter2-and-more\n".to_vec()),
+            ("part".to_string(), b"hunter2-and".to_vec()),
+            ("short".to_string(), b"abc\nsecond line".to_vec()),
+        ]);
+        log.hide(&secrets);
+        log.module_line(b"login hunter2-and-more, hunter2-and, abc, second line");
+        log.host("the module said hunter2-and-more");
+        let lines = log.recent(10);
+        assert!(lines[0].ends_with("login [secret key], [secret part], abc, [secret short]"));
+        assert!(lines[1].ends_with("the module said [secret key]"));
+        let file = std::fs::read_to_string(directory.path().join("M.log")).unwrap();
+        assert!(!file.contains("hunter2") && file.contains("[secret key]"));
+
+        log.hide(&BTreeMap::new());
+        for n in 0..2000 {
+            log.host(&format!("{n} hunter2-and-more"));
+        }
+        assert_eq!(log.recent(5000).len(), RECENT_LINES);
+        assert!(log.recent(1)[0].ends_with("1999 hunter2-and-more"));
+        for _ in 0..200 {
+            log.host(&"x".repeat(4000));
+        }
+        assert!(log.recent(5000).len() < 70);
     }
 }

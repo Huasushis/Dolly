@@ -142,8 +142,8 @@ struct Manager {
     /// Look at all instances now.
     look: Notify,
     changes: Changes,
-    /// Absent if the console is off.
-    web: Option<web::Web>,
+    /// The web console, or the reason why there is none.
+    web: std::result::Result<web::Web, String>,
     _lock: OwnedFd,
 }
 
@@ -186,8 +186,16 @@ pub async fn run(
         },
     };
     let web = match &settings.web {
-        None => None,
-        Some(settings) => Some(web::Web::open(settings).await?),
+        None => Err(format!(
+            "the web console is off; to switch it on, add \"web\": {{}} to {} and restart the \
+             manager",
+            home.join("manager.json").display()
+        )),
+        // Without the console, the instances still need somebody.
+        Some(settings) => web::Web::open(settings).await.map_err(|e| {
+            eprintln!("dolly: {e}");
+            e.0
+        }),
     };
     let registry = Registry::open(&directory.join("registry.db"), &settings)
         .map_err(|e| HostError(format!("cannot open the registry: {e}")))?;

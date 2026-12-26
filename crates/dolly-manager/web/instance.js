@@ -118,6 +118,8 @@ function overview({ name, act, cleanup }, content) {
     { title: t("Saved steps"), class: "number", text: ([, m]) => count(m.v) },
     { title: t("Inputs with messages"), text: ([, m]) => m.ready.join(", ") },
     { title: t("Memory"), class: "number", text: ([, m]) => (m.usage ? bytes(m.usage.memoryBytes) : "") },
+    { title: t("Metrics"), text: ([, m]) => Object.values(m.metrics ?? {}).filter((x) => x.value !== null)
+      .map((x) => `${x.summary}: ${count(x.value)}`).join("; ") },
     { title: t("Last problem"), text: ([, m]) => m.error ?? "" },
     ...(changeable ? [{ title: "", make: ([m]) => h("div", { class: "row" },
       button(t("New process"), act("restart-module", { module: m })),
@@ -199,7 +201,11 @@ function overview({ name, act, cleanup }, content) {
     waits.replaceChildren(
       ...w.interlocked.map((group) => h("li", {}, state("critical", t("{0} wait for each other. They go on only if one of them consumes a message without sending, or if a hub between them gets more capacity.", group.join(", "))))),
       ...w.waiting.map((x) => h("li", {}, state("warning", t("{0} cannot send at the moment: {1}. It waits for {2}.", x.output,
-        [...new Set(x.obstacles.map((o) => because[o.because] ?? o.because))].join(", "), x.for.join(", ") || "–")))));
+        [...new Set(x.obstacles.map((o) => because[o.because] ?? o.because))].join(", "), x.for.join(", ") || "–")))),
+      ...all.flatMap(([m, { services }]) => Object.entries(services ?? {}).filter(([, s]) => s.lastError).map(([role, s]) =>
+        h("li", {}, state("warning", t("{0} had a problem with its service {1}: {2}", m, role, s.lastError))))),
+      ...(graph?.readable ?? []).filter((r) => r.formats !== "all").map((r) => h("li", {}, state(r.formats === "none" ? "critical" : "warning",
+        r.formats === "none" ? t("{0} understands nothing of what {1} sends.", r.to, r.from) : t("{0} does not understand all formats that {1} may send.", r.to, r.from)))));
   };
   return { update };
 }

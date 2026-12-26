@@ -16,6 +16,7 @@ use crate::supervisor::{
     Assignment, Directive, ModuleStatus, Phase, STOP_GRACE, Supervised, Supervisor,
 };
 use crate::{Result, fail, new_id};
+use dolly_config::manifest::Metric;
 use dolly_config::{Deployment, Library};
 use dolly_store::{Change, Operation, Store, StoreError};
 use serde::Serialize;
@@ -567,7 +568,14 @@ impl Worker {
         let mut paused = Vec::new();
         for name in self.supervised.keys().cloned() {
             let n = name.clone();
-            if self.on_store(move |e| e.store().snapshot(&n)).await?.paused {
+            let saved = self.on_store(move |e| e.store().snapshot(&n)).await?;
+            let metrics = self.configuration.metrics(&self.library, &name);
+            if !metrics.is_empty() {
+                let state = serde_json::from_str(&saved.state).unwrap_or_default();
+                let read = |m: &Metric| json!({"summary": m.summary, "value": m.read(&state)});
+                modules[&name]["metrics"] = metrics.iter().map(|(n, m)| (n, read(m))).collect();
+            }
+            if saved.paused {
                 paused.push(name);
             }
         }

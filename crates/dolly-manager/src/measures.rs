@@ -15,6 +15,7 @@ const MEASURES: &[(&str, &str, &str)] = &[
     ("dolly_module_processes_total", "counter", "Processes the module has had since it exists"),
     ("dolly_module_memory_bytes", "gauge", "Memory used by the processes of the module"),
     ("dolly_module_cpu_seconds", "gauge", "Processor time of the processes that exist now"),
+    ("dolly_module_metric", "gauge", "A number that the package of the module declares"),
     ("dolly_queue_messages", "gauge", "Messages waiting in an output, a hub, or for an input"),
     ("dolly_queue_bytes", "gauge", "Their size"),
     ("dolly_hub_messages_total", "counter", "Messages published on the hub since it exists"),
@@ -73,6 +74,11 @@ pub fn samples(status: &Value) -> Vec<Sample> {
         s.add("dolly_module_processes_total", &labels, number(&m["gen"]));
         s.add("dolly_module_memory_bytes", &labels, number(&m["usage"]["memoryBytes"]));
         s.add("dolly_module_cpu_seconds", &labels, number(&m["usage"]["cpuMs"]) / 1000.0);
+        for (metric, declared) in entries(&m["metrics"]) {
+            if let Some(value) = declared["value"].as_f64() {
+                s.add("dolly_module_metric", &[("module", name), ("metric", metric)], value);
+            }
+        }
     }
     let levels = &worker["levels"];
     for (kind, section) in [("output", "outputs"), ("hub", "hubs"), ("input", "inputs")] {
@@ -129,7 +135,9 @@ mod tests {
     fn a_status_becomes_text_for_prometheus() {
         let level = json!({"items": 2, "bytes": 30});
         let worker = json!({"cfg": 3,
-            "modules": {"A": {"phase": "ready", "v": 7, "gen": 2, "usage": {"cpuMs": 1500}}},
+            "modules": {"A": {"phase": "ready", "v": 7, "gen": 2, "usage": {"cpuMs": 1500},
+                "metrics": {"sum": {"summary": "Sum", "value": -2.5},
+                    "none": {"summary": "Not there yet", "value": null}}}},
             "levels": {"outputs": {"A.x": level}, "loops": [[["A", "B"], 5]], "file_bytes": 4096}});
         let status = json!({"name": "one", "wanted": "running", "observed": {"ready": true},
             "worker": worker});
@@ -138,11 +146,13 @@ mod tests {
             "# TYPE dolly_module_steps_total counter",
             "dolly_module_steps_total{instance=\"one\",module=\"A\"} 7",
             "dolly_module_cpu_seconds{instance=\"one\",module=\"A\"} 1.5",
+            "dolly_module_metric{instance=\"one\",metric=\"sum\",module=\"A\"} -2.5",
             "dolly_queue_messages{instance=\"one\",name=\"A.x\",queue=\"output\"} 2",
             "dolly_loop_budget_remaining{instance=\"one\",members=\"A,B\"} 5",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
+        assert!(!text.contains("metric=\"none\""));
         let stopped = json!({"name": "a\"b", "wanted": "stopped", "worker": null});
         let text = as_text(&samples(&stopped));
         assert!(text.contains("dolly_instance_ready{instance=\"a\\\"b\"} 0"));

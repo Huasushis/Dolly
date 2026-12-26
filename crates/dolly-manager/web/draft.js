@@ -14,8 +14,6 @@ export const splitAddress = (address) => {
   return dot < 0 ? [address, ""] : [address.slice(0, dot), address.slice(dot + 1)];
 };
 
-export const isName = (text) => /^[A-Za-z][A-Za-z0-9_-]{0,62}$/.test(text);
-
 const byRelease = (a, b) => {
   const [x, y] = [a, b].map((p) => p.release.split(".").map(Number));
   return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
@@ -108,14 +106,6 @@ export class Draft {
       .flatMap((h) => h[side === "in" ? "to" : "from"])
       .map(splitAddress).filter(([box]) => box === name).map(([, port]) => port);
     return [...new Set([...offered, ...used])];
-  }
-
-  /** The port of a module that a port in the drawing stands for. */
-  inner(address, side) {
-    const [name, port] = splitAddress(address);
-    const copy = this.section("copies")[name];
-    const found = copy && this.section("components")[copy.component]?.ports?.[side]?.[port];
-    return found ? `${name}-${found}` : address;
   }
 
   freeName(wanted) {

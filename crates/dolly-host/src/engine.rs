@@ -185,6 +185,9 @@ pub struct Counters {
     pub failed: u64,
     pub slow: u64,
     pub longest_step_ms: u64,
+    /// The longest time that a module had something to do and waited for its
+    /// turn, because others were served. Pauses after failures count as well.
+    pub longest_wait_ms: u64,
     pub flushes: u64,
     pub flushing_micros: u64,
     pub longest_flush_ms: u64,
@@ -235,6 +238,8 @@ pub struct Engine {
     /// Consecutive temporary failures, for the length of the pause.
     failures: u32,
     tidy_after: Option<Instant>,
+    /// Since when modules wait for a turn: for a step, and for an exchange.
+    waiting: [BTreeMap<String, u64>; 2],
     seats: BTreeMap<String, Arc<Seat>>,
     /// The same, for other threads.
     shared: Seats,
@@ -358,6 +363,7 @@ pub fn start(
         pending: BTreeMap::new(),
         held_back: Held::default(),
         private_first: true,
+        waiting: Default::default(),
         held: false,
         failures: 0,
         tidy_after: None,
@@ -471,6 +477,7 @@ impl Engine {
             // Otherwise the module was removed, and nobody waits for the answer.
             Command::Work { module, work } if self.seats.contains_key(&module) => {
                 self.private.request(&module).expect("known module");
+                self.begin_to_wait(0, &module);
                 self.pending.entry(module).or_default().push_back(work);
             }
             Command::Work { .. } => {}
@@ -489,6 +496,21 @@ impl Engine {
     fn offer(&mut self, module: &str) {
         if !self.held && self.store.can_exchange(module) {
             self.exchange.request(&module.to_string()).expect("known module");
+            self.begin_to_wait(1, module);
+        }
+    }
+
+    fn begin_to_wait(&mut self, kind: usize, module: &str) {
+        if !self.waiting[kind].contains_key(module) {
+            let now = self.now();
+            self.waiting[kind].insert(module.into(), now);
+        }
+    }
+
+    fn end_wait(&mut self, kind: usize, module: &str, now: u64) {
+        if let Some(since) = self.waiting[kind].remove(module) {
+            let waited = Duration::from_nanos(now.saturating_sub(since)).as_millis() as u64;
+            self.counters.longest_wait_ms = self.counters.longest_wait_ms.max(waited);
         }
     }
 
@@ -502,6 +524,7 @@ impl Engine {
             self.private_first = false;
             let ticket =
                 self.private.grant(now).expect("nobody holds the thread").expect("eligible");
+            self.end_wait(0, &ticket.id, now);
             let result = self.work(&ticket.id);
             let end = self.finish(&ticket, true);
             return result.map(|kind| self.observe(ticket, end, kind)).map(|()| true);
@@ -510,6 +533,7 @@ impl Engine {
             self.private_first = true;
             let ticket =
                 self.exchange.grant(now).expect("nobody holds the thread").expect("eligible");
+            self.end_wait(1, &ticket.id, now);
             let result = self.move_one(&ticket.id);
             let end = self.finish(&ticket, false);
             return result.map(|kind| self.observe(ticket, end, kind)).map(|()| true);
@@ -522,6 +546,9 @@ impl Engine {
         let more = private && self.pending.contains_key(&ticket.id);
         let arbiter = if private { &mut self.private } else { &mut self.exchange };
         arbiter.finish(ticket, end, more).expect("the ticket is current");
+        if more {
+            self.begin_to_wait(0, &ticket.id);
+        }
         let took = Duration::from_nanos(end - ticket.start);
         self.counters.slow += u64::from(took > SLOW_STEP);
         self.counters.longest_step_ms = self.counters.longest_step_ms.max(took.as_millis() as u64);
@@ -604,6 +631,7 @@ impl Engine {
                 let until = self.now() + pause.as_nanos() as u64;
                 self.exchange.limit(&id, until).expect("known module");
                 self.exchange.request(&id).expect("known module");
+                self.begin_to_wait(1, module);
                 return Ok(EventKind::Rejected(ErrorCode::Busy));
             }
             Err(e) => return Err(e),
@@ -806,6 +834,7 @@ impl Engine {
     /// Stops all further exchanges. Commits are still accepted.
     pub fn hold(&mut self) {
         self.held = true;
+        self.waiting[1].clear();
         for module in self.seats.keys() {
             self.exchange.allow(module, false).expect("known module");
         }

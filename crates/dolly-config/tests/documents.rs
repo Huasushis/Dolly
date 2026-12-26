@@ -1,5 +1,6 @@
 //! Manifests, templates, deployment files and the package directory.
 
+use dolly_config::manifest::Metric;
 use dolly_config::{Deployment, Library, Manifest, Template};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -202,6 +203,9 @@ fn faulty_manifests_are_refused() {
         ("/fields/mode", json!({"kind": "choice", "options": ["a", "a"], "default": "a"})),
         ("/fields/mode", json!({"kind": "choice", "options": ["a"], "default": "b"})),
         ("/fields/note", json!({"kind": "text", "maxLength": 3, "default": "long"})),
+        ("/metrics/sum/at", json!("total")),
+        ("/metrics/sum/at", json!("/a~2")),
+        ("/metrics/sum/summary", json!("")),
         ("/services/scale/protocol", json!("scale 1")),
         ("/unknown", json!(1)),
     ];
@@ -210,6 +214,21 @@ fn faulty_manifests_are_refused() {
         set(&mut m, path, value.clone());
         assert!(check(&m).is_err(), "{path} = {value}");
     }
+}
+
+#[test]
+fn a_metric_is_a_number_somewhere_in_the_state() {
+    let state = json!({"total": {"a/b": 7}, "list": [1.5, "two"]});
+    let read = |at: &str, state: &Value| {
+        Metric { summary: "Some number".into(), at: at.into() }.read(state)
+    };
+    assert_eq!(read("/total/a~1b", &state), Some(7.0));
+    assert_eq!(read("/list/0", &state), Some(1.5));
+    assert_eq!(read("", &json!(-3)), Some(-3.0));
+    for nothing in ["", "/total", "/list/1", "/list/2", "/absent"] {
+        assert_eq!(read(nothing, &state), None, "{nothing}");
+    }
+    assert_eq!(read("", &Value::Null), None);
 }
 
 #[test]

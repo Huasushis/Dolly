@@ -324,6 +324,7 @@ fn run(pairs: usize, bytes: usize, pattern: Pattern, seconds: f64, seed: u64) ->
         "writtenPerMessage": (after.1 - before.1) / messages.max(1) as u64,
         "peakMemoryMiB": peak_memory(), "idleGrants": counters.idle, "missed": counters.missed, "failed": counters.failed,
         "longestStepMs": counters.longest_step_ms, "longestFlushMs": counters.longest_flush_ms,
+        "longestWaitMs": counters.longest_wait_ms,
         "meanFlushMs": (counters.flushing_micros as f64 / counters.flushes.max(1) as f64 / 10.0).round() / 100.0,
         "commitsPerFlush": (counters.commits as f64 / counters.flushes.max(1) as f64 * 10.0).round() / 10.0,
     });

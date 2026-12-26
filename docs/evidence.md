@@ -13,6 +13,7 @@ python3 conformance/check_all.py
 - [Confinement](#confinement)
 - [Changes while modules work](#changes-while-modules-work)
 - [Many instances](#many-instances)
+- [Web console](#web-console)
 - [Speed](#speed)
 - [What was not checked](#what-was-not-checked)
 
@@ -103,6 +104,9 @@ succeed.
 - A receiver is replaced by two others while messages flow. Every module checks the
   numbers it receives itself. None is absent or repeated, and modules that are not
   concerned keep their process.
+- A message that was sent, but is not on the hub yet, still reaches a receiver that is
+  about to be disconnected. This was wrong at first, and was found by the check of the
+  web console on a busy machine.
 - A receiver that consumes nothing holds up the change until its time is over.
   Afterwards everything is as before. With `--discard` the change happens, and the
   number of lost messages is reported.
@@ -127,7 +131,12 @@ All of this is checked with workers as services of systemd, and as plain process
 - If the manager is killed in the middle of a start, there is exactly one worker
   afterwards.
 - A repeated command acts once. An outdated one is refused.
-- Connections change while the instance runs, also when a module has failed.
+- Connections change while the instance runs, also when a module has failed. A
+  receiver comes and goes 20 times while two senders never stop, and every message is
+  counted once.
+- An instance goes back to an earlier version of its configuration.
+- Everything that can be looked at gives the same kind of answer for a running and a
+  stopped instance.
 - A worker that ends three times within a minute stays off.
 - If the lock of a directory is held by an unknown process, nothing is started.
 
@@ -136,7 +145,8 @@ All of this is checked with workers as services of systemd, and as plain process
 `check_web.py` first speaks HTTP like an attacker would. Requests are refused that name
 another host, come from another site or port, have no cookie or no token, mix those of
 two sessions, use a code twice, or ask for something the session has no right to. A
-session that was closed gets nothing more.
+session that was closed gets nothing more. If the port of the console is taken, the manager
+works without it.
 
 Then it uses the console in a real Firefox without a window: it draws an instance, connects
 modules with the pointer and with the keyboard, permits a loop, starts and changes
@@ -149,15 +159,15 @@ missing.
 ## Speed
 
 Expect some hundred to about a thousand messages per second and instance on an
-ordinary computer. From sending to consumption it takes 10 to 25 milliseconds at
-moderate load, and longer with many modules and messages of 4 KiB or more. The
-limit is the storage device, not the processor: every step
-is on the device before the module is told so. How long that takes varies
-greatly, here between 3 and 25 milliseconds on average, at worst 829.
+ordinary computer. From sending to consumption it takes 5 to 35 milliseconds at
+moderate load, and more than 100 with 64 pairs and messages of 128 KiB. The limit is the
+storage device, not the processor: every step is on the device before the module is told
+so. How long that takes varies greatly, here between 1 and 14 milliseconds on average, at
+worst 612.
 
 Measured on 26 December 2026 with version 0.1.0 on an Intel Core Ultra 7 265 with
-20 threads and Linux 7.3.8, on the btrfs file system of an SSD, while the computer
-was also used for other things. The raw results are in
+Linux 7.3.8, on the btrfs file system of an SSD. The program was limited to 4 of the 20
+processors, and the computer was also used for other things. The raw results are in
 [evidence/benchmark.jsonl](../evidence/benchmark.jsonl). To repeat it:
 
 ```sh
@@ -177,17 +187,23 @@ rounds, unless the column says otherwise.
 
 Median of the rounds, and the lowest and highest.
 
-| Pairs | Bytes | Messages/s | Processor | Memory MiB | Written per message KiB | Commits per flush | Flush ms |
-|---|---|---|---|---|---|---|---|
-| 1 | 64 | 251 (130 to 283) | 12 % | 6 | 124 | 2.0 | 3.46 (3.08 to 6.99) |
-| 1 | 4096 | 81 (38 to 93) | 6 % | 6 | 149 | 2.0 | 11.1 (9.6 to 24.68) |
-| 1 | 131072 | 168 (44 to 244) | 17 % | 8 | 286 | 2.0 | 4.42 (2.91 to 17.97) |
-| 8 | 64 | 1113 (840 to 1197) | 20 % | 7 | 65 | 15.0 | 4.39 (4.03 to 6.3) |
-| 8 | 4096 | 735 (633 to 1110) | 20 % | 7 | 89 | 14.6 | 6.28 (3.92 to 7.6) |
-| 8 | 131072 | 264 (162 to 297) | 25 % | 13 | 305 | 12.4 | 9.08 (7.1 to 16.72) |
-| 64 | 64 | 1173 (493 to 1722) | 24 % | 8 | 62 | 27.0 | 6.43 (3.98 to 16.42) |
-| 64 | 4096 | 815 (386 to 1109) | 20 % | 9 | 89 | 24.3 | 8.07 (6.57 to 15.74) |
-| 64 | 131072 | 176 (125 to 495) | 20 % | 34 | 330 | 13.2 | 15.47 (4.63 to 21.61) |
+| Pairs | Bytes | Messages/s | Processor | Memory MiB | Written per message KiB | Commits per flush | Flush ms | Longest wait for a turn ms |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 64 | 373 (119 to 596) | 15 % | 7 | 124 | 2.0 | 2.33 (1.43 to 7.66) | 17 |
+| 1 | 4096 | 274 (253 to 292) | 14 % | 7 | 145 | 2.0 | 3.11 (2.87 to 3.39) | 10 |
+| 1 | 131072 | 216 (205 to 245) | 21 % | 9 | 286 | 2.0 | 3.3 (2.88 to 3.46) | 3 |
+| 8 | 64 | 1270 (1087 to 1300) | 20 % | 8 | 65 | 15.0 | 3.84 (3.75 to 4.8) | 21 |
+| 8 | 4096 | 910 (767 to 1140) | 21 % | 8 | 89 | 15.0 | 4.95 (3.88 to 6.12) | 38 |
+| 8 | 131072 | 303 (230 to 391) | 24 % | 14 | 301 | 12.9 | 8.24 (6.42 to 11.6) | 69 |
+| 64 | 64 | 962 (894 to 1719) | 20 % | 8 | 62 | 26.6 | 8.23 (4.19 to 8.88) | 1031 |
+| 64 | 4096 | 940 (707 to 1457) | 22 % | 9 | 89 | 24.4 | 6.91 (4.21 to 10.2) | 1032 |
+| 64 | 131072 | 359 (200 to 467) | 29 % | 37 | 333 | 16.4 | 6.78 (5.01 to 14.03) | 1152 |
+
+With 64 pairs, 128 modules take turns, and all of them want to work all the time. The
+longest wait for a turn is then about a second. It is as long after a burst (1.2 seconds)
+and with slow receivers (1.0), 0.8 seconds at 70 percent, and 0.3 seconds at 30 percent.
+With 8 pairs it never exceeded 0.15 seconds. [Architecture](architecture.md#who-is-next)
+explains why.
 
 ### From the planned moment of sending until consumed
 
@@ -195,15 +211,15 @@ Milliseconds, p50 / p95 / p99.
 
 | Pairs | Bytes | steady 30% | steady 70% | steady 110% | burst 30% | slow receiver |
 |---|---|---|---|---|---|---|
-| 1 | 64 | 7.6 / 12.1 / 12.9 | 12.4 / 29.2 / 32.6 | 71.0 / 150 / 179 | 29.3 / 51.6 / 55.8 | 295 / 509 / 526 |
-| 1 | 4096 | 13.9 / 25.0 / 36.3 | 24.2 / 43.6 / 55.2 | 58.0 / 86.7 / 89.9 | 57.9 / 98.4 / 121 | 152 / 228 / 232 |
-| 1 | 131072 | 12.0 / 23.3 / 40.1 | 13.0 / 29.9 / 33.2 | 111 / 197 / 200 | 38.1 / 124 / 141 | 155 / 258 / 261 |
-| 8 | 64 | 11.9 / 21.1 / 31.7 | 13.9 / 28.9 / 32.1 | 43.5 / 196 / 224 | 41.9 / 69.5 / 75.2 | 173 / 258 / 267 |
-| 8 | 4096 | 11.5 / 22.5 / 32.6 | 19.6 / 36.9 / 41.7 | 31.4 / 44.6 / 47.8 | 45.1 / 85.7 / 86.5 | 135 / 214 / 229 |
-| 8 | 131072 | 17.1 / 42.7 / 53.4 | 15.9 / 36.3 / 40.3 | 28.4 / 63.8 / 68.2 | 92.4 / 168 / 168 | 23.3 / 44.9 / 46.7 |
-| 64 | 64 | 21.2 / 44.1 / 49.4 | 23.0 / 55.3 / 79.6 | 31.5 / 457 / 490 | 203 / 331 / 341 | 27.0 / 41.2 / 49.6 |
-| 64 | 4096 | 32.2 / 85.2 / 90.8 | 71.7 / 119 / 138 | 91.3 / 725 / 854 | 485 / 830 / 858 | 54.5 / 381 / 611 |
-| 64 | 131072 | 272 / 397 / 397 | 195 / 382 / 382 | 335 / 603 / 912 | 785 / 1344 / 1353 | 291 / 440 / 440 |
+| 1 | 64 | 5.6 / 10.1 / 14.4 | 5.1 / 7.6 / 9.8 | 8.1 / 10.4 / 55.6 | 12.9 / 20.9 / 30.2 | 308 / 565 / 587 |
+| 1 | 4096 | 8.2 / 10.0 / 14.6 | 9.0 / 16.2 / 20.2 | 58.7 / 98.9 / 102 | 23.3 / 37.6 / 44.3 | 310 / 569 / 592 |
+| 1 | 131072 | 9.5 / 19.5 / 21.6 | 10.3 / 20.7 / 24.7 | 82.7 / 162 / 163 | 28.2 / 51.4 / 57.1 | 302 / 518 / 533 |
+| 8 | 64 | 10.5 / 26.6 / 37.9 | 11.9 / 31.3 / 41.5 | 52.3 / 104 / 122 | 30.5 / 55.0 / 59.1 | 226 / 354 / 364 |
+| 8 | 4096 | 11.6 / 29.5 / 37.0 | 13.4 / 26.1 / 31.0 | 64.0 / 142 / 153 | 38.7 / 70.5 / 75.4 | 172 / 263 / 267 |
+| 8 | 131072 | 18.7 / 46.9 / 51.9 | 18.8 / 45.1 / 54.3 | 24.3 / 144 / 161 | 84.5 / 182 / 190 | 46.6 / 92.9 / 107 |
+| 64 | 64 | 34.1 / 57.4 / 69.2 | 33.8 / 59.7 / 78.6 | 44.2 / 76.7 / 94.3 | 310 / 474 / 491 | 33.5 / 60.0 / 70.0 |
+| 64 | 4096 | 22.0 / 73.6 / 73.6 | 29.1 / 83.8 / 90.7 | 99.6 / 642 / 870 | 240 / 405 / 412 | 44.5 / 67.1 / 77.2 |
+| 64 | 131072 | 119 / 185 / 185 | 129 / 207 / 215 | 115 / 399 / 649 | 713 / 1240 / 1246 | 287 / 400 / 570 |
 
 ### Where the time goes at 70 %
 
@@ -211,35 +227,35 @@ Milliseconds, p50 / p99.
 
 | Pairs | Bytes | until saved | until on the hub | until received | until consumed |
 |---|---|---|---|---|---|
-| 1 | 64 | 7.8 / 27.5 | 0.0 / 0.0 | 0.0 / 0.0 | 3.9 / 15.0 |
-| 1 | 4096 | 13.3 / 39.8 | 0.0 / 0.0 | 0.0 / 0.0 | 8.8 / 27.0 |
-| 1 | 131072 | 8.7 / 23.8 | 0.0 / 0.0 | 0.0 / 6.8 | 4.8 / 13.5 |
-| 8 | 64 | 9.0 / 24.4 | 0.0 / 7.6 | 0.0 / 0.0 | 5.1 / 16.6 |
-| 8 | 4096 | 11.8 / 31.0 | 0.0 / 0.0 | 0.0 / 0.0 | 6.8 / 21.6 |
-| 8 | 131072 | 10.4 / 35.2 | 0.0 / 12.7 | 0.0 / 12.8 | 5.2 / 16.4 |
-| 64 | 64 | 11.3 / 50.4 | 0.0 / 24.2 | 0.0 / 8.2 | 6.7 / 29.2 |
-| 64 | 4096 | 28.7 / 97.3 | 0.0 / 56.2 | 0.0 / 15.7 | 18.7 / 58.0 |
-| 64 | 131072 | 103 / 361 | 28.0 / 93.5 | 0.0 / 61.8 | 30.9 / 68.5 |
+| 1 | 64 | 3.4 / 6.9 | 0.0 / 0.0 | 0.0 / 0.0 | 1.8 / 4.5 |
+| 1 | 4096 | 5.7 / 14.1 | 0.0 / 0.0 | 0.0 / 0.0 | 3.4 / 9.8 |
+| 1 | 131072 | 6.8 / 17.1 | 0.0 / 7.1 | 0.0 / 0.0 | 3.6 / 11.0 |
+| 8 | 64 | 7.5 / 33.5 | 0.0 / 7.9 | 0.0 / 0.0 | 4.2 / 23.3 |
+| 8 | 4096 | 8.4 / 24.1 | 0.0 / 0.0 | 0.0 / 0.0 | 4.7 / 16.6 |
+| 8 | 131072 | 12.0 / 37.2 | 0.0 / 12.7 | 0.0 / 12.8 | 5.4 / 19.1 |
+| 64 | 64 | 17.7 / 52.9 | 0.0 / 34.3 | 0.0 / 9.6 | 9.6 / 31.9 |
+| 64 | 4096 | 13.6 / 54.7 | 0.0 / 48.4 | 0.0 / 10.8 | 7.7 / 37.8 |
+| 64 | 131072 | 58.5 / 175 | 15.4 / 123 | 0.0 / 47.6 | 18.5 / 49.2 |
 
 ### Overload at 110 %
 
 | Pairs | Bytes | Messages/s | Most waiting messages | Longest time to drain ms |
 |---|---|---|---|---|
-| 1 | 64 | 209 | 3 | 24 |
-| 1 | 4096 | 82 | 3 | 30 |
-| 1 | 131072 | 141 | 2 | 61 |
-| 8 | 64 | 962 | 22 | 36 |
-| 8 | 4096 | 690 | 21 | 29 |
-| 8 | 131072 | 268 | 16 | 17 |
-| 64 | 64 | 766 | 270 | 91 |
-| 64 | 4096 | 466 | 250 | 102 |
-| 64 | 131072 | 173 | 35 | 90 |
+| 1 | 64 | 407 | 2 | 116 |
+| 1 | 4096 | 271 | 3 | 12 |
+| 1 | 131072 | 215 | 2 | 12 |
+| 8 | 64 | 1236 | 27 | 25 |
+| 8 | 4096 | 941 | 19 | 43 |
+| 8 | 131072 | 254 | 16 | 18 |
+| 64 | 64 | 1045 | 488 | 115 |
+| 64 | 4096 | 814 | 223 | 150 |
+| 64 | 131072 | 322 | 65 | 30 |
 
 At 110 percent the senders have to wait, and the time counts from the moment a
 message should have been sent. The queues stay within their limits, and are empty
-again within a tenth of a second after sending stops.
+again within 0.15 seconds after sending stops.
 
-270 runs, 97350 messages, each consumed once. Failed transactions: 0. Grants without effect: 0. Longest single step: 442 ms. Longest flush: 829 ms.
+270 runs, 122064 messages, each consumed once. Failed transactions: 0. Grants without effect: 0. Longest single step: 277 ms. Longest flush: 612 ms.
 "Grants without effect" are turns that a module got although it had nothing to do.
 
 ## What was not checked
