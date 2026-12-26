@@ -187,7 +187,7 @@ def granted(site, attack):
                 "folders": {"M": {"read": str(read), "write": str(write)}},
                 "secrets": {"M": {"key": str(site.root / "key")}},
             }
-            report, _ = attack.run("granted", deployment)
+            report, data = attack.run("granted", deployment)
     finally:
         path.unlink()
         with contextlib.suppress(OSError):
@@ -205,6 +205,8 @@ def granted(site, attack):
         "given addresses": {"web": f"127.0.0.1:{attack.port}", "named": f"::1:{six[1]}",
                             "local": "/services/local"},
     })
+    log = (data.parents[2] / "logs/M.log").read_text()
+    assert "key is [secret key]" in log and "s3cret" not in log, log
     assert (write / "written").read_text() == "x" and not (read / "written").exists()
     print("ok  with grants: 3 services, 2 folders and a secret, and nothing beside them")
 

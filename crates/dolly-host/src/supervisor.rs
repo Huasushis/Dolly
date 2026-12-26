@@ -220,6 +220,7 @@ impl Supervisor {
                 }
                 Exit::Asked(Intent::Stop) => break,
                 Exit::Failed(reason) => {
+                    let reason = self.log.without_secrets(&reason);
                     self.log.host(&format!("failed: {reason}"));
                     let now = Instant::now();
                     failures.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);

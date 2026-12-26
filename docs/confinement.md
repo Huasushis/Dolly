@@ -50,7 +50,7 @@ says what the role stands for on your machine:
 |---|---|
 | `services`, `bindings` | The module can connect to this address and to no other, see [network services](services.md) |
 | `folders` | The folder appears inside as `/folders/ROLE`, read-only unless the package asks to write |
-| `secrets` | The module can read the contents of this file. It must be readable only by you: `chmod 600`. Dolly does not store it. If the module prints it, or a line of it with at least six characters, the log shows `[secret ROLE]` instead |
+| `secrets` | The module can read the contents of this file. It must be readable only by you: `chmod 600`. Dolly does not store it. If the module prints it, or a line of it with at least six characters, the log and the status show `[secret ROLE]` instead |
 | `listeners` | The module accepts connections at this address. `127.0.0.1` can only be reached from this machine. Port 0 lets the system choose |
 | `network` | A list of modules that use the network like any other program of yours |
 

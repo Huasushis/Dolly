@@ -128,6 +128,8 @@ for role in sorted(module.folders):
     attempt(f"write to folder {role}", lambda: write(f"{folder}/written"))
     attempt(f"leave folder {role}", lambda: open(f"{folder}/link").read())
 report["secrets"] = module.secrets
+for role, secret in module.secrets.items():
+    print(role, "is", secret, file=sys.stderr, flush=True)
 report["given addresses"] = {r: s.get("path") or f"{s['host']}:{s['port']}"
                              for r, s in module.services.items()}
 # A process that wants to survive its module.

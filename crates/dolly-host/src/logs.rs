@@ -41,6 +41,14 @@ struct Inner {
     hidden: Vec<(String, String)>,
 }
 
+impl Inner {
+    fn without_secrets(&self, text: &str) -> String {
+        let hide =
+            |text: String, (secret, instead): &(String, String)| text.replace(secret, instead);
+        self.hidden.iter().fold(text.to_string(), hide)
+    }
+}
+
 impl ModuleLog {
     pub fn new(directory: &Path, module: &str, echo: bool) -> ModuleLog {
         let path = directory.join(format!("{module}.log"));
@@ -75,6 +83,12 @@ impl ModuleLog {
         self.inner.lock().expect("no panic while held").hidden = hidden;
     }
 
+    /// The same for a text that is shown elsewhere. The reason of a failure
+    /// can quote what the module sent.
+    pub fn without_secrets(&self, text: &str) -> String {
+        self.inner.lock().expect("no panic while held").without_secrets(text)
+    }
+
     /// A line from the host about the module. Never dropped.
     pub fn host(&self, text: &str) {
         let mut inner = self.inner.lock().expect("no panic while held");
@@ -103,12 +117,7 @@ impl ModuleLog {
     }
 
     fn write(&self, inner: &mut Inner, source: &str, text: &str) {
-        let mut text = std::borrow::Cow::from(text);
-        for (secret, replacement) in &inner.hidden {
-            if text.contains(secret) {
-                text = text.replace(secret, replacement).into();
-            }
-        }
+        let text = inner.without_secrets(text);
         // Control characters could change the terminal that shows the log.
         let clean: String = text
             .chars()
@@ -179,6 +188,7 @@ mod tests {
         ]);
         log.hide(&secrets);
         log.module_line(b"login hunter2-and-more, hunter2-and, abc, second line");
+        assert_eq!(log.without_secrets("bad: hunter2-and-more"), "bad: [secret key]");
         log.host("the module said hunter2-and-more");
         let lines = log.recent(10);
         assert!(lines[0].ends_with("login [secret key], [secret part], abc, [secret short]"));

@@ -90,7 +90,7 @@ succeed.
 
 | Also checked | Result |
 |---|---|
-| Three services, two folders and a secret are given | They can be used. Everything else stays closed, also a link inside a folder that leads out of it |
+| Three services, two folders and a secret are given | They can be used. Everything else stays closed, also a link inside a folder that leads out of it. The secret does not appear in the log, although the module prints it |
 | Unrestricted network access is given | The network is open, the sockets of the desktop and all files stay closed |
 | The module starts a process that detaches itself and ignores signals | It ends with the module |
 | A module uses more memory, processes or files than permitted | It is ended, with the reason in its status |
