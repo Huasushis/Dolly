@@ -35,7 +35,7 @@ is compared.
 | An error or the end of the process at any point of any transaction | `dolly-store/tests/faults.rs` stops each kind of transaction before and after every single write. Afterwards either everything or nothing is there |
 | Power failure | The same file cuts the log at various places after the last flush, 60 variants. The steps reported as saved are always there, and the rest is a state that existed |
 | The host is killed | `check_run.py` kills it 25 times at random moments. All messages are counted exactly once |
-| The file system is full | `check_full_disk.py` fills a small file system three times down to the last byte while an instance is running. It waits, continues when there is room, and counts correctly |
+| The file system is full | `check_full_disk.py` starts an instance three times on a small file system that has no room for the log to grow. It waits, continues when there is room or can be stopped, and counts correctly |
 | A module crashes, hangs, or sends nonsense | `dolly-host/tests` |
 | A replaced process tries to change data | `dolly-host/tests/session.rs` |
 | A module leaves processes behind | `check_run.py` |

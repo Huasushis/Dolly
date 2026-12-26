@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import report_failure
+from common import report
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -60,11 +60,14 @@ def run(name, command):
     started = time.monotonic()
     done = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace")
-    result = "ok    " if done.returncode == 0 else "FAILED"
+    result = "ok     " if done.returncode == 0 else "FAILED "
+    if done.returncode == 0 and done.stdout.startswith("SKIPPED"):
+        result = "skipped"
+        report("warning", name, done.stdout)
     print(f"{result} {name} ({time.monotonic() - started:.1f} s)", flush=True)
     if done.returncode:
         print(done.stdout)
-        report_failure(name, done.stdout)
+        report("error", name, done.stdout)
     return done.returncode == 0
 
 

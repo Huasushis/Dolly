@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from common import build_binary, report_failure
+from common import build_binary, report
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "localhost/dolly"
@@ -183,5 +183,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        report_failure("containers", traceback.format_exc())
+        report("error", "containers", traceback.format_exc())
         raise

@@ -2,6 +2,7 @@
 module, and the cases of the example packages."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,25 @@ def run(package):
     return not failed
 
 
+def scaffold(language, directory):
+    """A new package, created as a module author would. The Rust one uses the
+    library from this directory instead of the published one."""
+    package = directory / f"new-{language}"
+    subprocess.run([DOLLY, "module", "new", package, "--language", language], check=True,
+                   stdout=subprocess.DEVNULL)
+    if language != "rust":
+        return package
+    manifest = package / "Cargo.toml"
+    published = 'git = "https://github.com/Huasushis/Dolly"'
+    text = manifest.read_text()
+    assert published in text, text
+    manifest.write_text(text.replace(published, f"path = {json.dumps(str(ROOT / 'sdk/rust'))}"))
+    environment = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target/scaffold")}
+    subprocess.run(["sh", package / "build.sh"], check=True, env=environment,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return package / "package"
+
+
 if __name__ == "__main__":
     DOLLY = build_binary("dolly-cli", "dolly")
     examples = [*sorted((ROOT / "examples/packages").iterdir()), ROOT / "conformance/minimal"]
@@ -58,5 +78,6 @@ if __name__ == "__main__":
                 raise SystemExit(f"{copy} differs from {original}")
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
         packages = [assemble(language, Path(directory)) for language in ("python", "node", "rust")]
-        ok = all(list(pool.map(run, packages + examples)))
+        new = [scaffold(language, Path(directory)) for language in ("python", "node", "rust")]
+        ok = all(list(pool.map(run, packages + new + examples)))
     sys.exit(0 if ok else 1)

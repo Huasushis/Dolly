@@ -7,5 +7,8 @@ edition = "2024"
 name = "module"
 path = "src/main.rs"
 
+# Makes this directory independent of a Cargo workspace around it.
+[workspace]
+
 [dependencies]
 dolly-module = { git = "https://github.com/Huasushis/Dolly" }
