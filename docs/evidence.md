@@ -263,4 +263,5 @@ again within 0.15 seconds after sending stops.
 - Real power failures, and storage devices that report too early.
 - Other systems than Linux on x86-64.
 - Operation over weeks.
+- The web console in other browsers than Firefox.
 - Errors in the kernel or in bubblewrap that would let a module break out.
