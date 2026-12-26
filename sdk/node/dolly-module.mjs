@@ -32,6 +32,10 @@ export const VERSION = "1.0.0";
 const MAX_FRAME = 1 << 20;
 const MAX_WAIT_MS = 60_000;
 const MAX_IN_FLIGHT = 8;
+const CHUNK = 65_536;
+
+/** Format of the entries of a message that are attachments. */
+export const BYTES = "bytes/1";
 
 /** The host refused a request. Nothing was changed. */
 export class Refused extends Error {
@@ -50,6 +54,47 @@ export class Disconnected extends Error {
   }
 }
 
+/**
+ * Contents that are too large for a message, such as an image.
+ *
+ * `handle` is a name for the contents. The attachment can be sent in a message
+ * or kept in the state, which stores the handle. The contents can be read while
+ * the message that brought it is waiting, and as long as the module holds it,
+ * see `Step.hold`.
+ */
+export class Attachment {
+  #connection;
+
+  constructor(connection, handle) {
+    this.#connection = connection;
+    this.handle = handle;
+  }
+
+  toJSON() {
+    return this.handle;
+  }
+
+  toString() {
+    return this.handle;
+  }
+
+  /** Resolves with the contents, or a part of them, as a `Buffer`. */
+  async read(offset = 0, length = Infinity) {
+    const parts = [];
+    while (length > 0) {
+      const answer = await this.#connection.request("read", {
+        attachment: this.handle, offset, length: Math.min(length, CHUNK),
+      });
+      const data = Buffer.from(answer.data, "base64");
+      parts.push(data);
+      offset += data.length;
+      length -= data.length;
+      if (data.length === 0 || offset >= answer.size) break;
+    }
+    return Buffer.concat(parts);
+  }
+}
+
 /** Finds what JSON or the host would reject, while the caller is known. */
 function check(value, path) {
   switch (typeof value) {
@@ -65,7 +110,7 @@ function check(value, path) {
       }
       return;
     case "object":
-      if (value === null) return;
+      if (value === null || value instanceof Attachment) return;
       if (Array.isArray(value)) {
         for (let i = 0; i < value.length; i++) check(value[i], `${path}[${i}]`);
         return;
@@ -191,25 +236,32 @@ export class Step {
   #module;
   kept = false;
   sent = null;
+  /** Handles of the attachments this module holds. */
+  held;
 
-  constructor(module, state, message) {
+  constructor(module, state, message = null, action = null, held = []) {
     this.#module = module;
+    this.held = new Set(held);
     /** The saved state of this module: any JSON value, `null` at first. */
     this.state = state;
     /**
      * The message this step is about, or `null`:
      * `port`, `ref` (the same after a restart, so it can serve as a key that
-     * keeps an external action from being carried out twice), `data`, `type`,
+     * keeps an external effect from happening twice), `data`, `type`,
      * `alt`, and `missing` (entries in a format this input does not accept).
+     * Entries in the format `bytes/1` are `Attachment`.
      */
     this.message = message;
+    /** What an operator asked for, in handlers for actions: `name`, `values`. */
+    this.action = action;
   }
 
   /**
    * Sends a message when the step is saved. At most one per step. `type` names
    * the format of entries that are neither plain text nor plain JSON. `alt`
-   * describes entries for readers that do not know their format. Nothing is
-   * sent if the output is not connected.
+   * describes entries for readers that do not know their format. An
+   * `Attachment` needs no `type`. Nothing is sent if the output is not
+   * connected.
    */
   send(port, data, { type, alt } = {}) {
     if (this.sent) throw new Error("a step can send one message; keep the rest in the state");
@@ -217,16 +269,29 @@ export class Step {
       throw new RangeError(`"${port}" is not an output of this module`);
     }
     const value = { data };
-    if (type && Object.keys(type).length > 0) value.type = type;
+    const attachments = Object.keys(data).filter((k) => data[k] instanceof Attachment);
+    type = { ...Object.fromEntries(attachments.map((k) => [k, BYTES])), ...type };
+    if (Object.keys(type).length > 0) value.type = type;
     if (alt && Object.keys(alt).length > 0) value.alt = alt;
     check(value, "message");
-    this.sent = { out: port, value: structuredClone(value) };
+    this.sent = { out: port, value: JSON.parse(JSON.stringify(value)) };
   }
 
   /** Leaves the message waiting. The handler is called for it again after
    * something else changed. */
   keep() {
     this.kept = true;
+  }
+
+  /** Keeps an attachment readable for this module from this step on, also
+   * after a restart, until `release`. */
+  hold(attachment) {
+    this.held.add(String(attachment));
+  }
+
+  /** Ends `hold`. Contents that nobody needs any more are deleted. */
+  release(attachment) {
+    this.held.delete(String(attachment));
   }
 }
 
@@ -302,21 +367,32 @@ export class Module {
     if (!Object.hasOwn(this.inputs, port)) {
       throw new RangeError(`"${port}" is not an input of this module`);
     }
-    this.#register(port, options.sends, handler);
+    this.#register({ port, sends: options.sends, handler });
   }
 
   /** Calls the handler while an output has room. If it does not send anything
    * it is called again after something changed. */
   onWritable(port, handler) {
-    this.#register(undefined, port, handler);
+    this.#register({ sends: port, handler });
   }
 
-  #register(port, sends, handler) {
+  /**
+   * Calls the handler when an operator asks for this action. Every action in
+   * the package manifest needs one. What was asked is in `step.action`, and is
+   * done when the step is saved. `sends` as for `onMessage`.
+   */
+  onAction(name, options, handler) {
+    if (typeof options === "function") [options, handler] = [{}, options];
+    this.#register({ action: name, sends: options.sends, handler });
+  }
+
+  #register(source) {
+    const { sends } = source;
     if (sends !== undefined && !Object.hasOwn(this.outputs, sends)) {
       throw new RangeError(`"${sends}" is not an output of this module`);
     }
     // `tried` is the control counter at which the handler had nothing to do.
-    this.#sources.push({ port, sends, handler, tried: null });
+    this.#sources.push({ ...source, tried: null });
   }
 
   /** Calls the handler once per process, before any other. */
@@ -364,6 +440,38 @@ export class Module {
       .then((value) => finished({ value }), (error) => finished({ error }));
   }
 
+  /**
+   * Stores contents that are too large for a message, a `Buffer` or
+   * `Uint8Array` of up to 1 GiB. Send the resulting `Attachment` or `Step.hold`
+   * it: otherwise it is deleted when this process ends.
+   */
+  async storeAttachment(contents) {
+    const data = Buffer.from(contents.buffer, contents.byteOffset, contents.byteLength);
+    const { attachment } = await this.#patiently("begin", { size: data.length });
+    for (let offset = 0; offset < data.length; offset += CHUNK) {
+      const chunk = data.toString("base64", offset, Math.min(offset + CHUNK, data.length));
+      await this.#patiently("put", { attachment, offset, data: chunk });
+    }
+    return this.attachment(attachment);
+  }
+
+  /** Waits while there is no room, unless the module is told to stop. */
+  async #patiently(op, parameters) {
+    for (let pause = 10; ; pause = Math.min(pause * 2, 1000)) {
+      try {
+        return await this.connection.request(op, parameters);
+      } catch (error) {
+        if (!(error instanceof Refused) || !error.retry || this.#stopping) throw error;
+        await new Promise((resolve) => setTimeout(resolve, pause));
+      }
+    }
+  }
+
+  /** The attachment with this handle, for example from the state. */
+  attachment(handle) {
+    return new Attachment(this.connection, handle);
+  }
+
   /** Whether an input or output is connected to anything in this instance. */
   connected(port) {
     const ends = this.config.connected;
@@ -383,8 +491,14 @@ export class Module {
     this.connection.onEvent = (name) => {
       if (name === "stopping" || name === "disconnected") this.stop();
     };
+    const able = this.#sources.map((s) => s.action);
+    const missing = (this.config.actions ?? []).filter((a) => !able.includes(a));
+    if (missing.length > 0) {
+      throw new Error(`no handler for the actions ${missing.join(", ")}, see Module.onAction`);
+    }
     const answer = await this.connection.request("hello", {
-      major: 1, minor: 0, features: ["events/1"], in: this.inputs, out: this.outputs,
+      major: 1, minor: 0, features: ["events/1", "actions/1", BYTES],
+      in: this.inputs, out: this.outputs,
     });
     this.#fixed = { gen: answer.gen, rev: answer.rev };
     for (const handler of this.#starting) {
@@ -435,15 +549,24 @@ export class Module {
   }
 
   async #trySource(source, now) {
-    const { port, sends, handler } = source;
+    const { port, sends, action, handler } = source;
     if (source.tried === now.clock) return false;
     if (sends !== undefined && !now.writable.includes(sends)) {
-      if (port === undefined || this.connected(sends)) return false;
+      const produces = port === undefined && action === undefined;
+      if (produces || this.connected(sends)) return false;
+    }
+    if (action !== undefined) {
+      if (now.action?.name !== action) return false;
+      const { token, name, values } = now.action;
+      return this.#step(now, handler, null, token, source, { name, values });
     }
     if (port === undefined) return this.#step(now, handler, null, undefined, source);
     if (!now.ready.includes(port)) return false;
     const head = await this.connection.request("peek", { in: port });
     const { token, ref, data, type, alt, missing } = head;
+    for (const [key, value] of Object.entries(data)) {
+      if (type[key] === BYTES) data[key] = this.attachment(value);
+    }
     return this.#step(now, handler, { port, ref, data, type, alt, missing }, token, source);
   }
 
@@ -458,9 +581,9 @@ export class Module {
     return this.#step(now, first.handler);
   }
 
-  async #step(now, handler, message = null, token, source) {
+  async #step(now, handler, message = null, token, source, action = null) {
     const before = JSON.stringify(now.state);
-    const step = new Step(this, now.state, message);
+    const step = new Step(this, now.state, message, action, now.held);
     await handler(step);
     if (step.state === undefined) step.state = null;
     check(step.state, "state");
@@ -468,7 +591,9 @@ export class Module {
     if (token !== undefined && !step.kept) command.take = token;
     if (step.sent && this.connected(step.sent.out)) command.send = step.sent;
     const moves = "take" in command || "send" in command;
-    const saves = moves || JSON.stringify(step.state) !== before;
+    const held = [...step.held].sort();
+    if (JSON.stringify(held) !== JSON.stringify([...(now.held ?? [])].sort())) command.hold = held;
+    const saves = moves || "hold" in command || JSON.stringify(step.state) !== before;
     // Do not call again until something other than this step changed.
     if (source && !moves) source.tried = now.clock + Number(saves);
     if (saves) await this.#save(command);

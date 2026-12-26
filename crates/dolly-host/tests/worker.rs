@@ -2,7 +2,7 @@
 
 use dolly_config::{Library, Template};
 use dolly_host::client::{CallError, call, worker_socket};
-use dolly_host::instance::{self, Instance};
+use dolly_host::instance::{self, Consent, Instance};
 use dolly_host::supervisor::Phase;
 use dolly_host::worker::{self, Options, Report, StopReason};
 use serde_json::{Value, json};
@@ -288,7 +288,7 @@ async fn an_operator_can_change_a_running_instance() {
         let mut other = template.clone();
         other["hubs"]["H"]["to"] = json!(["U.x"]);
         let connections = configure("o8", 2, &other);
-        assert_eq!(ask(s, "configure", connections).await, Err("NEEDS_STOP".into()));
+        assert_eq!(ask(s, "configure", connections).await, Err("NEEDS_CONFIRMATION".into()));
         loop {
             let status = positions().await.1;
             if status["modules"]["V"]["gen"] == 2 && status["modules"]["V"]["phase"] == "ready" {
@@ -352,7 +352,8 @@ async fn stopping_and_starting_again_loses_and_repeats_nothing() {
     quiet["defaults"]["meter"] = json!({"count": 1});
     let template: Template = serde_json::from_value(quiet).unwrap();
     let opened = Instance::open(&root).unwrap();
-    instance::apply(&opened, &template, &site.library, 1, false, None).unwrap();
+    let consent = Consent { base: 1, connections: false, discard: false };
+    instance::apply(&opened, &template, &site.library, consent, None).unwrap();
     drop(opened);
     let report = site.until_idle(&root).await;
     let [l, r, u, v] = states(&report)[..] else { panic!() };
@@ -363,7 +364,7 @@ async fn stopping_and_starting_again_loses_and_repeats_nothing() {
 }
 
 #[tokio::test]
-async fn connections_change_only_while_stopped_and_drained() {
+async fn connections_of_a_stopped_instance_can_change() {
     let site = Site::new(&[]);
     let root = site.init("a", two_meters());
     site.until_idle(&root).await;
@@ -374,14 +375,258 @@ async fn connections_change_only_while_stopped_and_drained() {
     let template: Template = serde_json::from_value(template).unwrap();
     let opened = Instance::open(&root).unwrap();
     let apply = |base, connections| {
-        instance::apply(&opened, &template, &site.library, base, connections, None)
+        let consent = Consent { base, connections, discard: false };
+        instance::apply(&opened, &template, &site.library, consent, None)
     };
     assert!(apply(1, false).unwrap_err().to_string().contains("--connections"));
     assert!(apply(3, true).unwrap_err().to_string().contains("version 1"));
-    assert_eq!(apply(1, true).unwrap(), json!({"cfg": 2, "rev": 2}));
+    let done = apply(1, true).unwrap();
+    assert_eq!((&done["cfg"], &done["rev"]), (&json!(2), &json!(2)));
+    assert_eq!((&done["added"], &done["removed"]), (&json!(["W"]), &json!(["R"])));
     drop(opened);
     let report = site.until_idle(&root).await;
     // W starts at the change: it counts 4 with factor 2, but not the 2 sent before.
     assert_eq!(report.modules["W"].state, 4 * 2);
     assert_eq!(report.modules["U"].state, 10 + 2 * 4);
+}
+
+/// Sends one number after the other, as fast as it can, each exactly once.
+const SOURCE: &str = r#"
+import dolly_module
+module = dolly_module.Module(outputs={"n": ["json"]})
+
+@module.on_writable("n")
+def send(step):
+    step.state = (step.state or 0) + 1
+    step.send("n", {"n": step.state})
+
+module.run()
+"#;
+
+/// Keeps the first and the last number and how many there were.
+const SINK: &str = r#"
+import dolly_module
+module = dolly_module.Module(inputs={"n": ["json"]})
+
+@module.on_message("n")
+def receive(step):
+    n = step.message.data["n"]
+    s = step.state or {"first": n, "count": 0}
+    if s["count"] and n != s["last"] + 1:
+        raise RuntimeError(f"{n} after {s['last']}")
+    step.state = {"first": s["first"], "last": n, "count": s["count"] + 1}
+
+module.run()
+"#;
+
+/// Never consumes anything.
+const DEAF: &str = r#"
+import dolly_module
+dolly_module.Module(inputs={"n": ["json"]}).run()
+"#;
+
+fn stream() -> Site {
+    Site::new(&[
+        ("source", json!({"in": [], "out": ["n"]}), SOURCE),
+        ("sink", json!({"in": ["n"], "out": []}), SINK),
+        ("deaf", json!({"in": ["n"], "out": []}), DEAF),
+    ])
+}
+
+/// Repeats a question until the answer satisfies `look`.
+async fn until(socket: &Path, look: impl Fn(&Value) -> bool) -> Value {
+    let started = std::time::Instant::now();
+    loop {
+        let status = ask(socket, "status", json!({})).await.unwrap();
+        if look(&status) {
+            return status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{status:#}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn consumed(status: &Value, module: &str) -> u64 {
+    status["modules"][module]["v"].as_u64().unwrap_or(0)
+}
+
+#[tokio::test]
+async fn connections_change_while_other_modules_continue() {
+    let site = stream();
+    let hub = |from: &str, to: Value| json!({"from": [from], "to": to, "capacity": 4});
+    let one = |package: &str| json!({"package": package, "label": package});
+    let mut template = json!({"format": 1, "label": "x", "modules": {
+        "A": one("source"), "B": one("source"), "S": one("sink"), "T": one("sink"),
+    }, "hubs": {"H": hub("A.n", json!(["S.n"])), "K": hub("B.n", json!(["T.n"]))}});
+    let root = site.init("a", template.clone());
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let s = &socket;
+        let change = |id: &str, args: Value| json!({"op": id, "epoch": epoch, "args": args});
+        until(s, |now| consumed(now, "S") > 20 && consumed(now, "T") > 20).await;
+
+        // S goes, U and V come. Nothing on the way to S may be lost, and
+        // neither A, which keeps its port, nor B and T are touched.
+        let first = template.clone();
+        template["modules"].as_object_mut().unwrap().remove("S");
+        template["modules"]["U"] = one("sink");
+        template["modules"]["V"] = one("sink");
+        template["hubs"]["H"] = hub("A.n", json!(["U.n", "V.n"]));
+        let plan = json!({"base": 1, "template": template});
+        let plan = ask(s, "plan", plan).await.unwrap();
+        assert_eq!(plan["closed"], json!(["A.n"]), "{plan:#}");
+        assert_eq!((&plan["replaced"], &plan["added"]), (&json!([]), &json!(["U", "V"])));
+        let args = json!({"base": 1, "template": template, "connections": true});
+        let done = ask(s, "configure", change("o1", args.clone())).await.unwrap();
+        assert_eq!(
+            (&done["cfg"], &done["rev"], &done["removed"]),
+            (&json!(2), &json!(2), &json!(["S"]))
+        );
+        let repeated = ask(s, "configure", change("o1", args)).await.unwrap();
+        assert_eq!(repeated, done);
+        let status = until(s, |now| consumed(now, "U") > 20 && consumed(now, "V") > 20).await;
+        for untouched in ["A", "B", "T"] {
+            assert_eq!(status["modules"][untouched]["gen"], 1, "{untouched}: {status:#}");
+        }
+        assert!(status["modules"].get("S").is_none());
+
+        // Back to the first configuration, as a new version.
+        let history = ask(s, "history", json!({})).await.unwrap();
+        assert_eq!(history["configurations"].as_array().unwrap().len(), 2);
+        let past = ask(s, "configuration", json!({"number": 1})).await.unwrap();
+        assert_eq!(past["template"]["hubs"], first["hubs"]);
+        assert_eq!(past["template"]["modules"]["A"]["release"], "1.0.0");
+        let args = json!({"base": 2, "template": past["template"], "connections": true});
+        ask(s, "configure", change("o2", args)).await.unwrap();
+        until(s, |now| consumed(now, "S") > 20 && consumed(now, "T") > 100).await;
+        ask(s, "stop", change("o3", json!({}))).await.unwrap();
+    })
+    .await;
+    assert_eq!(report.cfg, 3);
+    // Every sink checks the order itself and would be restarted otherwise.
+    for (name, m) in &report.modules {
+        assert_eq!((m.generation, m.phase), (1, Phase::Ready), "{name}: {m:?}");
+    }
+    // The new S starts after what the others had received before.
+    assert!(report.modules["S"].state["first"].as_u64().unwrap() > 20);
+}
+
+#[tokio::test]
+async fn a_change_is_given_up_or_loses_messages_only_on_request() {
+    let site = stream();
+    let one = |package: &str| json!({"package": package, "label": package});
+    let mut template = json!({"format": 1, "label": "x", "modules": {
+        "A": one("source"), "D": one("deaf"), "B": one("source"), "T": one("sink"),
+    }, "hubs": {
+        "H": {"from": ["A.n"], "to": ["D.n"], "capacity": 2},
+        "K": {"from": ["B.n"], "to": ["T.n"], "capacity": 2},
+    }});
+    let root = site.init("a", template.clone());
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let s = &socket;
+        let change = |id: &str, args: Value| json!({"op": id, "epoch": epoch, "args": args});
+        let full = |now: &Value| now["modules"]["A"]["writable"] == json!([]);
+        until(s, |now| full(now) && consumed(now, "T") > 5).await;
+        template["modules"].as_object_mut().unwrap().remove("D");
+        template["modules"]["E"] = one("sink");
+        template["hubs"]["H"]["to"] = json!(["E.n"]);
+        let args = |more: Value| {
+            let mut args = json!({"base": 1, "template": template, "connections": true});
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        // The worker answers others while it waits, but makes no second change.
+        let waiting = args(json!({"within": 1}));
+        let waits = ask(s, "configure", change("o1", waiting));
+        let meanwhile = async {
+            until(s, |now| now["changing"] == true).await;
+            let second = change("o2", args(json!({})));
+            assert_eq!(ask(s, "configure", second).await, Err("NOT_NOW".into()));
+        };
+        assert_eq!(tokio::join!(waits, meanwhile).0, Err("NOT_DRAINED".into()));
+        let status = until(s, |now| now["changing"] == false).await;
+        assert_eq!((&status["cfg"], &status["modules"]["D"]["gen"]), (&json!(1), &json!(1)));
+
+        let discard = change("o3", args(json!({"discard": true})));
+        let done = ask(s, "configure", discard).await.unwrap();
+        assert!(done["discarded"].as_u64().unwrap() > 2, "{done}");
+        until(s, |now| consumed(now, "E") > 5).await;
+        ask(s, "stop", change("o4", json!({}))).await.unwrap();
+    })
+    .await;
+    assert_eq!((report.cfg, report.modules["T"].generation), (2, 1));
+    assert_eq!(report.modules["E"].phase, Phase::Ready);
+}
+
+#[tokio::test]
+async fn a_change_in_progress_does_not_hold_up_the_end() {
+    let site = stream();
+    let one = |package: &str| json!({"package": package, "label": package});
+    let mut template = json!({"format": 1, "label": "x",
+        "modules": {"A": one("source"), "D": one("deaf")},
+        "hubs": {"H": {"from": ["A.n"], "to": ["D.n"], "capacity": 2}}});
+    let root = site.init("a", template.clone());
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let s = &socket;
+        let change = |id: &str, args: Value| json!({"op": id, "epoch": epoch, "args": args});
+        until(s, |now| now["modules"]["A"]["writable"] == json!([])).await;
+        template["modules"].as_object_mut().unwrap().remove("D");
+        template["hubs"] = json!({});
+        let args = json!({"base": 1, "template": template, "connections": true, "within": 600});
+        let waits = ask(s, "configure", change("o1", args));
+        let meanwhile = async {
+            until(s, |now| now["changing"] == true).await;
+            ask(s, "stop", change("o2", json!({}))).await.unwrap();
+        };
+        assert_eq!(tokio::join!(waits, meanwhile).0, Err("STOPPING".into()));
+    })
+    .await;
+    assert_eq!((report.cfg, report.modules.len()), (1, 2));
+}
+
+const OBEDIENT: &str = r#"
+import dolly_module
+module = dolly_module.Module()
+
+@module.on_action("add")
+def add(step):
+    step.state = (step.state or 0) + step.action.values["n"]
+
+module.run()
+"#;
+
+#[tokio::test]
+async fn actions_reach_modules_that_are_asleep() {
+    let mut site = Site::new(&[("obedient", json!({"in": [], "out": []}), OBEDIENT)]);
+    let file = site.path("obedient/dolly-package.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    manifest["run"]["start"] = json!("on-demand");
+    let n = json!({"kind": "int", "min": 0, "max": 9, "default": 5});
+    manifest["actions"] = json!({"add": {"summary": "Adds a number", "fields": {"n": n}}});
+    fs::write(&file, manifest.to_string()).unwrap();
+    site.library = Library::in_place(&[&site.path("obedient")]).unwrap();
+    let modules = json!({"O": {"package": "obedient", "label": "O"}});
+    let root = site.init("a", json!({"format": 1, "label": "x", "modules": modules}));
+    let report = controlled(&site, &root, |socket, epoch| async move {
+        let s = &socket;
+        let ask_for = |id: &str, action: &str, values: Value| {
+            let args = json!({"module": "O", "action": action, "values": values});
+            let p = json!({"op": id, "epoch": epoch, "args": args});
+            async move { ask(s, "action", p).await }
+        };
+        assert_eq!(ask_for("a1", "drop", json!({})).await, Err("NOT_FOUND".into()));
+        assert_eq!(ask_for("a2", "add", json!({"n": 10})).await, Err("BAD_FIELDS".into()));
+        let first = ask_for("a3", "add", json!({"n": 3})).await.unwrap();
+        assert_eq!(first["number"], 1);
+        ask_for("a4", "add", json!({})).await.unwrap();
+        until(s, |now| consumed(now, "O") == 2).await;
+        let all = ask(s, "actions", json!({})).await.unwrap();
+        let states: Vec<&Value> =
+            all["requests"].as_array().unwrap().iter().map(|r| &r["state"]).collect();
+        assert_eq!(states, ["done", "done"]);
+        assert_eq!(all["offered"]["O"]["add"]["summary"], "Adds a number");
+        let stop = json!({"op": "s", "epoch": epoch, "args": {}});
+        ask(s, "stop", stop).await.unwrap();
+    })
+    .await;
+    assert_eq!((&report.modules["O"].state, report.modules["O"].generation), (&json!(8), 1));
 }

@@ -12,9 +12,12 @@
 - [状态](#状态)
 - [时间](#时间)
 - [耗时的工作](#耗时的工作)
-- [Dolly 之外的动作](#dolly-之外的动作)
+- [附件](#附件)
+- [动作](#动作)
+- [Dolly 之外的影响](#dolly-之外的影响)
 - [参数](#参数)
 - [网络服务](#网络服务)
+- [文件夹、密钥与监听地址](#文件夹密钥与监听地址)
 - [文件与日志](#文件与日志)
 - [出错时会发生什么](#出错时会发生什么)
 - [发布与更新包](#发布与更新包)
@@ -147,7 +150,7 @@ def handle(step):
     step.message.type      # 每个条目的格式
     step.message.alt       # 说明文字
     step.message.missing   # 其他格式的条目的名字
-    step.message.ref       # 这条消息的标识，见“Dolly 之外的动作”
+    step.message.ref       # 这条消息的标识，见“Dolly 之外的影响”
 ```
 
 在 `sends` 里写明你要发送到哪个输出端口。这样，只有该端口有空位时才会调用处理函数。如果不写，输出端口满了会让整个模块停下来等；写了之后，其他端口的处理函数可以继续工作。
@@ -191,7 +194,7 @@ def measure(step):
 
 - 把继续工作所需的内容都放进去。程序里的变量在进程结束时就没有了，而进程随时可能结束。
 - 整数必须在 ±(2⁵³ − 1) 之内，更大的数请用字符串。
-- 数据更多时，用工作目录里的文件保存，在状态里只记文件名。先写好文件，再在状态中引用它。文件不属于事务。
+- 数据更多时，使用[附件](#附件)，或者写进工作目录里的文件，在状态里只记文件名。先写好文件，再在状态中引用它。文件不属于事务。
 - 如果新版本的程序需要不同的结构，见[发布与更新包](#发布与更新包)。
 
 ## 时间
@@ -258,13 +261,61 @@ def report(step):
 
 `call_soon(handler)` 可以把你自己的线程中的事件（例如从套接字收到的消息）变成一个步骤。它可以在任何线程上调用。
 
-## Dolly 之外的动作
+## 附件
+
+**附件**（attachment）是放不进一条消息的内容，例如图片，最大 1 GiB。在收发附件的端口上列出格式 `bytes/1`：
+
+```python
+from dolly_module import BYTES, Module
+
+module = Module(inputs={"photo": ["json", BYTES]}, outputs={"small": ["json", BYTES]})
+
+
+@module.on_message("photo", sends="small")
+def shrink(step):
+    image = step.message.data["image"]              # 类型是 Attachment
+    smaller = module.store_attachment(resize(image.read()))
+    step.send("small", {"image": smaller})
+```
+
+消息里传递的只是代表这份内容的一段文字，叫作**句柄**（handle）。无论有多少模块接收，Dolly 都只保存一份内容，并在没有人再需要时删除它。
+
+只要消息还在等待处理，就可以读取它带来的附件。如果以后还要用，就**持有**（hold）它，并记在状态里：
+
+```python
+@module.on_message("cover", sends=None)
+def keep_cover(step):
+    if step.state and step.state["cover"]:
+        step.release(step.state["cover"])
+    step.hold(step.message.data["cover"])
+    step.state = {"cover": step.message.data["cover"]}
+```
+
+以后用 `module.attachment(step.state["cover"]).read()` 读取内容，重启之后也可以。后台工作必须在步骤结束之前读完附件，或者持有它。
+
+如果进程在发送或持有之前就结束了，刚存入的附件会丢失。这没有害处，因为那个步骤同样没有发生。
+
+## 动作
+
+**动作**（action）是运行实例的人可以要求模块去做的事，例如清空缓存。在[清单](files.md#actions)里声明它，并编写处理函数：
+
+```python
+@module.on_action("recount")
+def recount(step):
+    step.state = {"total": count_from(step.action.values["from"])}
+```
+
+步骤保存时，动作就算完成，而且恰好完成一次。如果进程在那之前结束，处理函数会再次运行。动作只适合特殊情况：日常工作的内容应当以消息的形式到达，固定不变的内容应当写成参数。
+
+操作者运行 `dolly instance action 实例 模块 recount --set from=3`。
+
+## Dolly 之外的影响
 
 Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收不回一封已经寄出的邮件。如果邮件已经发出、步骤还没有保存，进程就结束了，那么处理函数会再次运行，邮件也会再发一次。
 
 有三种应对方式：
 
-1. **允许重复。** 适用于重复也无害的动作，例如写同一个文件、设置某个值。
+1. **允许重复。** 适用于重复也无害的情况，例如写同一个文件、设置某个值。
 2. **让对方识别重复。** 同一条消息无论送达几次，`step.message.ref` 都相同。许多服务可以接受这样的去重键。
 3. **先记录意图。** 第一个步骤保存“准备发送第 17 封邮件”，然后发送邮件，再用另一个步骤保存“已发送”。如果程序启动时发现只有意图而没有结果，它就不知道当时发生了什么。这时必须去问对方或者问人，而不是猜。
 
@@ -285,7 +336,7 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 
 ## 网络服务
 
-模块可以自己建立网络连接。如果它需要某个特定的服务，就为它声明一个角色，让运行实例的人决定服务在哪里：
+模块默认不能访问网络。如果它需要某个服务，就为它声明一个角色，让运行实例的人决定服务在哪里：
 
 <!-- file: examples/packages/tally/dolly-package.json -->
 ```text
@@ -323,7 +374,7 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 ## 文件与日志
 
 - 工作目录（同时也是 `HOME`）只属于这个模块，会一直保留。`TMPDIR` 用于临时文件。
-- 不要写入包所在的目录，它由所有实例共用。
+- 包所在的目录不能写入。用户的其他文件对你的模块来说并不存在，见[模块看到什么](confinement.md#what-a-module-sees)（英文）。
 - 你打印的内容都会进入模块的日志。Rust 中请使用 `eprintln!`，因为那里的标准输出用于传输协议。日志限速为每秒 16 KiB，大约保留 2 MiB。
 - 环境变量几乎是空的，不要依赖你的命令行环境里的变量。
 - 你启动的进程会随模块一起结束。
@@ -365,6 +416,11 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 | `module.in_background(work, then)` | `module.inBackground(work, then)` | `module.remote().in_background(work, then)` |
 | `module.connected("y")`、`module.stop()` | 相同 | `module.is_connected("y")`、`module.remote().stop()` |
 | `step.state`、`step.message`、`step.send`、`step.keep()` | 相同 | 相同，其中 `step.message()` 是方法 |
+| `@module.on_action("name")`、`step.action.values` | `module.onAction("name", fn)`，相同 | `module.on_action("name", None, fn)`、`step.action().values` |
+| `step.message.data["image"].read()` | `await step.message.data.image.read()` | `step.attachment("image")?.read()?` |
+| `module.store_attachment(contents)` | `await module.storeAttachment(contents)` | `step.remote().store_attachment(&contents)?` |
+| `step.hold(a)`、`step.release(a)` | 相同 | `step.hold(&a)`、`step.release(handle)` |
+| `module.attachment(handle)` | 相同 | `step.remote().attachment(&handle)` |
 
 在 JavaScript 中，处理函数可以是 `async`，步骤在它的 Promise 完成时结束。在 Rust 中，处理函数返回 `Result`，返回错误的效果如上所述；在处理函数内部可以通过 `step.remote()` 使用定时器和后台工作。三个开发库都通过同一组[测试](../conformance/sdk/cases)。
 
@@ -376,12 +432,13 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 |---|---|
 | 一条消息 | JSON 编码后 256 KiB，512 个条目 |
 | 状态 | JSON 编码后 256 KiB |
+| 附件 | 1 GiB，一个模块最多持有 256 个 |
 | 嵌套 | 32 层 |
 | 端口 | 输入和输出各 32 个 |
 | 一个输出或输入端口的队列 | 8 条消息或 1 MiB，模板可以另行规定 |
 | 包 | 20 000 个文件，512 MiB，不能有符号链接 |
 
-更大的数据请写成文件，放在双方都知道的位置，再把文件名发送过去。
+更大的数据请使用[附件](#附件)。
 
 ## 检查清单
 
@@ -389,7 +446,7 @@ Dolly 保证每个步骤**在 Dolly 的数据中**恰好生效一次，但它收
 - [ ] 有一个测试用例在中途强制终止进程：`{"restart": {"kill": true}}`。
 - [ ] 状态中的每个列表和字典都有数量上限。
 - [ ] 格式不对的消息会被消费掉，而不是无休止地重试。
-- [ ] Dolly 之外的动作要么可以重复，要么有记录。
+- [ ] 对 Dolly 之外的影响要么可以重复，要么有记录。
 - [ ] 包和参数都有说明文字。
 - [ ] 参数、状态和日志里都没有密码。
 

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use dolly_graph::Graph;
-use dolly_store::{Arrival, Commit, Committed, Exchange, Limits, Store, StoreError};
+use dolly_store::{Arrival, CHUNK, Commit, Committed, Exchange, Limits, Store, StoreError};
 use dolly_wire::{ErrorCode, Message};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -73,7 +73,7 @@ pub fn message(n: impl Into<Value>) -> Message {
 pub fn next(s: &Store, module: &str) -> Commit {
     let now = s.snapshot(module).unwrap();
     let version = now.version + 1;
-    Commit { generation: now.generation, version, state: json!(version), take: None, send: None }
+    Commit { generation: now.generation, version, state: json!(version), ..Commit::default() }
 }
 
 pub fn offer(s: &mut Store, module: &str, port: &str, n: i64) -> Result<Committed, StoreError> {
@@ -95,6 +95,36 @@ pub fn step(s: &mut Store, module: &str) -> String {
         Exchange::Idle => "idle".into(),
         Exchange::Published { port, .. } => format!("T/{port}"),
         Exchange::Received { hub, port, .. } => format!("R/{hub}/{port}"),
+    }
+}
+
+/// Stores an attachment for a module and returns its handle.
+pub fn attach(s: &mut Store, module: &str, contents: &[u8]) -> String {
+    let generation = s.snapshot(module).unwrap().generation;
+    let handle = s.begin_attachment(module, generation, contents.len() as u64).unwrap();
+    for (i, chunk) in contents.chunks(CHUNK as usize).enumerate() {
+        s.put_chunk(module, generation, &handle, i as u64 * CHUNK, chunk).unwrap();
+    }
+    handle
+}
+
+/// A message with one attachment.
+pub fn with_attachment(handle: &str) -> Message {
+    let value = json!({"data": {"k": handle}, "type": {"k": "bytes/1"}});
+    Message::from_value(value).unwrap()
+}
+
+pub fn read(s: &Store, module: &str, inputs: &[&str], handle: &str) -> Result<Vec<u8>, StoreError> {
+    let generation = s.snapshot(module).unwrap().generation;
+    let inputs: Vec<String> = inputs.iter().map(|i| i.to_string()).collect();
+    let mut all = Vec::new();
+    loop {
+        let at = all.len() as u64;
+        let (part, size) = s.read_attachment(module, generation, &inputs, handle, at, u64::MAX)?;
+        all.extend(part);
+        if all.len() as u64 >= size {
+            return Ok(all);
+        }
     }
 }
 

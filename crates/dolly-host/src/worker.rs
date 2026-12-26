@@ -2,32 +2,40 @@
 
 use crate::client;
 use crate::confine;
-use crate::control::{self, Changing, Configure, Log, Modules, OneModule, Refill, Refusal, refuse};
+use crate::control::{
+    self, Action, Changing, Log, Modules, Numbered, OneModule, Plan, Refill, Refusal, refuse,
+};
 use crate::engine::{self, Counters, Handle, Observer};
-use crate::grants;
-use crate::instance::{self, Configuration, Instance, Proposal};
+use crate::grants::{self, Prepared};
+use crate::instance::{self, Configuration, Instance, connected};
 use crate::logs::ModuleLog;
 use crate::process::{self, Method};
 use crate::resources::Groups;
-use crate::supervisor::{Directive, ModuleStatus, Phase, STOP_GRACE, Supervised, Supervisor};
+use crate::supervisor::{
+    Assignment, Directive, ModuleStatus, Phase, STOP_GRACE, Supervised, Supervisor,
+};
 use crate::{Result, fail, new_id};
-use dolly_config::manifest::Start;
-use dolly_config::{Deployment, Library, Template};
-use dolly_graph::{Graph, Hub};
+use dolly_config::{Deployment, Library};
 use dolly_store::{Change, Operation, Store, StoreError};
-use dolly_wire::start::Connected;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+mod reconfigure;
+
+use reconfigure::Reconfiguration;
+
 #[derive(Default)]
 pub struct Options {
     pub deployment: Deployment,
+    /// Where it was read from. Read again when the configuration changes.
+    pub deployment_file: Option<PathBuf>,
     /// Stop as soon as every module only waits and no message can move.
     pub until_idle: bool,
     /// Stop with an error if `until_idle` is not reached in this time.
@@ -102,6 +110,17 @@ struct Worker {
     stop: watch::Sender<bool>,
     configuration: Configuration,
     cfg: u64,
+    /// Version of the connections.
+    rev: u64,
+    deployment: Deployment,
+    deployment_file: Option<PathBuf>,
+    /// What each module can use from outside its own directories.
+    given: BTreeMap<String, Prepared>,
+    method: Method,
+    echo_logs: bool,
+    /// The supervisors.
+    tasks: JoinSet<()>,
+    reconfiguration: Option<Reconfiguration>,
     /// Final results are waited for by whoever asked for the stop.
     stopping: Option<StopReason>,
 }
@@ -136,62 +155,43 @@ pub async fn run(
         groups: if options.delegated { Groups::take()? } else { None },
     };
     let protected = [instance.root.as_path(), library.root()];
-    let mut prepared = grants::prepare(bindings, &protected, method.groups.as_ref())?;
+    let nothing = BTreeMap::new();
+    let given = grants::prepare(bindings, &protected, method.groups.as_ref(), &nothing)?;
     // Everything that can be refused was checked. From here on data changes.
     let listener = client::listen(&client::worker_socket(&instance.root))
         .map_err(|e| crate::HostError(format!("cannot open the control socket: {e}")))?;
     let cfg = store.cfg();
     let epoch = options.epoch.clone().unwrap_or_else(|| new_id("e"));
     let (engine, mut finished) = engine::start(store, options.observer)?;
-
-    let (stop, stopped) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    let mut supervised = BTreeMap::new();
-    let logs = instance.root.join("state/logs");
+    let mut worker = Worker {
+        instance,
+        library,
+        engine: engine.clone(),
+        supervised: BTreeMap::new(),
+        epoch: epoch.clone(),
+        stop: watch::channel(false).0,
+        configuration: configuration.clone(),
+        cfg,
+        rev: plan.graph.rev,
+        deployment: options.deployment,
+        deployment_file: options.deployment_file,
+        given,
+        method,
+        echo_logs: options.echo_logs,
+        tasks: JoinSet::new(),
+        reconfiguration: None,
+        stopping: None,
+    };
     for (name, module) in &configuration.modules {
-        let package = library.find(&module.package, Some(&module.release))?.clone();
-        let mid = configuration.members[name].mid.clone();
-        let on_demand = package.manifest.run.start == Start::OnDemand;
-        let phase = if on_demand { Phase::Asleep } else { Phase::Starting };
-        let status = Arc::new(Mutex::new(ModuleStatus {
-            phase,
-            generation: 0,
-            pid: None,
-            failures: 0,
-            last_error: None,
-        }));
-        let log = Arc::new(ModuleLog::new(&logs, name, options.echo_logs));
-        let cache = instance.root.join("state/cache").join(&mid);
-        std::fs::create_dir_all(&cache)
-            .map_err(|e| crate::HostError(format!("{}: {e}", cache.display())))?;
-        let (directives, inbox) = mpsc::unbounded_channel();
-        let given = prepared.remove(name).expect("one for each module");
-        let reach = given.reach.clone();
-        let supervisor = Supervisor {
-            engine: engine.clone(),
-            name: name.clone(),
-            data: instance::data_directory(&instance.root, &mid),
-            mid,
-            package,
+        let assignment = Assignment {
+            package: worker.library.find(&module.package, Some(&module.release))?.clone(),
             module: module.clone(),
             cfg,
-            run: epoch.clone(),
-            method: method.clone(),
-            grants: given.grants,
-            listeners: given.listeners,
-            reach: given.reach,
-            remains: Vec::new(),
+            rev: plan.graph.rev,
             connected: connected(&plan.graph, name),
-            cache,
-            log: log.clone(),
-            status: status.clone(),
-            directives: inbox,
-            stop: stopped.clone(),
+            given: worker.given[name].clone(),
         };
-        tasks.spawn(supervisor.run());
-        let seat = engine.seat(name).clone();
-        supervised
-            .insert(name.clone(), Supervised { status, directives, log, on_demand, seat, reach });
+        worker.supervise(name, assignment)?;
     }
 
     let (requests, mut inbox) = mpsc::channel::<ControlRequest>(16);
@@ -206,18 +206,6 @@ pub async fn run(
             }
         }
     }));
-    let mut worker = Worker {
-        instance,
-        library,
-        engine: engine.clone(),
-        supervised,
-        epoch: epoch.clone(),
-        stop,
-        configuration,
-        cfg,
-        stopping: None,
-    };
-
     let mut ready = Some(ready);
     let deadline =
         tokio::time::sleep(options.deadline.unwrap_or(Duration::from_secs(u32::MAX.into())));
@@ -228,6 +216,7 @@ pub async fn run(
         let progress = engine.progress.notified();
         tokio::pin!(progress);
         progress.as_mut().enable();
+        worker.advance().await;
         if ready.is_some() && worker.has_started() {
             (ready.take().expect("checked"))(&epoch);
         }
@@ -243,11 +232,12 @@ pub async fn run(
             _ = &mut deadline => worker.stopping = Some(StopReason::DeadlineExceeded),
             Some(request) = inbox.recv() => worker.answer(request).await,
             _ = &mut progress => {}
+            () = tokio::time::sleep(reconfigure::LOOK_AGAIN), if worker.reconfiguration.is_some() => {}
         }
     };
     if let Some(result) = failure {
         // Without the writer nothing can be saved any more, so end at once.
-        tasks.shutdown().await;
+        worker.tasks.shutdown().await;
         process::end_orphans().await;
         return match result {
             Ok(Err(e)) => Err(e.into()),
@@ -260,18 +250,22 @@ pub async fn run(
     let reason = worker.stopping.expect("the loop ended because of it");
     let phases: BTreeMap<String, ModuleStatus> =
         worker.supervised.iter().map(|(n, s)| (n.clone(), status_of(s))).collect();
+    if let Some(r) = worker.reconfiguration.take() {
+        let stopping = Refusal { code: "STOPPING", message: "the worker is stopping".into() };
+        worker.abandon(r, stopping).await;
+    }
     engine.call(|e| e.hold()).await?;
     let _ = worker.stop.send(true);
     let ending = async {
         loop {
             tokio::select! {
-                done = tasks.join_next() => if done.is_none() { break },
+                done = worker.tasks.join_next() => if done.is_none() { break },
                 Some(request) = inbox.recv() => worker.answer(request).await,
             }
         }
     };
     if tokio::time::timeout(STOP_GRACE * 3, ending).await.is_err() {
-        tasks.shutdown().await;
+        worker.tasks.shutdown().await;
     }
     listening.abort();
     let _ = std::fs::remove_file(client::worker_socket(&worker.instance.root));
@@ -312,24 +306,47 @@ fn check_plan(
     Ok(plan)
 }
 
-/// The ports of a module that appear in at least one hub.
-pub(crate) fn connected(graph: &Graph, module: &str) -> Connected {
-    let ports = &graph.ports[module];
-    let used = |port: &&String, side: fn(&Hub) -> &Vec<String>| {
-        let address = format!("{module}.{port}");
-        graph.hubs.values().any(|h| side(h).contains(&address))
-    };
-    Connected {
-        inputs: ports.inputs.iter().filter(|p| used(p, |h| &h.to)).cloned().collect(),
-        outputs: ports.outputs.iter().filter(|p| used(p, |h| &h.from)).cloned().collect(),
-    }
-}
-
 fn status_of(s: &Supervised) -> ModuleStatus {
     s.status.lock().expect("no panic while held").clone()
 }
 
 impl Worker {
+    /// Starts to look after a module that is part of the current configuration.
+    fn supervise(&mut self, name: &str, assigned: Assignment) -> Result<()> {
+        let mid = self.configuration.members[name].mid.clone();
+        let root = &self.instance.root;
+        let log = ModuleLog::new(&root.join("state/logs"), name, self.echo_logs);
+        let log = Arc::new(log);
+        let cache = root.join("state/cache").join(&mid);
+        std::fs::create_dir_all(&cache)
+            .map_err(|e| crate::HostError(format!("{}: {e}", cache.display())))?;
+        let on_demand = assigned.is_on_demand();
+        let status = Arc::new(Mutex::new(ModuleStatus::new(on_demand)));
+        let (directives, inbox) = mpsc::unbounded_channel();
+        let seat = self.engine.seat(name);
+        let reach = assigned.given.reach.clone();
+        let supervisor = Supervisor {
+            engine: self.engine.clone(),
+            seat: seat.clone(),
+            name: name.to_string(),
+            data: instance::data_directory(root, &mid),
+            mid,
+            assigned,
+            run: self.epoch.clone(),
+            method: self.method.clone(),
+            remains: Vec::new(),
+            cache,
+            log: log.clone(),
+            status: status.clone(),
+            directives: inbox,
+            stop: self.stop.subscribe(),
+        };
+        self.tasks.spawn(supervisor.run());
+        let supervised = Supervised { status, directives, log, on_demand, seat, reach };
+        self.supervised.insert(name.to_string(), supervised);
+        Ok(())
+    }
+
     fn has_started(&self) -> bool {
         self.supervised.values().all(|s| {
             s.on_demand
@@ -341,6 +358,9 @@ impl Worker {
     /// looked at twice, because the engine may act while the first look is
     /// going on.
     async fn is_idle(&self) -> bool {
+        if self.reconfiguration.is_some() {
+            return false;
+        }
         let look = || -> Option<Vec<u64>> {
             let clock = |s: &Supervised| s.is_quiet().then(|| s.seat.view.borrow().clock);
             self.supervised.values().map(clock).collect()
@@ -386,15 +406,40 @@ impl Worker {
     }
 
     async fn answer(&mut self, request: ControlRequest) {
-        let result = self.handle(&request.op, request.parameters).await;
-        let _ = request.reply.send(result);
+        match self.handle(&request.op, request.parameters).await {
+            Ok(Some(value)) => drop(request.reply.send(Ok(value))),
+            Ok(None) => {
+                let r = self.reconfiguration.as_mut().expect("nothing else takes longer");
+                r.reply = Some(request.reply);
+            }
+            Err(refusal) => drop(request.reply.send(Err(refusal))),
+        }
     }
 
-    async fn handle(&mut self, op: &str, p: Value) -> std::result::Result<Value, Refusal> {
+    /// Yields nothing if the answer follows when the change is made.
+    async fn handle(&mut self, op: &str, p: Value) -> std::result::Result<Option<Value>, Refusal> {
+        if matches!(
+            op,
+            "pause"
+                | "resume"
+                | "refill"
+                | "configure"
+                | "restart-module"
+                | "quarantine-module"
+                | "action"
+                | "stop"
+        ) {
+            return self.change(op, p).await;
+        }
+        self.look(op, p).await.map(Some)
+    }
+
+    /// Requests that change nothing.
+    async fn look(&self, op: &str, p: Value) -> std::result::Result<Value, Refusal> {
         match op {
             "probe" => Ok(json!({
                 "nonce": p["nonce"], "iid": self.instance.identity.iid, "epoch": self.epoch,
-                "pid": std::process::id(), "cfg": self.cfg, "rev": self.engine.rev, "control": 1,
+                "pid": std::process::id(), "cfg": self.cfg, "rev": self.rev, "control": 1,
                 "ready": self.has_started(), "stopping": self.stopping.is_some(),
             })),
             "status" => {
@@ -409,7 +454,8 @@ impl Worker {
                 Ok(json!({"found": found.is_some(), "result": found.map(|(_, r)| r)}))
             }
             "plan" => {
-                let proposal = self.propose(control::parse(p)?).await?;
+                let Plan { base, template } = control::parse(p)?;
+                let proposal = self.propose(base, template).await?;
                 Ok(serde_json::to_value(&proposal).expect("serializes"))
             }
             "log" => {
@@ -419,8 +465,40 @@ impl Worker {
                 };
                 Ok(json!({"lines": s.log.recent(q.lines)}))
             }
-            "pause" | "resume" | "refill" | "configure" | "restart-module"
-            | "quarantine-module" | "stop" => self.change(op, p).await,
+            "configuration" => {
+                let n: Numbered = control::parse(p)?;
+                let (cfg, rev) = (self.cfg, self.rev);
+                let current = json!({
+                    "cfg": cfg, "rev": rev, "template": self.configuration.template,
+                    "modules": self.configuration.modules,
+                });
+                let Some(number) = n.number.filter(|n| *n != cfg) else { return Ok(current) };
+                let past = self.engine.call(move |e| instance::past_template(e.store(), number));
+                match past.await {
+                    Ok(Ok(template)) => Ok(json!({"cfg": number, "template": template})),
+                    Ok(Err(e)) => refuse("NOT_FOUND", e.0),
+                    Err(_) => refuse("STOPPING", "the writer thread has stopped"),
+                }
+            }
+            "history" => {
+                control::parse::<control::None>(p)?;
+                match self.engine.call(|e| instance::history(e.store())).await {
+                    Ok(Ok(history)) => Ok(json!({"configurations": history})),
+                    Ok(Err(e)) => refuse("FAILED", e.0),
+                    Err(_) => refuse("STOPPING", "the writer thread has stopped"),
+                }
+            }
+            "actions" => {
+                let n: Numbered = control::parse(p)?;
+                let found = self.on_store(move |e| e.store().action_records(n.number, 100)).await?;
+                let mut offered = serde_json::Map::new();
+                for (name, module) in &self.configuration.modules {
+                    let package = self.library.find(&module.package, Some(&module.release));
+                    let actions = package.map(|p| json!(p.manifest.actions)).unwrap_or_default();
+                    offered.insert(name.clone(), actions);
+                }
+                Ok(json!({"requests": found, "offered": offered}))
+            }
             _ => refuse("UNSUPPORTED", format!("unknown operation {op:?}")),
         }
     }
@@ -452,6 +530,7 @@ impl Worker {
                 "phase": status.phase, "gen": view.generation, "pid": status.pid, "v": view.version,
                 "failures": status.failures, "error": status.last_error,
                 "ready": view.ready, "writable": view.writable,
+                "action": view.action.as_ref().map(|a| &a.requested.name), "held": view.held.len(),
                 "waiting": s.seat.is_waiting(), "usage": s.usage(),
                 "services": s.reach.iter().map(|(role, r)| {
                     (role.clone(), json!(*r.lock().expect("no panic while held")))
@@ -468,14 +547,15 @@ impl Worker {
         }
         Ok(json!({
             "iid": self.instance.identity.iid, "epoch": self.epoch, "cfg": self.cfg,
-            "rev": self.engine.rev, "label": self.configuration.template.label,
+            "rev": self.rev, "label": self.configuration.template.label,
             "modules": modules, "paused": paused, "levels": levels, "counters": counters,
+            "changing": self.reconfiguration.is_some(),
         }))
     }
 
     /// A request that changes something. Its result is stored under `op`, so
     /// that a repetition after a lost answer does not act twice.
-    async fn change(&mut self, op: &str, p: Value) -> std::result::Result<Value, Refusal> {
+    async fn change(&mut self, op: &str, p: Value) -> std::result::Result<Option<Value>, Refusal> {
         let asked: Changing<Value> = control::parse(p.clone())?;
         if asked.op.is_empty() || asked.op.len() > 128 {
             return refuse("BAD_FIELDS", "\"op\" must have 1 to 128 characters");
@@ -486,7 +566,7 @@ impl Worker {
             if known != request {
                 return refuse("OP_CONFLICT", "this operation id was used for another request");
             }
-            return Ok(result);
+            return Ok(Some(result));
         }
         if asked.epoch != self.epoch {
             return refuse("OLD_RUN", format!("this worker is run {}", self.epoch));
@@ -494,8 +574,12 @@ impl Worker {
         if self.stopping.is_some() && op != "stop" {
             return refuse("STOPPING", "the worker is stopping");
         }
+        let concurrent = matches!(op, "configure" | "restart-module" | "quarantine-module");
+        if concurrent && self.reconfiguration.is_some() {
+            return refuse("NOT_NOW", "the configuration is being changed");
+        }
         let operation = Operation { id: asked.op, request };
-        match op {
+        let result = match op {
             "pause" | "resume" => {
                 let m: Modules = control::parse(asked.args)?;
                 let modules =
@@ -530,7 +614,31 @@ impl Worker {
                 });
                 Ok(result)
             }
-            "configure" => self.configure(operation, control::parse(asked.args)?).await,
+            "configure" => {
+                self.reconfigure(operation, control::parse(asked.args)?).await?;
+                return Ok(None);
+            }
+            "action" => {
+                let a: Action = control::parse(asked.args)?;
+                let Some(module) = self.configuration.modules.get(&a.module) else {
+                    return refuse("NOT_FOUND", format!("there is no module {:?}", a.module));
+                };
+                let package = self.library.find(&module.package, Some(&module.release));
+                let package = package.or_else(|e| refuse("REFUSED", e.0))?;
+                let Some(action) = package.manifest.actions.get(&a.action) else {
+                    let text = format!("module {} has no action {:?}", a.module, a.action);
+                    return refuse("NOT_FOUND", text);
+                };
+                let values = action.complete(&a.values).or_else(|e| refuse("BAD_FIELDS", e.0))?;
+                let result = json!({"module": a.module, "action": a.action});
+                let change = Change::Request {
+                    module: a.module,
+                    action: a.action,
+                    values: json!(values),
+                    within: a.within,
+                };
+                self.record(operation, change, result).await
+            }
             "stop" => {
                 control::parse::<control::None>(asked.args)?;
                 let result =
@@ -539,7 +647,8 @@ impl Worker {
                 Ok(result)
             }
             _ => unreachable!("listed by the caller"),
-        }
+        };
+        result.map(Some)
     }
 
     async fn record(
@@ -549,62 +658,5 @@ impl Worker {
         result: Value,
     ) -> std::result::Result<Value, Refusal> {
         self.on_store(move |e| e.control(Some(&operation), &change, result)).await.map(|o| o.result)
-    }
-
-    /// Compares a template with the current configuration.
-    async fn propose(&self, c: Configure) -> std::result::Result<Proposal, Refusal> {
-        let template: Template = control::parse(c.template)?;
-        // Packages may have been installed since this process started.
-        let library = self.library.reopen().or_else(|e| refuse("REFUSED", e.0))?;
-        let proposed = self.engine.call(move |e| instance::propose(e.store(), &template, &library));
-        let proposal = match proposed.await {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => return refuse("REFUSED", e.0),
-            Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
-        };
-        if c.base != proposal.base {
-            return refuse("STALE", format!("the configuration is at version {}", proposal.base));
-        }
-        Ok(proposal)
-    }
-
-    /// Changes parameters while running. Modules whose parameters changed are
-    /// replaced by a new process, one generation later; the others continue.
-    async fn configure(
-        &mut self,
-        operation: Operation,
-        c: Configure,
-    ) -> std::result::Result<Value, Refusal> {
-        let base = c.base;
-        let proposal = self.propose(c).await?;
-        if !proposal.is_live() {
-            let text = "modules, releases and connections can only change while stopped";
-            return refuse("NEEDS_STOP", text);
-        }
-        let root = self.instance.root.clone();
-        let changed = self
-            .engine
-            .call(move |e| -> Result<Configuration> {
-                let change = instance::change_for(&root, e.store(), &proposal)?;
-                e.control(Some(&operation), &change, json!({"cfg": base + 1}))?;
-                Configuration::read(e.store())
-            })
-            .await;
-        let new = match changed {
-            Ok(Ok(new)) => new,
-            Ok(Err(e)) => return refuse("REFUSED", e.0),
-            Err(_) => return refuse("STOPPING", "the writer thread has stopped"),
-        };
-        self.cfg = base + 1;
-        for (name, module) in &new.modules {
-            let directives = &self.supervised[name].directives;
-            let configure = Directive::Configure(Box::new(module.clone()), self.cfg);
-            let _ = directives.send(configure);
-            if *module != self.configuration.modules[name] {
-                let _ = directives.send(Directive::Restart);
-            }
-        }
-        self.configuration = new;
-        Ok(json!({"cfg": self.cfg}))
     }
 }

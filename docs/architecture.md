@@ -8,6 +8,7 @@ For people who want to change Dolly, or to judge whether it does what it says.
 - [Who is next](#who-is-next)
 - [Storage](#storage)
 - [Loops](#loops)
+- [Changing connections while modules work](#changing-connections-while-modules-work)
 - [Module processes](#module-processes)
 - [Many instances](#many-instances)
 - [Crates](#crates)
@@ -51,6 +52,11 @@ sender's state ─┐
 The text of a message is stored once. Queues and hubs contain numbers. It is
 deleted when the last receiver has consumed it.
 
+An [attachment](protocol.md#attachments) is stored in chunks before the step that
+sends it, and is not copied afterwards either. It is deleted when no message refers
+to it and no module holds it, a few chunks at a time, so that this takes no turn
+away from anybody.
+
 Publishing and receiving are called an **exchange**. A module does not take part
 in it: the worker carries it out for the module, also while the module is busy.
 
@@ -71,6 +77,10 @@ in it: the worker carries it out for the module, also while the module is busy.
 9. If it is unclear what happened, Dolly says so and does not guess.
 10. A module cannot use anything outside its own directories unless the deployment
     file names it.
+11. A module can read an attachment only while it holds it or while the message that
+    brought it is waiting for it. Knowing the handle is not enough.
+12. Changed connections take effect all at once. Messages on connections that go away
+    are consumed before, or discarded because the operator said so, and then counted.
 
 ## Who is next
 
@@ -115,6 +125,27 @@ published within the loop uses one unit, in the same transaction.
 A budget limits the number of messages. It does not prove that a loop cannot
 come to a standstill because all its queues are full. That depends on the
 modules. The state is visible, and nothing is lost.
+
+## Changing connections while modules work
+
+The worker carries out a change in five parts. Until the fourth one it can give up,
+and then everything is as before.
+
+1. **Check.** Everything that can be refused is refused now: the new template, the
+   packages, the deployment file, addresses that are in use.
+2. **Drain.** An output whose messages would go somewhere else afterwards, or to a
+   receiver that goes away, accepts nothing for a while. What it has sent already is
+   consumed in the meantime. A module that still has such messages to consume may
+   send the results, so that a whole chain can be taken away.
+3. **Suspend.** Processes that have to know about the change are ended: those of
+   removed modules, and of modules whose parameters, release, grants or connected
+   ports change. All others continue.
+4. **Commit.** One transaction contains the new configuration, the new connections and
+   the result of the command.
+5. **Continue.** The suspended modules get new processes, and new modules their first.
+
+If draining takes too long, for example because a receiver has failed, the change is
+given up and the remaining messages are named.
 
 ## Module processes
 

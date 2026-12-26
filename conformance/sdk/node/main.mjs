@@ -2,20 +2,22 @@
 import fs from "node:fs";
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Module } from "./dolly-module.mjs";
+import { BYTES, Module } from "./dolly-module.mjs";
 
 const json = ["text", "json"];
 const module = new Module({
-  inputs: { echo: json, hold: json, release: json, slow: json, later: json, kinds: json },
+  inputs: { echo: json, hold: json, release: json, slow: json, later: json, kinds: json,
+    store: [...json, BYTES] },
   outputs: {
     echoed: json, held: json, done: json, rung: json, seen: [...json, "image/png"], extra: json,
+    stored: [...json, BYTES],
   },
 });
 
 module.onStart((step) => {
   step.state ??= {
     starts: 0, stops: 0, echoes: 0, extras: 0, ticks: 0,
-    released: 0, accepted: 0, jobs: {}, finished: [],
+    released: 0, accepted: 0, jobs: {}, finished: [], album: {}, shown: 0,
   };
   step.state.starts++;
   for (const [ref, ms] of Object.entries(step.state.jobs)) work(ref, ms);
@@ -85,6 +87,24 @@ module.onWritable("extra", (step) => {
   if (step.state.extras < module.values.extras) {
     step.send("extra", { number: ++step.state.extras });
   }
+});
+
+module.onMessage("store", { sends: "stored" }, async (step) => {
+  const { name, photo } = step.message.data;
+  step.state.album[name] = photo;
+  step.hold(photo);
+  const contents = await photo.read();
+  const loud = await module.storeAttachment(Buffer.from(contents.toString().toUpperCase()));
+  step.send("stored", { name, size: contents.length, photo: loud });
+});
+
+module.onAction("show", { sends: "stored" }, async (step) => {
+  const { name } = step.action.values;
+  const photo = module.attachment(step.state.album[name]);
+  delete step.state.album[name];
+  step.release(photo);
+  step.state.shown++;
+  step.send("stored", { name, size: (await photo.read()).length, photo });
 });
 
 if (module.folders.shared) {

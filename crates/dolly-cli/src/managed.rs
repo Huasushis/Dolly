@@ -74,6 +74,13 @@ pub enum InstanceCommand {
         /// Allow the change to add or remove modules and connections.
         #[arg(long)]
         connections: bool,
+        /// Give up if messages on connections that go away are not consumed in
+        /// this time.
+        #[arg(long, value_name = "SECONDS", default_value_t = 10)]
+        within: u64,
+        /// Lose such messages instead of waiting.
+        #[arg(long)]
+        discard: bool,
     },
     /// Replace the process of one module, also after it was quarantined.
     RestartModule { name: String, module: String },
@@ -118,7 +125,8 @@ struct Manager<'a> {
 impl Manager<'_> {
     fn call(&self, op: &str, p: Value) -> Result<Value> {
         let socket = dolly_manager::socket(&self.c.home);
-        let answer = client::call(&socket, op, p, Duration::from_secs(60));
+        let within = p["args"]["within"].as_u64().unwrap_or(0).min(600);
+        let answer = client::call(&socket, op, p, Duration::from_secs(60 + within));
         self.runtime.block_on(answer).map_err(|e| match e {
             CallError::Unreachable(e) => {
                 HostError(format!("the manager is not running ({e}); start it with: dolly manager"))
@@ -227,8 +235,10 @@ pub fn execute(c: &Context, command: InstanceCommand) -> Result<()> {
                 println!("carry it out: dolly instance apply {name} {}", text(&plan["plan"]));
             });
         }
-        InstanceCommand::Apply { name, plan, connections } => {
-            let args = json!({"plan": plan, "connections": connections});
+        InstanceCommand::Apply { name, plan, connections, within, discard } => {
+            let args = json!({
+                "plan": plan, "connections": connections, "within": within, "discard": discard,
+            });
             let done = m.change("apply", &name, args)?;
             let version = &done["result"]["cfg"];
             m.report(&done, &format!("configuration is now at version {version}"));

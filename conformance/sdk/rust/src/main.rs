@@ -1,6 +1,6 @@
 //! Uses every feature of the Rust SDK. See ../README.md.
 
-use dolly_module::{Module, Remote, Result, json};
+use dolly_module::{BYTES, Module, Remote, Result, json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -16,6 +16,8 @@ struct State {
     accepted: u64,
     jobs: BTreeMap<String, u64>,
     finished: Vec<u64>,
+    album: BTreeMap<String, String>,
+    shown: u64,
 }
 
 fn work(remote: &Remote, reference: String, ms: u64) {
@@ -30,8 +32,17 @@ fn work(remote: &Remote, reference: String, ms: u64) {
 
 fn main() -> Result<()> {
     let j: &[&str] = &["text", "json"];
+    let with_bytes: &[&str] = &["text", "json", BYTES];
     let mut module = Module::new(
-        &[("echo", j), ("hold", j), ("release", j), ("slow", j), ("later", j), ("kinds", j)],
+        &[
+            ("echo", j),
+            ("hold", j),
+            ("release", j),
+            ("slow", j),
+            ("later", j),
+            ("kinds", j),
+            ("store", with_bytes),
+        ],
         &[
             ("echoed", j),
             ("held", j),
@@ -39,6 +50,7 @@ fn main() -> Result<()> {
             ("rung", j),
             ("seen", &["text", "json", "image/png"]),
             ("extra", j),
+            ("stored", with_bytes),
         ],
     )?;
     let value = |name: &str| module.config().values[name].as_u64().unwrap_or(0);
@@ -133,6 +145,29 @@ fn main() -> Result<()> {
             step.send("extra", json!({"number": state.extras}))?;
         }
         Ok(())
+    });
+    module.on_message("store", Some("stored"), |step| {
+        let mut state: State = step.read_state()?;
+        let name = step.message().data["name"].as_str().ok_or("no name")?.to_string();
+        let photo = step.attachment("photo")?;
+        state.album.insert(name.clone(), photo.handle().to_string());
+        step.hold(&photo);
+        step.write_state(&state)?;
+        let contents = photo.read()?;
+        let loud = step.remote().store_attachment(&contents.to_ascii_uppercase())?;
+        let data = json!({"name": name, "size": contents.len(), "photo": loud});
+        step.send_message("stored", json!({"data": data, "type": {"photo": BYTES}}))
+    });
+    module.on_action("show", Some("stored"), |step| {
+        let mut state: State = step.read_state()?;
+        let name = step.action().values["name"].as_str().ok_or("no name")?.to_string();
+        let handle = state.album.remove(&name).ok_or("nothing has this name")?;
+        let photo = step.remote().attachment(&handle);
+        step.release(&handle);
+        state.shown += 1;
+        step.write_state(&state)?;
+        let data = json!({"name": name, "size": photo.read()?.len(), "photo": photo});
+        step.send_message("stored", json!({"data": data, "type": {"photo": BYTES}}))
     });
     if let Some(folder) = module.config().folders.get("shared") {
         // The text arrives in one file and leaves, with the secret, in another.

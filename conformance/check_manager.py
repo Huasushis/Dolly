@@ -126,16 +126,43 @@ def life(site):
     status = site.until("one", lambda s: s["worker"]["modules"]["V"]["gen"] == 2)
     assert status["observed"]["epoch"] == epoch and status["worker"]["modules"]["U"]["gen"] == 1
 
-    # Other connections need a stop and an explicit confirmation.
-    changed["modules"]["W"] = {"package": "tally", "label": "W"}
-    changed["hubs"]["H"]["to"].append("W.x")
-    (site.root / "wider.json").write_text(json.dumps(changed))
-    plan = site.ask("plan", "one", site.root / "wider.json")
-    assert plan["proposal"]["added"] == ["W"], plan
-    assert "NEEDS_STOP" in site.refused("apply", "one", plan["plan"])
+    # Other connections while running, after an explicit confirmation. The
+    # modules that are not concerned keep their processes.
+    def apply(template, *flags):
+        file = site.root / "next.json"
+        file.write_text(json.dumps(template))
+        plan = site.ask("plan", "one", file)
+        return plan, lambda *more: site.dolly(
+            "instance", "apply", "one", plan["plan"], *flags, *more, check=False)
 
+    wider = json.loads(json.dumps(changed))
+    wider["modules"]["W"] = {"package": "tally", "label": "W"}
+    wider["hubs"]["H"]["to"].append("W.x")
+    plan, carry_out = apply(wider)
+    assert plan["proposal"]["added"] == ["W"], plan
+    assert "NEEDS_CONFIRMATION" in carry_out().stderr
+    done = carry_out("--connections")
+    assert done.returncode == 0, done
+    status = site.until("one", lambda s: s["worker"]["levels"]["positions"]["H"] > position(status) + 5
+                        and s["worker"]["modules"]["W"]["v"] > 5)
+    assert status["observed"]["epoch"] == epoch and status["worker"]["modules"]["U"]["gen"] == 1
+
+    # A receiver that does not work any more holds up everybody, and its
+    # messages are not thrown away without being asked to.
+    site.ask("quarantine-module", "one", "W")
+    site.until("one", lambda s: s["worker"]["modules"]["W"]["phase"] == "quarantined")
+    _, carry_out = apply(changed, "--connections")
+    held_up = carry_out("--within", "1")
+    assert held_up.returncode == 1 and "NOT_DRAINED" in held_up.stderr, held_up
+    done = json.loads(carry_out("--discard").stdout)
+    assert done["result"]["discarded"] > 0, done
+    before = position(site.ask("status", "one"))
+    status = site.until("one", lambda s: position(s) > before + 5)
+    assert "W" not in status["worker"]["modules"] and status["observed"]["epoch"] == epoch
+
+    generation = status["worker"]["modules"]["U"]["gen"]
     site.ask("restart-module", "one", "U")
-    site.until("one", lambda s: s["worker"]["modules"]["U"]["gen"] == 2)
+    site.until("one", lambda s: s["worker"]["modules"]["U"]["gen"] == generation + 1)
     site.ask("quarantine-module", "one", "U")
     site.until("one", lambda s: s["worker"]["modules"]["U"]["phase"] == "quarantined")
     assert "started as process" in "".join(site.ask("log", "one", "U")["lines"])

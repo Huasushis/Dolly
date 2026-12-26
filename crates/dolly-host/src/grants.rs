@@ -5,7 +5,7 @@ use crate::resources::{self, Groups};
 use crate::supervisor::Services;
 use crate::{HostError, Result, fail};
 use dolly_config::deploy::{Bindings, Grants};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,11 +18,14 @@ pub struct Prepared {
     pub reach: Services,
 }
 
-/// `protected` are directories that belong to Dolly itself.
+/// `protected` are directories that belong to Dolly itself. What modules have
+/// been given `before` is given again where nothing has changed, so that a
+/// listener keeps the connections that wait at it.
 pub fn prepare(
     bindings: Bindings,
     protected: &[&Path],
     groups: Option<&Groups>,
+    before: &BTreeMap<String, Prepared>,
 ) -> Result<BTreeMap<String, Prepared>> {
     let protected: Vec<PathBuf> = protected.iter().filter_map(|p| p.canonicalize().ok()).collect();
     let mut paths: Vec<(&str, &Path, bool)> = Vec::new();
@@ -57,7 +60,16 @@ pub fn prepare(
             ));
         }
     }
-    bindings.into_iter().map(|(name, grants)| Ok((name.clone(), one(&name, grants)?))).collect()
+    let addresses = bindings.values().flat_map(|g| g.listeners.values()).filter(|l| l.port != 0);
+    let mut seen = BTreeSet::new();
+    if let Some(l) = addresses.map(|l| (l.host, l.port)).find(|l| !seen.insert(*l)) {
+        return fail(format!("two listeners have the address {}", SocketAddr::from(l)));
+    }
+    let prepared = |(name, grants): (String, Grants)| {
+        let prepared = one(&name, grants, before)?;
+        Ok((name, prepared))
+    };
+    bindings.into_iter().map(prepared).collect()
 }
 
 fn check_place(path: &Path, protected: &[PathBuf]) -> std::result::Result<(), String> {
@@ -75,15 +87,36 @@ fn check_place(path: &Path, protected: &[PathBuf]) -> std::result::Result<(), St
     }
 }
 
-fn one(module: &str, grants: Grants) -> Result<Prepared> {
+fn one(module: &str, grants: Grants, before: &BTreeMap<String, Prepared>) -> Result<Prepared> {
+    let own = before.get(module);
     let mut listeners = BTreeMap::new();
     for (role, wanted) in &grants.listeners {
+        // Another module may have had the address until now.
+        let open = own
+            .filter(|p| p.grants.listeners.get(role) == Some(wanted))
+            .map(|p| &p.listeners[role])
+            .or_else(|| {
+                let same = |p: &&Prepared| {
+                    p.grants
+                        .listeners
+                        .iter()
+                        .find(|(_, l)| *l == wanted)
+                        .map(|(role, _)| role.clone())
+                };
+                let mut all = before.values().filter(|_| wanted.port != 0);
+                all.find_map(|p| same(&p).map(|role| &p.listeners[&role]))
+            });
+        if let Some(open) = open {
+            listeners.insert(role.clone(), open.clone());
+            continue;
+        }
         let address = SocketAddr::new(wanted.host, wanted.port);
         let listener = TcpListener::bind(address).map_err(|e| {
             HostError(format!("module {module}: listener {role} at {address}: {e}"))
         })?;
         listeners.insert(role.clone(), Arc::new(listener));
     }
-    let reach = grants.services.keys().map(|role| (role.clone(), Arc::default())).collect();
+    let known = |role: &String| own.and_then(|p| p.reach.get(role)).cloned().unwrap_or_default();
+    let reach = grants.services.keys().map(|role| (role.clone(), known(role))).collect();
     Ok(Prepared { grants, listeners, reach })
 }

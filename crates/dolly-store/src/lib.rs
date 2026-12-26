@@ -9,6 +9,9 @@
 //!    output is connected to, on all of them or on none.
 //! 3. receive — one published message enters the private queue of one input.
 //!
+//! An operator's requests to a module and attachments, contents too large for a
+//! message, are moved by the same commits.
+//!
 //! [`Store::exchange`] performs one publish or receive for a module, whichever
 //! is next in rotation and possible. None of the operations waits for anything.
 //!
@@ -28,6 +31,8 @@
 //! together with everything later, so the file is always one consistent
 //! earlier moment and no confirmed commit is lost.
 
+mod action;
+mod attachment;
 mod control;
 mod exchange;
 mod load;
@@ -40,18 +45,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use control::{Change, Operation, Outcome};
+pub use action::{ActionRecord, PendingAction, Requested};
+pub use attachment::{CHUNK, FORMAT as ATTACHMENT, MAX_ATTACHMENT};
+pub use control::{Change, Operation, Outcome, Past};
 pub use exchange::Exchange;
 pub use private::{Commit, Committed};
 
 /// Version of the table layout.
-const SCHEMA: u64 = 1;
+const SCHEMA: u64 = 2;
 /// Room beyond `store_bytes` for consuming, publishing and control changes.
 const RESERVE_BYTES: u64 = 64 << 20;
 
@@ -200,6 +207,10 @@ pub struct Levels {
     pub inputs: BTreeMap<String, Level>,
     /// Remaining publications by loop members.
     pub loops: Vec<(Vec<String>, u64)>,
+    /// Stored attachments that somebody needs.
+    pub attachments: Level,
+    /// Requests of operators that a module has not carried out, by module.
+    pub actions: BTreeMap<String, u64>,
     pub file_bytes: u64,
 }
 
@@ -284,6 +295,13 @@ struct Mirror {
     last_source: BTreeMap<String, String>,
     /// Number of `delivery` rows that refer to a message.
     references: HashMap<(Arc<str>, u64), usize>,
+    /// Waiting requests of operators, oldest first. Without empty queues.
+    actions: BTreeMap<String, VecDeque<Requested>>,
+    attachments: BTreeMap<u64, attachment::Attachment>,
+    /// Attachments a message refers to. Only messages that do.
+    mentioned: HashMap<(Arc<str>, u64), BTreeSet<u64>>,
+    /// Attachments of which only chunks are left, to be deleted.
+    garbage: BTreeSet<u64>,
 }
 
 impl Mirror {
@@ -402,6 +420,9 @@ pub struct Store {
     /// rotation begins anew.
     last_move: BTreeMap<String, String>,
     arrivals: HashMap<(String, String), Arc<Arrival>>,
+    /// Outputs that accept nothing, because their connections are about to
+    /// change. Not stored: a restart ends the attempt.
+    sealed: BTreeSet<String>,
     steps: Steps,
 }
 
@@ -479,6 +500,11 @@ impl Store {
             positions: m.hubs.iter().map(|(h, s)| (h.clone(), s.head)).collect(),
             inputs,
             loops: loops.map(|(l, b)| (l.members.clone(), *b)).collect(),
+            attachments: Level {
+                items: m.attachments.len() as u64,
+                bytes: m.attachments.values().map(|a| a.stored).sum(),
+            },
+            actions: m.actions.iter().map(|(m, q)| (m.clone(), q.len() as u64)).collect(),
             file_bytes: self.used_bytes()?,
         })
     }

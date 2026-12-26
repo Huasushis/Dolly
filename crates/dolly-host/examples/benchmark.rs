@@ -113,6 +113,7 @@ impl Module {
                 state: json!(self.version),
                 take: take.clone(),
                 send: send.clone(),
+                ..Commit::default()
             };
             match self.engine.commit(&self.name, commit).await {
                 Ok(_) => {

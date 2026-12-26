@@ -155,18 +155,22 @@ dolly instance apply one p-1f0c…
 `plan` shows the difference and changes nothing. A plan is valid for 15 minutes
 and only as long as the instance is not changed otherwise.
 
-| Change | While running? |
-|---|---|
-| Parameters, labels | Yes. Only modules whose parameters changed are restarted |
-| Release of a package | Stop the instance first |
-| Modules, hubs, loops, limits | Stop the instance first, and add `--connections` to `apply` |
+A running instance continues to work while it is changed. Only modules that have to
+know about the change get a new process: those whose parameters, release, connected
+ports or [deployment](files.md#deployment-file) change. The plan lists them as
+`replaced`. If connections change, add `--connections` to `apply`, to say that you
+have seen it.
 
-Messages are never thrown away. If a message is still waiting on a connection
-that would disappear, the change is refused and the message is named. Start the
-instance again and let it process the message. A module you remove loses its
-state; its files stay in the directory.
+Messages are not thrown away. Before a connection disappears, the messages on it have
+to be consumed. In the meantime, the outputs that the plan lists as `closed` accept
+no new ones, and their modules wait. If that takes longer than ten seconds, the
+change is given up, and the remaining messages are named. `--within SECONDS` allows
+more time. If the receiver will never consume them, `--discard` loses them on
+purpose. The result says how many there were.
 
-Without the manager, use `dolly apply DIRECTORY TEMPLATE --base N`, where `N` is
+A module you remove loses its state. Its files stay in the directory.
+
+Without the manager, stop the instance and use `dolly apply DIRECTORY TEMPLATE --base N`, where `N` is
 the version `cfg` shown by `inspect`.
 
 `dolly instance pause` stops the exchange of messages, for the whole instance or
@@ -217,7 +221,7 @@ messages twice. `adopt` confirms that the original no longer exists.
 | The disk is full, or `storeBytes` is reached | Nothing new is sent, modules wait. Free some space, and they continue |
 
 What Dolly cannot do is described under
-[Actions outside Dolly](module-guide.md#actions-outside-dolly).
+[Effects outside Dolly](module-guide.md#effects-outside-dolly).
 
 The database must be on a local file system. Network file systems often do not
 implement the locks and flushes it depends on.

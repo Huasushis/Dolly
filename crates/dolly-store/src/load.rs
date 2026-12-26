@@ -1,5 +1,7 @@
 //! Creating, opening and reading the database file.
 
+use crate::action::{Requested, wall_clock};
+use crate::attachment::Attachment;
 use crate::{
     Flush, HubState, Item, Limits, Mirror, Module, Output, RESERVE_BYTES, Result, SCHEMA, Steps,
     Store, StoreError, Subscription, exchange, hex, unhex,
@@ -7,7 +9,7 @@ use crate::{
 use dolly_graph::{Graph, Plan, compile};
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +53,40 @@ CREATE TABLE operation(
 ) STRICT;
 ";
 
+/// What version 2 of the table layout has in addition to version 1.
+const TABLES_2: &str = "
+-- The latest configurations, including the current one.
+CREATE TABLE history(
+    cfg INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,                -- seconds since 1970
+    configuration TEXT NOT NULL
+) STRICT;
+-- Requests of operators to modules.
+CREATE TABLE action(
+    number INTEGER PRIMARY KEY, module TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+    state TEXT NOT NULL,                -- waiting, done, expired or cancelled
+    requested INTEGER NOT NULL, expires INTEGER, finished INTEGER,
+    version INTEGER                     -- of the module that carried it out
+) STRICT;
+-- Contents too large for a message. Numbers are not used again.
+CREATE TABLE attachment(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    size INTEGER NOT NULL, stored INTEGER NOT NULL, complete INTEGER NOT NULL
+) STRICT;
+-- Chunks without an attachment are waiting to be deleted.
+CREATE TABLE chunk(
+    attachment INTEGER, number INTEGER, data BLOB NOT NULL, PRIMARY KEY(attachment, number)
+) STRICT;
+-- Messages that refer to attachments.
+CREATE TABLE mention(
+    module TEXT, version INTEGER, attachment INTEGER, PRIMARY KEY(module, version, attachment)
+) STRICT, WITHOUT ROWID;
+-- Modules that hold attachments, for as long as their process or longer.
+CREATE TABLE holder(
+    attachment INTEGER, module TEXT, lasting INTEGER NOT NULL, PRIMARY KEY(attachment, module)
+) STRICT, WITHOUT ROWID;
+";
+
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.busy_timeout(Duration::from_secs(2))?;
@@ -80,6 +116,7 @@ pub(crate) fn create(
     let mut db = connect(path, flags)?;
     let tx = db.transaction()?;
     tx.execute_batch(TABLES)?;
+    tx.execute_batch(TABLES_2)?;
     let graph_text = serde_json::to_string(graph).expect("a graph serializes");
     let limits_text = serde_json::to_string(limits).expect("limits serialize");
     for (key, value) in [
@@ -92,6 +129,7 @@ pub(crate) fn create(
     ] {
         tx.execute("INSERT INTO meta VALUES (?1, ?2)", (key, value))?;
     }
+    remember(&tx)?;
     for (name, identity) in identities {
         tx.execute("INSERT INTO module VALUES (?1, ?2, 0, 0, 'null', '', 0)", (name, identity))?;
     }
@@ -109,8 +147,34 @@ pub(crate) fn create(
     open(path)
 }
 
+/// Copies the current configuration into the history.
+pub(crate) fn remember(db: &Connection) -> Result<()> {
+    db.execute(
+        "INSERT INTO history SELECT CAST(c.value AS INTEGER), ?1, x.value FROM meta c, meta x
+         WHERE c.key = 'cfg' AND x.key = 'configuration'",
+        [wall_clock() as i64],
+    )?;
+    Ok(())
+}
+
+/// Adds what earlier versions of this program did not know. Files that a later
+/// version has changed are refused.
+fn upgrade(db: &mut Connection) -> Result<()> {
+    let sql = "SELECT value FROM meta WHERE key = 'schema'";
+    let schema: String = db.query_row(sql, [], |r| r.get(0))?;
+    if schema == "1" {
+        let tx = db.transaction()?;
+        tx.execute_batch(TABLES_2)?;
+        remember(&tx)?;
+        tx.execute("UPDATE meta SET value = '2' WHERE key = 'schema'", [])?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn open(path: &Path) -> Result<Store> {
-    let db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    upgrade(&mut db)?;
     let meta = |key: &str| -> Result<String> {
         db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .map_err(|e| StoreError::Corrupt(format!("{key} is not readable: {e}")))
@@ -151,6 +215,7 @@ pub(crate) fn open(path: &Path) -> Result<Store> {
         mirror,
         last_move: BTreeMap::new(),
         arrivals: HashMap::new(),
+        sealed: BTreeSet::new(),
         steps: Steps::default(),
     })
 }
@@ -260,6 +325,7 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
         state.items.push_back(Item { module, version, bytes });
     }
     used += m.references.len();
+    let waiting_messages: BTreeSet<(Arc<str>, u64)> = sizes.keys().cloned().collect();
     if used != sizes.len() {
         return Err(corrupt(format!("{used} of {} messages are in use", sizes.len())));
     }
@@ -289,7 +355,84 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
         let remaining = budgets.remove(&l.members.join(","));
         m.budgets.push(remaining.ok_or_else(|| corrupt(format!("no budget for {:?}", l.members)))?);
     }
+
+    let sql = "SELECT number, module, name, value, expires FROM action WHERE state = 'waiting'
+               ORDER BY number";
+    let mut requests: Vec<(String, Requested, String)> = Vec::new();
+    rows(db, sql, |r| {
+        let expires = r.get::<_, Option<i64>>(4)?.map(|t| t as u64);
+        let (number, name) = (number(r, 0)?, r.get(2)?);
+        let request = Requested { number, name, values: Value::Null, expires };
+        requests.push((r.get(1)?, request, r.get(3)?));
+        Ok(())
+    })?;
+    for (module, mut request, values) in requests {
+        request.values = serde_json::from_str(&values)
+            .map_err(|e| corrupt(format!("action {}: {e}", request.number)))?;
+        if !m.modules.contains_key(&module) {
+            return Err(corrupt(format!("action {} has no module", request.number)));
+        }
+        m.actions.entry(module).or_default().push_back(request);
+    }
+    attachments(db, &mut m, &waiting_messages)?;
     Ok(m)
+}
+
+fn attachments(
+    db: &Connection,
+    m: &mut Mirror,
+    messages: &BTreeSet<(Arc<str>, u64)>,
+) -> Result<()> {
+    let corrupt = |m: String| Err(StoreError::Corrupt(m));
+    rows(db, "SELECT id, size, stored, complete FROM attachment", |r| {
+        let attachment = Attachment {
+            size: number(r, 1)?,
+            stored: number(r, 2)?,
+            complete: r.get(3)?,
+            mentions: 0,
+            holders: BTreeMap::new(),
+        };
+        m.attachments.insert(number(r, 0)?, attachment);
+        Ok(())
+    })?;
+    let mut links: Vec<(u64, String, Option<u64>, bool)> = Vec::new();
+    rows(db, "SELECT attachment, module, NULL, lasting FROM holder", |r| {
+        links.push((number(r, 0)?, r.get(1)?, None, r.get(3)?));
+        Ok(())
+    })?;
+    rows(db, "SELECT attachment, module, version FROM mention", |r| {
+        links.push((number(r, 0)?, r.get(1)?, Some(number(r, 2)?), false));
+        Ok(())
+    })?;
+    for (id, module, version, lasting) in links {
+        let Some(attachment) = m.attachments.get_mut(&id) else {
+            return corrupt(format!("attachment {id} is needed, but does not exist"));
+        };
+        if !m.modules.contains_key(&module) {
+            return corrupt(format!("attachment {id} is needed by no known module"));
+        }
+        match version {
+            None => drop(attachment.holders.insert(module, lasting)),
+            Some(version) => {
+                let key = (Arc::from(module), version);
+                if !messages.contains(&key) {
+                    return corrupt(format!("attachment {id} is needed by no known message"));
+                }
+                attachment.mentions += 1;
+                m.mentioned.entry(key).or_default().insert(id);
+            }
+        }
+    }
+    let unneeded = |a: &Attachment| a.mentions == 0 && a.holders.is_empty();
+    if let Some((id, _)) = m.attachments.iter().find(|(_, a)| unneeded(a)) {
+        return corrupt(format!("nobody needs attachment {id}"));
+    }
+    let sql = "SELECT DISTINCT attachment FROM chunk
+               WHERE attachment NOT IN (SELECT id FROM attachment)";
+    rows(db, sql, |r| {
+        m.garbage.insert(number(r, 0)?);
+        Ok(())
+    })
 }
 
 fn rows(

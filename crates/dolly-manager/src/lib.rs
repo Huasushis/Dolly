@@ -178,8 +178,16 @@ struct Deploy {
 #[serde(deny_unknown_fields)]
 struct ApplyPlan {
     plan: String,
+    /// The caller has seen that the connections change.
     #[serde(default)]
     connections: bool,
+    /// Seconds in which messages on connections that go away have to be
+    /// consumed.
+    #[serde(default)]
+    within: Option<u64>,
+    /// Lose such messages instead of waiting.
+    #[serde(default)]
+    discard: bool,
 }
 
 #[derive(Deserialize)]
@@ -453,6 +461,21 @@ impl Manager {
         }
     }
 
+    /// Puts the deployment where the worker reads it, at the start and whenever
+    /// its configuration changes.
+    fn write_deployment(&self, record: &Record) -> std::result::Result<PathBuf, Refusal> {
+        let file = self.home.join("manager/deployments").join(format!("{}.json", record.iid));
+        let text = match &record.deployment {
+            Value::Null => serde_json::to_string(&Deployment::default()).expect("serializes"),
+            deployment => deployment.to_string(),
+        };
+        let new = file.with_extension("new");
+        std::fs::write(&new, text)
+            .and_then(|()| std::fs::rename(&new, &file))
+            .or_else(|e| refuse("FAILED", format!("{}: {e}", file.display())))?;
+        Ok(file)
+    }
+
     async fn launch(self: &Arc<Self>, record: &Record) -> std::result::Result<(), Refusal> {
         if let Starter::Systemd(services) = &self.starter
             && !host(services.is_free(&record.iid).await)?
@@ -464,12 +487,7 @@ impl Manager {
         let mut command = std::process::Command::new(&self.program);
         command.arg("--home").arg(&self.home).arg("run").arg(&record.root);
         command.args(["--quiet", "--epoch", &epoch]).arg("--manager").arg(socket(&self.home));
-        if !record.deployment.is_null() {
-            let file = self.home.join("manager/deployments").join(format!("{}.json", record.iid));
-            std::fs::write(&file, record.deployment.to_string())
-                .or_else(|e| refuse("FAILED", format!("{}: {e}", file.display())))?;
-            command.arg("--deploy").arg(file);
-        }
+        command.arg("--deploy").arg(self.write_deployment(record)?);
         if self.unconfined {
             command.arg("--unconfined");
         }
@@ -584,8 +602,18 @@ impl Manager {
 
     /// Calls the worker of a running instance.
     async fn ask_worker(&self, record: &Record, op: &str, p: Value) -> Answer {
+        self.ask_worker_for(record, op, p, WORKER_TIMEOUT).await
+    }
+
+    async fn ask_worker_for(
+        &self,
+        record: &Record,
+        op: &str,
+        p: Value,
+        patience: Duration,
+    ) -> Answer {
         let socket = client::worker_socket(&record.root);
-        client::call(&socket, op, p, WORKER_TIMEOUT).await.or_else(|e| match e {
+        client::call(&socket, op, p, patience).await.or_else(|e| match e {
             CallError::Refused { code, message } => {
                 refuse("REFUSED", format!("the instance answered {code}: {message}"))
             }
@@ -803,9 +831,16 @@ impl Manager {
         };
         match self.observe(record).await {
             Observed::Running { epoch, .. } => {
-                let args = json!({"base": plan.base, "template": plan.template});
+                self.write_deployment(record)?;
+                let args = json!({
+                    "base": plan.base, "template": plan.template, "discard": asked.discard,
+                    "connections": asked.connections, "within": asked.within,
+                });
                 let p = json!({"op": id, "epoch": epoch, "args": args});
-                self.ask_worker(record, "configure", p).await
+                // Longer than the worker takes at most, so that the answer is
+                // known in all but unusual cases.
+                let patience = Duration::from_secs(asked.within.unwrap_or(10).min(600) + 30);
+                self.ask_worker_for(record, "configure", p, patience).await
             }
             Observed::Stopped => {
                 let library = self.library()?;
@@ -815,8 +850,11 @@ impl Manager {
                     &opened,
                     &template,
                     &library,
-                    plan.base,
-                    asked.connections,
+                    instance::Consent {
+                        base: plan.base,
+                        connections: asked.connections,
+                        discard: asked.discard,
+                    },
                     None,
                 ))
             }

@@ -15,7 +15,8 @@
       "release",
       "slow",
       "later",
-      "kinds"
+      "kinds",
+      "store"
     ],
     "out": [
       "echoed",
@@ -23,7 +24,8 @@
       "done",
       "rung",
       "seen",
-      "extra"
+      "extra",
+      "stored"
     ]
   },
   "fields": {
@@ -40,6 +42,19 @@
       "max": 1000,
       "default": 0,
       "description": "Number of unrequested messages"
+    }
+  },
+  "actions": {
+    "show": {
+      "summary": "Sends an attachment that was kept, and forgets it",
+      "fields": {
+        "name": {
+          "kind": "text",
+          "maxLength": 20,
+          "default": "a",
+          "description": "Which one"
+        }
+      }
     }
   },
   "folders": {

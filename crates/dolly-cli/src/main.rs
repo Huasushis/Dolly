@@ -67,6 +67,10 @@ enum Command {
         /// Allow the change to add or remove modules and connections.
         #[arg(long)]
         connections: bool,
+        /// Lose messages that have no place in the new connections, instead of
+        /// refusing the change.
+        #[arg(long)]
+        discard: bool,
         /// Only show what would change.
         #[arg(long)]
         dry_run: bool,

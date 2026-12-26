@@ -13,17 +13,23 @@
 //! one flush: their results are held back until it is done. A lone commit is
 //! flushed at once, so nobody waits in the hope of company.
 //!
+//! Chunks of attachments are stored and read in the same turns as commits, so
+//! a large attachment cannot hold up other modules. Nobody relies on a chunk
+//! before a commit refers to it, so chunks need no flush of their own.
+//!
 //! What a module may see is copied into a [`View`] when results are released.
 //! Reads are answered from there and do not involve this thread.
 
-use dolly_graph::split_address;
+use dolly_graph::{Graph, split_address};
 use dolly_schedule::{Arbiter, Ticket};
-use dolly_store::{Arrival, Commit, Committed, Exchange, MessageStatus, Store, StoreError};
+use dolly_store::{
+    Arrival, Commit, Committed, Exchange, MessageStatus, PendingAction, Store, StoreError,
+};
 use dolly_wire::{ErrorCode, Rejection};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -40,6 +46,8 @@ const MAX_HELD_TIME: Duration = Duration::from_millis(5);
 /// A single transaction taking longer than this is counted as slow.
 const SLOW_STEP: Duration = Duration::from_millis(250);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(5);
+/// Pause after a failure in work that nobody waits for.
+const TIDY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Everything one module can observe, as of one moment.
 #[derive(Debug, Clone)]
@@ -53,6 +61,12 @@ pub struct View {
     pub writable: Vec<String>,
     /// First waiting message by local input name.
     pub heads: BTreeMap<String, Arc<Arrival>>,
+    /// What an operator asked the module to do next.
+    pub action: Option<Arc<PendingAction>>,
+    /// The current process knows about `action`. It does not expire then.
+    pub action_given: bool,
+    /// Handles of the attachments the module holds.
+    pub held: Vec<String>,
     /// Pending alarm: its number and the time in milliseconds since `origin`.
     pub due: Option<(u64, u64)>,
     /// Number of the alarm that rang last, or 0.
@@ -77,6 +91,38 @@ pub struct Seat {
 }
 
 impl Seat {
+    fn new(name: &str, store: &Store) -> Result<Arc<Seat>, StoreError> {
+        let s = store.snapshot(name)?;
+        let view = View {
+            clock: 0,
+            generation: s.generation,
+            version: s.version,
+            state: s.state,
+            ready: s.ready,
+            writable: s.writable,
+            heads: BTreeMap::new(),
+            action: None,
+            action_given: false,
+            held: Vec::new(),
+            due: None,
+            alarm: 0,
+            stopping: false,
+        };
+        let view = watch::channel(view).0;
+        Ok(Arc::new(Seat { name: name.to_string(), view, activity: Mutex::default() }))
+    }
+
+    /// What a request of the module is answered from.
+    pub fn read(&self) -> View {
+        let mut copy = None;
+        self.view.send_if_modified(|v| {
+            v.action_given |= v.action.is_some();
+            copy = Some(v.clone());
+            false
+        });
+        copy.expect("called once")
+    }
+
     /// Changes the view and moves its clock.
     pub fn update(&self, change: impl FnOnce(&mut View)) {
         self.view.send_modify(|v| {
@@ -121,6 +167,8 @@ pub struct Counters {
     pub rejected: u64,
     pub published: u64,
     pub received: u64,
+    /// Steps that stored or read a part of an attachment.
+    pub attachment_steps: u64,
     /// Grants that found nothing to do because another module was faster.
     pub idle: u64,
     /// Steps undone by a temporary storage failure.
@@ -135,7 +183,7 @@ pub struct Counters {
 }
 
 enum Command {
-    Commit { module: String, commit: Box<Commit>, reply: oneshot::Sender<Answer> },
+    Work { module: String, work: Work },
     Notify(String),
     Call(Box<dyn FnOnce(&mut Engine) + Send>),
     Stop,
@@ -153,16 +201,22 @@ struct Held {
 
 type Answer = Result<Committed, Rejection>;
 
-struct Pending {
-    commit: Box<Commit>,
-    reply: oneshot::Sender<Answer>,
+/// What a module may ask this thread to do in its turn.
+enum Work {
+    Commit {
+        commit: Box<Commit>,
+        reply: oneshot::Sender<Answer>,
+    },
+    /// Answers by itself. An error means that the store cannot be used.
+    Attachment(Box<dyn FnOnce(&mut Store) -> Result<(), StoreError> + Send>),
 }
 
 pub struct Engine {
     store: Store,
     private: Arbiter<String>,
     exchange: Arbiter<String>,
-    pending: BTreeMap<String, Pending>,
+    /// Without empty queues.
+    pending: BTreeMap<String, VecDeque<Work>>,
     held_back: Held,
     /// Which arbiter goes first while both have work.
     private_first: bool,
@@ -170,20 +224,24 @@ pub struct Engine {
     held: bool,
     /// Consecutive temporary failures, for the length of the pause.
     failures: u32,
+    tidy_after: Option<Instant>,
     seats: BTreeMap<String, Arc<Seat>>,
+    /// The same, for other threads.
+    shared: Seats,
     counters: Counters,
     observer: Option<Observer>,
     origin: Instant,
     progress: Arc<Notify>,
 }
 
+type Seats = Arc<RwLock<BTreeMap<String, Arc<Seat>>>>;
+
 /// Access to the engine from other threads and tasks.
 #[derive(Clone)]
 pub struct Handle {
     commands: mpsc::Sender<Command>,
-    pub seats: Arc<BTreeMap<String, Arc<Seat>>>,
+    seats: Seats,
     pub origin: Instant,
-    pub rev: u64,
     /// Signalled when a module starts to wait or the engine runs out of work.
     pub progress: Arc<Notify>,
 }
@@ -192,16 +250,54 @@ pub struct Handle {
 pub struct Stopped;
 
 impl Handle {
-    pub fn seat(&self, module: &str) -> &Arc<Seat> {
-        &self.seats[module]
+    /// The seat of a module that is part of the instance now.
+    pub fn seat(&self, module: &str) -> Arc<Seat> {
+        self.seats.read().expect("no panic while held")[module].clone()
     }
 
-    pub async fn commit(&self, module: &str, commit: Commit) -> Result<Committed, Rejection> {
+    /// Submits a commit at once and returns its result later. What a module
+    /// submits is carried out in order.
+    pub fn commit(&self, module: &str, commit: Commit) -> impl Future<Output = Answer> + use<> {
         let (reply, answer) = oneshot::channel();
-        let command = Command::Commit { module: module.into(), commit: Box::new(commit), reply };
-        let gone = || Rejection::new(ErrorCode::Busy, "the host is stopping");
-        self.commands.send(command).map_err(|_| gone())?;
-        answer.await.unwrap_or_else(|_| Err(gone()))
+        self.submit(module, Work::Commit { commit: Box::new(commit), reply }, answer)
+    }
+
+    /// Lets `f` store or read a part of an attachment when it is the module's
+    /// turn. Submitted at once, like a commit.
+    pub fn attachment<T: Send + 'static, F>(
+        &self,
+        module: &str,
+        f: F,
+    ) -> impl Future<Output = Result<T, Rejection>> + use<T, F>
+    where
+        F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (reply, answer) = oneshot::channel();
+        let work = Work::Attachment(Box::new(move |store| {
+            let (answer, outcome) = match f(store) {
+                Ok(value) => (Ok(value), Ok(())),
+                Err(StoreError::Rejected(r)) => (Err(r), Ok(())),
+                Err(e) if e.is_temporary() => (Err(unavailable(&e)), Ok(())),
+                Err(e) => (Err(unavailable(&e)), Err(e)),
+            };
+            let _ = reply.send(answer);
+            outcome
+        }));
+        self.submit(module, work, answer)
+    }
+
+    fn submit<T>(
+        &self,
+        module: &str,
+        work: Work,
+        answer: oneshot::Receiver<Result<T, Rejection>>,
+    ) -> impl Future<Output = Result<T, Rejection>> + use<T> {
+        // If nobody takes it, the sender of the answer is dropped with it.
+        let _ = self.commands.send(Command::Work { module: module.into(), work });
+        async {
+            let gone = |_| Err(Rejection::new(ErrorCode::Busy, "the host is stopping"));
+            answer.await.unwrap_or_else(gone)
+        }
     }
 
     pub fn notify(&self, module: &str) {
@@ -226,6 +322,10 @@ impl Handle {
     }
 }
 
+fn unavailable(e: &StoreError) -> Rejection {
+    Rejection::new(ErrorCode::Busy, format!("storage is unavailable: {e}"))
+}
+
 /// Starts the writer thread. The receiver yields the store after a stop, or
 /// the error that ended the thread.
 pub fn start(
@@ -236,25 +336,10 @@ pub fn start(
     let names: Vec<String> = store.modules().map(String::from).collect();
     let mut seats = BTreeMap::new();
     for name in &names {
-        let s = store.snapshot(name)?;
-        let view = View {
-            clock: 0,
-            generation: s.generation,
-            version: s.version,
-            state: s.state,
-            ready: s.ready,
-            writable: s.writable,
-            heads: BTreeMap::new(),
-            due: None,
-            alarm: 0,
-            stopping: false,
-        };
-        let seat =
-            Seat { name: name.clone(), view: watch::channel(view).0, activity: Mutex::default() };
-        seats.insert(name.clone(), Arc::new(seat));
+        seats.insert(name.clone(), Seat::new(name, &store)?);
     }
     let origin = Instant::now();
-    let rev = store.graph().rev;
+    let shared = Seats::new(RwLock::new(seats.clone()));
     let progress = Arc::new(Notify::new());
     let mut engine = Engine {
         store,
@@ -265,7 +350,9 @@ pub fn start(
         private_first: true,
         held: false,
         failures: 0,
-        seats: seats.clone(),
+        tidy_after: None,
+        seats,
+        shared: shared.clone(),
         counters: Counters::default(),
         observer,
         origin,
@@ -287,7 +374,7 @@ pub fn start(
             let _ = done.send(outcome.map(|()| engine.store));
         })
         .map_err(|e| StoreError::Refused(format!("cannot start the writer thread: {e}")))?;
-    Ok((Handle { commands, seats: Arc::new(seats), origin, rev, progress }, result))
+    Ok((Handle { commands, seats: shared, origin, progress }, result))
 }
 
 impl Engine {
@@ -317,6 +404,7 @@ impl Engine {
                 let long = held.since.is_some_and(|t| t.elapsed() >= MAX_HELD_TIME);
                 if long || held.steps >= MAX_HELD_STEPS {
                     self.release()?;
+                    self.tidy()?;
                 }
                 continue;
             }
@@ -325,12 +413,16 @@ impl Engine {
                 self.release()?;
                 continue;
             }
+            if self.tidy()? {
+                continue;
+            }
             self.progress.notify_waiters();
             let now = self.now();
             let next =
                 self.private.next_change().into_iter().chain(self.exchange.next_change()).min();
             let pause = next.map_or(SAFETY_CHECK, |t| Duration::from_nanos(t.saturating_sub(now)));
-            match inbox.recv_timeout(pause.min(SAFETY_CHECK)) {
+            let expiry = self.store.next_expiry().unwrap_or(SAFETY_CHECK).max(TIDY_BACKOFF);
+            match inbox.recv_timeout(pause.min(expiry).min(SAFETY_CHECK)) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(command) => self.accept(command)?,
                 Err(RecvTimeoutError::Timeout) if next.is_none() => self.look_for_missed_work(),
@@ -366,11 +458,12 @@ impl Engine {
 
     fn accept(&mut self, command: Command) -> Result<(), StoreError> {
         match command {
-            Command::Commit { module, commit, reply } => {
-                // A replaced process may leave one behind; its sender is gone.
-                self.private.request(&module).expect("sessions exist for known modules");
-                self.pending.insert(module, Pending { commit, reply });
+            // Otherwise the module was removed, and nobody waits for the answer.
+            Command::Work { module, work } if self.seats.contains_key(&module) => {
+                self.private.request(&module).expect("known module");
+                self.pending.entry(module).or_default().push_back(work);
             }
+            Command::Work { .. } => {}
             Command::Notify(module) => self.offer(&module),
             Command::Call(f) => {
                 // It may show stored data to somebody.
@@ -399,7 +492,7 @@ impl Engine {
             self.private_first = false;
             let ticket =
                 self.private.grant(now).expect("nobody holds the thread").expect("eligible");
-            let result = self.commit(&ticket);
+            let result = self.work(&ticket.id);
             let end = self.finish(&ticket, true);
             return result.map(|kind| self.observe(ticket, end, kind)).map(|()| true);
         }
@@ -416,15 +509,17 @@ impl Engine {
 
     fn finish(&mut self, ticket: &Ticket<String>, private: bool) -> u64 {
         let end = self.now();
+        let more = private && self.pending.contains_key(&ticket.id);
         let arbiter = if private { &mut self.private } else { &mut self.exchange };
-        arbiter.finish(ticket, end, false).expect("the ticket is current");
+        arbiter.finish(ticket, end, more).expect("the ticket is current");
         let took = Duration::from_nanos(end - ticket.start);
         self.counters.slow += u64::from(took > SLOW_STEP);
         self.counters.longest_step_ms = self.counters.longest_step_ms.max(took.as_millis() as u64);
         end
     }
 
-    fn observe(&mut self, ticket: Ticket<String>, end: u64, kind: EventKind) {
+    fn observe(&mut self, ticket: Ticket<String>, end: u64, kind: Option<EventKind>) {
+        let Some(kind) = kind else { return };
         self.held_back.steps += 1;
         self.held_back.since.get_or_insert_with(Instant::now);
         if self.observer.is_some() {
@@ -433,18 +528,37 @@ impl Engine {
         }
     }
 
-    fn commit(&mut self, ticket: &Ticket<String>) -> Result<EventKind, StoreError> {
-        let module = &ticket.id;
-        let Some(Pending { commit, reply }) = self.pending.remove(module) else {
-            return Ok(EventKind::Exchange(Exchange::Idle));
-        };
-        let (answer, kind) = match self.store.commit(module, &commit) {
+    /// Carries out the oldest work of a module. Yields a result that has to be
+    /// held back until it is durable, if there is one.
+    fn work(&mut self, module: &String) -> Result<Option<EventKind>, StoreError> {
+        // A replaced process may have left a request without any work.
+        let Some(queue) = self.pending.get_mut(module) else { return Ok(None) };
+        let work = queue.pop_front().expect("queues are not empty");
+        if queue.is_empty() {
+            self.pending.remove(module);
+        }
+        match work {
+            Work::Commit { commit, reply } => self.commit(module, &commit, reply).map(Some),
+            Work::Attachment(f) => {
+                self.counters.attachment_steps += 1;
+                f(&mut self.store).map(|()| None)
+            }
+        }
+    }
+
+    fn commit(
+        &mut self,
+        module: &str,
+        commit: &Commit,
+        reply: oneshot::Sender<Answer>,
+    ) -> Result<EventKind, StoreError> {
+        let (answer, kind) = match self.store.commit(module, commit) {
             Ok(done) => {
                 self.failures = 0;
                 self.counters.commits += u64::from(!done.repeated);
                 self.counters.repeated += u64::from(done.repeated);
                 if !done.repeated {
-                    self.held_back.changed.insert(module.clone());
+                    self.held_back.changed.insert(module.to_string());
                     self.offer(module);
                 }
                 (Ok(done.clone()), EventKind::Commit(done))
@@ -456,8 +570,7 @@ impl Engine {
             }
             Err(e) if e.is_temporary() => {
                 self.counters.failed += 1;
-                let r = Rejection::new(ErrorCode::Busy, format!("storage is unavailable: {e}"));
-                (Err(r), EventKind::Rejected(ErrorCode::Busy))
+                (Err(unavailable(&e)), EventKind::Rejected(ErrorCode::Busy))
             }
             Err(e) => return Err(e),
         };
@@ -465,7 +578,11 @@ impl Engine {
         Ok(kind)
     }
 
-    fn move_one(&mut self, module: &str) -> Result<EventKind, StoreError> {
+    fn move_one(&mut self, module: &str) -> Result<Option<EventKind>, StoreError> {
+        self.exchange_one(module).map(Some)
+    }
+
+    fn exchange_one(&mut self, module: &str) -> Result<EventKind, StoreError> {
         let generation = self.store.snapshot(module)?.generation;
         let done = match self.store.exchange(module, generation) {
             Ok(done) => done,
@@ -520,7 +637,15 @@ impl Engine {
                 heads.insert(input.clone(), head);
             }
         }
-        self.seats[module].update(|v| {
+        let (action, held) = (self.store.action(module), self.store.held(module));
+        // A module may have been removed since its last step.
+        let Some(seat) = self.seats.get(module) else { return Ok(()) };
+        seat.update(|v| {
+            // The new process did not get it yet.
+            let same = v.action.as_ref().map(|a| &a.token) == action.as_ref().map(|a| &a.token);
+            v.action_given &= same && v.generation == s.generation;
+            v.action = action;
+            v.held = held;
             v.generation = s.generation;
             v.version = s.version;
             v.state = s.state;
@@ -529,6 +654,53 @@ impl Engine {
             v.heads = heads;
         });
         Ok(())
+    }
+
+    /// Does a little work that nobody waits for: gives up late actions and
+    /// deletes parts of attachments. Returns whether there was any.
+    fn tidy(&mut self) -> Result<bool, StoreError> {
+        if self.tidy_after.is_some_and(|t| t > Instant::now()) {
+            return Ok(false);
+        }
+        self.tidy_after = None;
+        let late = self.store.next_expiry() == Some(Duration::ZERO);
+        let result = if late { self.expire() } else { self.store.collect_garbage() };
+        match result {
+            Err(e) if e.is_temporary() => {
+                self.counters.failed += 1;
+                self.tidy_after = Some(Instant::now() + TIDY_BACKOFF);
+                Ok(false)
+            }
+            other => other,
+        }
+    }
+
+    fn expire(&mut self) -> Result<bool, StoreError> {
+        self.release()?;
+        let mut given = BTreeSet::new();
+        for (name, seat) in &self.seats {
+            // Decided while nobody can read the view. From here on the process
+            // either has the action or will not get it.
+            seat.view.send_if_modified(|v| {
+                if v.action_given {
+                    given.insert(name.clone());
+                } else {
+                    v.action = None;
+                }
+                false
+            });
+        }
+        let changed = self.store.expire_actions(&given);
+        // Those that have not expired are shown again.
+        let mut modules: Vec<String> = self.seats.keys().cloned().collect();
+        modules.retain(|m| self.store.action(m).is_some());
+        for module in &modules {
+            self.refresh(module)?;
+        }
+        for module in changed? {
+            self.refresh(&module)?;
+        }
+        Ok(true)
     }
 
     fn look_for_missed_work(&mut self) {
@@ -559,11 +731,66 @@ impl Engine {
         result: serde_json::Value,
     ) -> Result<dolly_store::Outcome, StoreError> {
         let outcome = self.store.control(operation, change, result)?;
+        match change {
+            dolly_store::Change::Reconnect { .. } => self.reseat()?,
+            dolly_store::Change::Request { module, .. } => self.refresh(module)?,
+            _ => {}
+        }
         let modules: Vec<String> = self.seats.keys().cloned().collect();
         for module in modules {
             self.offer(&module);
         }
         Ok(outcome)
+    }
+
+    /// Follows a change of the connections: modules appear and disappear, and
+    /// the others may see other messages.
+    fn reseat(&mut self) -> Result<(), StoreError> {
+        let names: BTreeSet<String> = self.store.modules().map(String::from).collect();
+        let gone: Vec<String> =
+            self.seats.keys().filter(|n| !names.contains(*n)).cloned().collect();
+        for name in gone {
+            self.private.remove(&name).expect("no ticket is out between two steps");
+            self.exchange.remove(&name).expect("no ticket is out between two steps");
+            self.pending.remove(&name);
+            self.seats.remove(&name);
+        }
+        for name in &names {
+            if !self.seats.contains_key(name) {
+                self.private.register(name.clone(), 1).expect("is new");
+                self.exchange.register(name.clone(), 1).expect("is new");
+                self.exchange.allow(name, !self.held).expect("just registered");
+                self.seats.insert(name.clone(), Seat::new(name, &self.store)?);
+            }
+            self.refresh(name)?;
+        }
+        *self.shared.write().expect("no panic while held") = self.seats.clone();
+        Ok(())
+    }
+
+    /// Prepares a change of the connections, see [`Store::drain`]. Returns what
+    /// is still in the way.
+    pub fn drain(&mut self, graph: &Graph) -> Result<Vec<String>, StoreError> {
+        let left = self.store.drain(graph)?;
+        self.show_writable()?;
+        Ok(left)
+    }
+
+    /// Gives up a change that was prepared.
+    pub fn unseal(&mut self) -> Result<(), StoreError> {
+        self.store.unseal();
+        self.show_writable()
+    }
+
+    fn show_writable(&mut self) -> Result<(), StoreError> {
+        let modules: Vec<String> = self.seats.keys().cloned().collect();
+        for module in modules {
+            let writable = self.store.snapshot(&module)?.writable;
+            if self.seats[&module].view.borrow().writable != writable {
+                self.refresh(&module)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stops all further exchanges. Commits are still accepted.

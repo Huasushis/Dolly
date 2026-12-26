@@ -25,6 +25,9 @@ pub struct Manifest {
     pub ports: Ports,
     #[serde(default)]
     pub fields: BTreeMap<String, Field>,
+    /// What an operator can ask the running module to do.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actions: BTreeMap<String, Action>,
     /// Services the module connects to by itself, by role.
     #[serde(default)]
     pub services: BTreeMap<String, ServiceNeed>,
@@ -72,6 +75,33 @@ pub enum Start {
     Resident,
     /// The process is started when a message waits and may end when done.
     OnDemand,
+}
+
+/// A request of an operator to the module, such as "clear the cache".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    /// One line for the person who asks.
+    pub summary: String,
+    /// What can be said in addition.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, Field>,
+}
+
+impl Action {
+    /// Checks what an operator gave and adds the defaults.
+    pub fn complete(&self, given: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>> {
+        let mut values: BTreeMap<String, Value> =
+            self.fields.iter().map(|(name, field)| (name.clone(), field.default())).collect();
+        for (name, value) in given {
+            let Some(field) = self.fields.get(name) else {
+                return fail(format!("the action has no field {name:?}"));
+            };
+            field.check(value).map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
+            values.insert(name.clone(), value.clone());
+        }
+        Ok(values)
+    }
 }
 
 /// A parameter that instance templates may set.
@@ -157,10 +187,16 @@ impl Manifest {
                 ensure(seen.insert(port), || format!("port {port} is listed twice in {side:?}"))?;
             }
         }
-        ensure(self.fields.len() <= 64, || "more than 64 fields".into())?;
-        for (name, field) in &self.fields {
-            check_name("field", name)?;
-            field.validate().map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
+        check_fields(&self.fields)?;
+        ensure(self.actions.len() <= 32, || "more than 32 actions".into())?;
+        for (name, action) in &self.actions {
+            check_name("action", name)?;
+            let length = action.summary.chars().count();
+            ensure((1..=200).contains(&length), || {
+                format!("action {name}: the summary needs 1 to 200 characters")
+            })?;
+            check_fields(&action.fields)
+                .map_err(|e| crate::ConfigError(format!("action {name}: {e}")))?;
         }
         let counts =
             [self.services.len(), self.folders.len(), self.secrets.len(), self.listeners.len()];
@@ -174,6 +210,15 @@ impl Manifest {
         self.folders.keys().chain(self.secrets.keys()).try_for_each(|r| check_name("role", r))?;
         Ok(())
     }
+}
+
+fn check_fields(fields: &BTreeMap<String, Field>) -> Result<()> {
+    ensure(fields.len() <= 64, || "more than 64 fields".into())?;
+    for (name, field) in fields {
+        check_name("field", name)?;
+        field.validate().map_err(|e| crate::ConfigError(format!("field {name}: {e}")))?;
+    }
+    Ok(())
 }
 
 /// The program must be a plain relative path inside the package.

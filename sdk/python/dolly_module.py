@@ -24,7 +24,9 @@ The full guide is docs/module-guide.md in the Dolly repository.
 
 from __future__ import annotations
 
+import base64
 import copy
+import io
 import json
 import os
 import socket
@@ -34,15 +36,22 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Callable, NamedTuple
+from typing import Any, BinaryIO, Callable, Iterable, NamedTuple
 
-__all__ = ["Connection", "Disconnected", "Message", "Module", "Refused", "Step"]
+__all__ = [
+    "BYTES", "Action", "Attachment", "Connection", "Disconnected", "Message", "Module", "Refused",
+    "Step",
+]
 __version__ = "1.0.0"
+
+#: Format of the entries of a message that are attachments.
+BYTES = "bytes/1"
 
 _MAX_FRAME = 1 << 20
 _MAX_INTEGER = (1 << 53) - 1
 _MAX_WAIT_MS = 60_000
 _MAX_IN_FLIGHT = 8
+_CHUNK = 65_536
 
 
 class Refused(Exception):
@@ -57,14 +66,53 @@ class Disconnected(Exception):
     """The connection to the host ended."""
 
 
+class Attachment(str):
+    """Contents that are too large for a message, such as an image.
+
+    This text is only the *handle*, a name for the contents. It can be sent in
+    a message or kept in the state. The contents can be read while the message
+    that brought the attachment is waiting, and as long as the module holds it,
+    see `Step.hold`.
+    """
+
+    _connection: Connection
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Attachment:
+        return self
+
+    def read(self, offset: int = 0, length: int | None = None) -> bytes:
+        """Returns the contents, or a part of them."""
+        parts = []
+        while length is None or length > 0:
+            wanted = _CHUNK if length is None else min(length, _CHUNK)
+            part = {"attachment": str(self), "offset": offset, "length": wanted}
+            answer = self._connection.request("read", part)
+            data = base64.b64decode(answer["data"])
+            parts.append(data)
+            offset += len(data)
+            if length is not None:
+                length -= len(data)
+            if not data or offset >= answer["size"]:
+                break
+        return b"".join(parts)
+
+
+class Action(NamedTuple):
+    """What an operator asked the module to do."""
+
+    name: str
+    values: dict[str, Any]
+
+
 class Message(NamedTuple):
     """The first waiting message of an input."""
 
     port: str
     #: Identifies the message. The same after a restart, so it can serve as a
-    #: key that keeps an external action from being carried out twice.
+    #: key that keeps an external effect from happening twice.
     ref: str
-    #: Entries in a format this input accepts.
+    #: Entries in a format this input accepts. Those in the format ``bytes/1``
+    #: are `Attachment`.
     data: dict[str, Any]
     #: Format of every entry in ``data``.
     type: dict[str, str]
@@ -152,6 +200,12 @@ class Connection:
         """Sends a request and waits for its answer."""
         return self.submit(op, parameters).result()
 
+    def attachment(self, handle: str) -> Attachment:
+        """The attachment with this handle, for example from the state."""
+        attachment = Attachment(handle)
+        attachment._connection = self
+        return attachment
+
     def _read(self) -> None:
         reason = "the host closed the connection"
         try:
@@ -190,13 +244,24 @@ class Connection:
 class Step:
     """What a handler sees and decides. Saved as a whole when it returns."""
 
-    def __init__(self, module: Module, state: Any, message: Message | None):
+    def __init__(
+        self,
+        module: Module,
+        state: Any,
+        message: Message | None = None,
+        action: Action | None = None,
+        held: Iterable[str] = (),
+    ):
         self._module = module
         #: The saved state of this module: any JSON value, ``None`` at first.
         #: Change it in place or assign a new value.
         self.state = state
         #: The message this step is about, if there is one.
         self.message = message
+        #: What an operator asked for, in handlers for actions.
+        self.action = action
+        self._held_before = set(held)
+        self._held = set(held)
         self._kept = False
         self._sent: tuple[str, dict[str, Any]] | None = None
 
@@ -211,13 +276,15 @@ class Step:
 
         ``type`` names the format of entries that are neither plain text nor
         plain JSON. ``alt`` describes entries for readers that do not know
-        their format. Nothing is sent if the output is not connected.
+        their format. An `Attachment` needs no ``type``. Nothing is sent if the
+        output is not connected.
         """
         if self._sent:
             raise RuntimeError("a step can send one message; keep the rest in the state")
         if port not in self._module.outputs:
             raise ValueError(f"{port!r} is not an output of this module")
         value: dict[str, Any] = {"data": data}
+        type = {k: BYTES for k, v in data.items() if isinstance(v, Attachment)} | (type or {})
         if type:
             value["type"] = type
         if alt:
@@ -230,6 +297,20 @@ class Step:
         after something else changed."""
         self._kept = True
 
+    @property
+    def held(self) -> list[Attachment]:
+        """The attachments this module holds."""
+        return [self._module.connection.attachment(handle) for handle in sorted(self._held)]
+
+    def hold(self, attachment: str) -> None:
+        """Keeps an attachment readable for this module from this step on, also
+        after a restart, until `release`."""
+        self._held.add(str(attachment))
+
+    def release(self, attachment: str) -> None:
+        """Ends `hold`. Contents that nobody needs any more are deleted."""
+        self._held.discard(str(attachment))
+
 
 Handler = Callable[[Step], None]
 
@@ -237,8 +318,14 @@ Handler = Callable[[Step], None]
 class _Source:
     """Something that can cause a step."""
 
-    def __init__(self, handler: Handler, port: str | None = None, sends: str | None = None):
-        self.handler, self.port, self.sends = handler, port, sends
+    def __init__(
+        self,
+        handler: Handler,
+        port: str | None = None,
+        sends: str | None = None,
+        action: str | None = None,
+    ):
+        self.handler, self.port, self.sends, self.action = handler, port, sends, action
         #: Control counter at which the handler had nothing to do.
         self.tried: int | None = None
 
@@ -320,12 +407,20 @@ class Module:
         anything it is called again after something changed."""
         return self._register(None, port)
 
-    def _register(self, port: str | None, sends: str | None) -> Callable[[Handler], Handler]:
+    def on_action(self, name: str, sends: str | None = None) -> Callable[[Handler], Handler]:
+        """Calls the handler when an operator asks for this action. Every action
+        in the package manifest needs one. What was asked is in `Step.action`,
+        and is done when the step is saved."""
+        return self._register(None, sends, name)
+
+    def _register(
+        self, port: str | None, sends: str | None, action: str | None = None
+    ) -> Callable[[Handler], Handler]:
         if sends is not None and sends not in self.outputs:
             raise ValueError(f"{sends!r} is not an output of this module")
 
         def add(handler: Handler) -> Handler:
-            self._sources.append(_Source(handler, port, sends))
+            self._sources.append(_Source(handler, port, sends, action))
             return handler
 
         return add
@@ -384,6 +479,41 @@ class Module:
 
         self._pool.submit(work).add_done_callback(finished)
 
+    def store_attachment(self, contents: bytes | BinaryIO) -> Attachment:
+        """Stores contents that are too large for a message, up to 1 GiB.
+
+        ``contents`` is bytes or an open binary file, which is read from its
+        current position. Send the result or `Step.hold` it: otherwise it is
+        deleted when this process ends. May be used from any thread.
+        """
+        if isinstance(contents, (bytes, bytearray, memoryview)):
+            contents = io.BytesIO(contents)
+        start = contents.tell()
+        size = contents.seek(0, os.SEEK_END) - start
+        contents.seek(start)
+        handle = self._patiently("begin", {"size": size})["attachment"]
+        for offset in range(0, size, _CHUNK):
+            data = contents.read(min(_CHUNK, size - offset))
+            data = base64.b64encode(data).decode()
+            self._patiently("put", {"attachment": handle, "offset": offset, "data": data})
+        return self.connection.attachment(handle)
+
+    def _patiently(self, op: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        """Waits while there is no room, unless the module is told to stop."""
+        pause = 0.01
+        while True:
+            try:
+                return self.connection.request(op, parameters)
+            except Refused as e:
+                if not e.retry or self._stopping:
+                    raise
+            time.sleep(pause)
+            pause = min(pause * 2, 1.0)
+
+    def attachment(self, handle: str) -> Attachment:
+        """The attachment with this handle, for example from the state."""
+        return self.connection.attachment(handle)
+
     def connected(self, port: str) -> bool:
         """Whether an input or output is connected to anything in this instance."""
         ends = self.config["connected"]
@@ -400,8 +530,12 @@ class Module:
     def run(self) -> None:
         """Runs until the host stops the module. Call this last."""
         self.connection.on_event = self._notice
+        able = {s.action for s in self._sources}
+        if missing := [a for a in self.config.get("actions", []) if a not in able]:
+            raise SystemExit(f"no handler for the actions {missing}, see Module.on_action")
         ports = {"in": self.inputs, "out": self.outputs}
-        hello = {"major": 1, "minor": 0, "features": ["events/1"], **ports}
+        features = ["events/1", "actions/1", BYTES]
+        hello = {"major": 1, "minor": 0, "features": features, **ports}
         answer = self.connection.request("hello", hello)
         self._fixed = {"gen": answer["gen"], "rev": answer["rev"]}
         for handler in self._starting:
@@ -445,18 +579,28 @@ class Module:
 
     def _try_source(self, source: _Source, now: dict[str, Any]) -> bool:
         clock = now["clock"]
+        produces = source.port is None and source.action is None
         blocked = source.sends and source.sends not in now["writable"] and (
-            source.port is None or self.connected(source.sends)
+            produces or self.connected(source.sends)
         )
         if blocked or source.tried == clock:
             return False
-        message = None
+        if source.action is not None:
+            asked = now.get("action")
+            if not asked or asked["name"] != source.action:
+                return False
+            action = Action(asked["name"], asked["values"])
+            return self._step(now, source.handler, None, asked["token"], source, action)
         if source.port is not None:
             if source.port not in now["ready"]:
                 return False
             head = self.connection.request("peek", {"in": source.port})
+            data = {
+                key: self.attachment(value) if head["type"][key] == BYTES else value
+                for key, value in head["data"].items()
+            }
             message = Message(
-                source.port, head["ref"], head["data"], head["type"], head["alt"], head["missing"]
+                source.port, head["ref"], data, head["type"], head["alt"], head["missing"]
             )
             return self._step(now, source.handler, message, head["token"], source)
         return self._step(now, source.handler, None, None, source)
@@ -478,9 +622,10 @@ class Module:
         message: Message | None = None,
         token: str | None = None,
         source: _Source | None = None,
+        action: Action | None = None,
     ) -> bool:
         before = _encode(now["state"])
-        step = Step(self, now["state"], message)
+        step = Step(self, now["state"], message, action, now.get("held", ()))
         handler(step)
         _check(step.state, "state")
         command: dict[str, Any] = {**self._fixed, "n": now["v"] + 1, "state": step.state}
@@ -488,7 +633,10 @@ class Module:
             command["take"] = token
         if step._sent and self.connected(step._sent[0]):
             command["send"] = {"out": step._sent[0], "value": step._sent[1]}
-        saves = "take" in command or "send" in command or _encode(step.state) != before
+        if step._held != step._held_before:
+            command["hold"] = sorted(step._held)
+        moves = any(part in command for part in ("take", "send", "hold"))
+        saves = moves or _encode(step.state) != before
         if source and "take" not in command and "send" not in command:
             # Do not call again until something other than this step changed.
             source.tried = now["clock"] + int(saves)

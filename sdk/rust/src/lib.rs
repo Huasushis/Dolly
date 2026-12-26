@@ -31,12 +31,14 @@
 
 mod connection;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 pub use connection::{Connection, Pending};
 pub use serde_json::{Value, json};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +97,8 @@ pub struct Config {
     /// Paths of the folders this module was given, by role.
     #[serde(default)]
     pub folders: BTreeMap<String, std::path::PathBuf>,
+    #[serde(default)]
+    actions: Vec<String>,
     /// Descriptors, taken by `Module::new`.
     #[serde(default)]
     secrets: BTreeMap<String, i32>,
@@ -132,7 +136,7 @@ pub struct Message {
     #[serde(skip)]
     pub port: String,
     /// Identifies the message. The same after a restart, so it can serve as a
-    /// key that keeps an external action from being carried out twice.
+    /// key that keeps an external effect from happening twice.
     #[serde(rename = "ref")]
     pub reference: String,
     /// Entries in a format this input accepts.
@@ -144,6 +148,64 @@ pub struct Message {
     pub alt: BTreeMap<String, String>,
     /// Entries that exist but have a format this input does not accept.
     pub missing: Vec<String>,
+}
+
+/// Format of the entries of a message that are attachments.
+pub const BYTES: &str = "bytes/1";
+const CHUNK: usize = 65_536;
+
+/// Contents that are too large for a message, such as an image.
+///
+/// The value itself is only the *handle*, a name for the contents, and turns
+/// into it in `json!`. It can be sent in a message or kept in the state. The
+/// contents can be read while the message that brought the attachment is
+/// waiting, and as long as the module holds it, see [`Step::hold`].
+#[derive(Clone)]
+pub struct Attachment {
+    handle: String,
+    connection: Connection,
+}
+
+impl Attachment {
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// All contents.
+    pub fn read(&self) -> Result<Vec<u8>> {
+        let mut all = Vec::new();
+        loop {
+            let (part, size) = self.read_part(all.len() as u64, CHUNK)?;
+            let done = part.is_empty() || (all.len() + part.len()) as u64 >= size;
+            all.extend(part);
+            if done {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Up to `length` bytes, at most 64 KiB, and the size of the whole.
+    pub fn read_part(&self, offset: u64, length: usize) -> Result<(Vec<u8>, u64)> {
+        let length = length.clamp(1, CHUNK);
+        let part = json!({"attachment": self.handle, "offset": offset, "length": length});
+        let answer = self.connection.request("read", part)?;
+        let data = STANDARD.decode(answer["data"].as_str().ok_or("the host sent no data")?)?;
+        Ok((data, answer["size"].as_u64().ok_or("the host sent no size")?))
+    }
+}
+
+impl serde::Serialize for Attachment {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.handle)
+    }
+}
+
+/// What an operator asked the module to do.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Action {
+    pub name: String,
+    pub values: BTreeMap<String, Value>,
+    token: Value,
 }
 
 type Handler = Box<dyn FnMut(&mut Step) -> Result<()>>;
@@ -212,6 +274,39 @@ impl Remote {
         });
     }
 
+    /// Stores contents that are too large for a message, up to 1 GiB. Send the
+    /// result or [`Step::hold`] it: otherwise it is deleted when this process
+    /// ends.
+    pub fn store_attachment(&self, contents: &[u8]) -> Result<Attachment> {
+        let begun = self.patiently("begin", &json!({"size": contents.len()}))?;
+        let handle = begun["attachment"].as_str().ok_or("the host sent no handle")?;
+        for (i, chunk) in contents.chunks(CHUNK).enumerate() {
+            let data = STANDARD.encode(chunk);
+            let put = json!({"attachment": handle, "offset": i * CHUNK, "data": data});
+            self.patiently("put", &put)?;
+        }
+        Ok(self.attachment(handle))
+    }
+
+    /// Waits while there is no room, unless the module is told to stop.
+    fn patiently(&self, op: &str, parameters: &Value) -> Result<Value> {
+        let mut pause = Duration::from_millis(10);
+        loop {
+            match self.connection.request(op, parameters.clone()) {
+                Err(Error::Refused { retry: true, .. }) if !self.connection.is_stopping() => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// The attachment with this handle, for example from the state.
+    pub fn attachment(&self, handle: &str) -> Attachment {
+        Attachment { handle: handle.to_string(), connection: self.connection.clone() }
+    }
+
     /// Ends `Module::run` after the current step.
     pub fn stop(&self) {
         self.connection.stop();
@@ -223,6 +318,8 @@ pub struct Step {
     /// The saved state of this module: any JSON value, `null` at first.
     pub state: Value,
     message: Option<Message>,
+    action: Option<Action>,
+    held: BTreeSet<String>,
     outputs: Arc<Vec<String>>,
     remote: Remote,
     kept: bool,
@@ -236,6 +333,40 @@ impl Step {
     /// In handlers that are not called for a message.
     pub fn message(&self) -> &Message {
         self.message.as_ref().expect("this step has no message")
+    }
+
+    /// An entry of the message that is an attachment.
+    pub fn attachment(&self, key: &str) -> Result<Attachment> {
+        let message = self.message();
+        match message.data.get(key).and_then(Value::as_str) {
+            Some(handle) if message.formats[key] == BYTES => Ok(self.remote.attachment(handle)),
+            _ => Err(format!("the message has no attachment {key:?}").into()),
+        }
+    }
+
+    /// What an operator asked for.
+    ///
+    /// # Panics
+    /// In handlers that are not called for an action.
+    pub fn action(&self) -> &Action {
+        self.action.as_ref().expect("this step has no action")
+    }
+
+    /// The handles of the attachments this module holds.
+    pub fn held(&self) -> impl Iterator<Item = &str> {
+        self.held.iter().map(String::as_str)
+    }
+
+    /// Keeps an attachment readable for this module from this step on, also
+    /// after a restart, until [`release`](Self::release).
+    pub fn hold(&mut self, attachment: &Attachment) {
+        self.held.insert(attachment.handle.clone());
+    }
+
+    /// Ends [`hold`](Self::hold). Contents that nobody needs any more are
+    /// deleted.
+    pub fn release(&mut self, handle: &str) {
+        self.held.remove(handle);
     }
 
     /// Reads the state as a type of your own. `null` becomes its default.
@@ -259,7 +390,7 @@ impl Step {
 
     /// Like [`send`](Self::send), with the optional parts of a message:
     /// `type` names the format of entries that are neither plain text nor
-    /// plain JSON, `alt` describes entries for readers that do not know their
+    /// plain JSON, such as [`BYTES`] for an [`Attachment`]. `alt` describes entries for readers that do not know their
     /// format.
     pub fn send_message(&mut self, port: &str, message: Value) -> Result<()> {
         if self.sent.is_some() {
@@ -287,6 +418,7 @@ impl Step {
 /// A handler that is called because of a message or because an output has room.
 struct Source {
     port: Option<String>,
+    action: Option<String>,
     sends: Option<String>,
     handler: Handler,
     /// Control counter at which the handler had nothing to do.
@@ -300,6 +432,10 @@ struct Now {
     clock: u64,
     ready: Vec<String>,
     writable: Vec<String>,
+    #[serde(default)]
+    action: Option<Action>,
+    #[serde(default)]
+    held: BTreeSet<String>,
 }
 
 /// Replaces a descriptor the host passed on by one that programs started later
@@ -436,7 +572,7 @@ impl Module {
         handler: impl FnMut(&mut Step) -> Result<()> + 'static,
     ) {
         assert!(self.inputs.contains_key(port), "{port:?} is not an input of this module");
-        self.register(Some(port), sends, Box::new(handler));
+        self.register(Some(port), sends, None, Box::new(handler));
     }
 
     /// Calls the handler while an output has room. If it does not send
@@ -449,18 +585,40 @@ impl Module {
         port: &str,
         handler: impl FnMut(&mut Step) -> Result<()> + 'static,
     ) {
-        self.register(None, Some(port), Box::new(handler));
+        self.register(None, Some(port), None, Box::new(handler));
     }
 
-    fn register(&mut self, port: Option<&str>, sends: Option<&str>, handler: Handler) {
+    /// Calls the handler when an operator asks for this action. Every action
+    /// in the package manifest needs one. What was asked is in
+    /// [`Step::action`], and is done when the step is saved. `sends` as for
+    /// [`on_message`](Self::on_message).
+    ///
+    /// # Panics
+    /// If the output was not listed in [`new`](Self::new).
+    pub fn on_action(
+        &mut self,
+        name: &str,
+        sends: Option<&str>,
+        handler: impl FnMut(&mut Step) -> Result<()> + 'static,
+    ) {
+        self.register(None, sends, Some(name), Box::new(handler));
+    }
+
+    fn register(
+        &mut self,
+        port: Option<&str>,
+        sends: Option<&str>,
+        action: Option<&str>,
+        handler: Handler,
+    ) {
         if let Some(output) = sends {
             assert!(
                 self.outputs.contains_key(output),
                 "{output:?} is not an output of this module"
             );
         }
-        let (port, sends) = (port.map(String::from), sends.map(String::from));
-        self.sources.push(Source { port, sends, handler, tried: None });
+        let [port, sends, action] = [port, sends, action].map(|name| name.map(String::from));
+        self.sources.push(Source { port, action, sends, handler, tried: None });
     }
 
     /// Calls the handler once per process, before any other.
@@ -495,7 +653,12 @@ impl Module {
 
     /// Runs until the host stops the module.
     pub fn run(mut self) -> Result<()> {
-        let hello = json!({"major": 1, "minor": 0, "features": ["events/1"],
+        let able = |name: &String| self.sources.iter().any(|s| s.action.as_ref() == Some(name));
+        if let Some(name) = self.config.actions.iter().find(|name| !able(name)) {
+            return Err(format!("no handler for the action {name:?}, see Module::on_action").into());
+        }
+        let features = ["events/1", "actions/1", BYTES];
+        let hello = json!({"major": 1, "minor": 0, "features": features,
                            "in": self.inputs, "out": self.outputs});
         let answer = self.request("hello", hello)?;
         self.generation = answer["gen"].as_u64().ok_or("the host sent no generation")?;
@@ -570,19 +733,23 @@ impl Module {
         }
         if let Some(output) = &source.sends
             && !current.writable.contains(output)
-            && (source.port.is_none() || self.is_connected(output))
+            && ((source.port.is_none() && source.action.is_none()) || self.is_connected(output))
         {
             return Ok(false);
         }
         let head = match &source.port {
-            None => None,
+            None => match (&source.action, &current.action) {
+                (None, _) => None,
+                (Some(name), Some(asked)) if asked.name == *name => Some(Cause::Action),
+                (Some(_), _) => return Ok(false),
+            },
             Some(port) if !current.ready.contains(port) => return Ok(false),
             Some(port) => {
                 let mut head = self.request("peek", json!({"in": port}))?;
                 let token = head["token"].take();
                 let mut message: Message = serde_json::from_value(head)?;
                 message.port.clone_from(port);
-                Some((message, token))
+                Some(Cause::Message(message, token))
             }
         };
         let now = now.take().expect("one step per round");
@@ -627,12 +794,21 @@ impl Module {
         &mut self,
         now: Now,
         handler: &mut dyn FnMut(&mut Step) -> Result<()>,
-        head: Option<(Message, Value)>,
+        cause: Option<Cause>,
     ) -> Result<Effect> {
-        let (message, token) = head.unzip();
+        let (message, action, token) = match cause {
+            None => (None, None, None),
+            Some(Cause::Message(message, token)) => (Some(message), None, Some(token)),
+            Some(Cause::Action) => {
+                let token = now.action.as_ref().map(|a| a.token.clone());
+                (None, now.action, token)
+            }
+        };
         let mut step = Step {
             state: now.state.clone(),
             message,
+            action,
+            held: now.held.clone(),
             outputs: self.output_names.clone(),
             remote: self.remote.clone(),
             kept: false,
@@ -651,10 +827,15 @@ impl Module {
             command["send"] = json!({"out": out, "value": value});
             moved = true;
         }
-        if changed || moved {
+        let holds = step.held != now.held;
+        if holds {
+            command["hold"] = json!(step.held);
+        }
+        let saved = changed || moved || holds;
+        if saved {
             self.save(&command)?;
         }
-        Ok(Effect { moved, saved: changed || moved })
+        Ok(Effect { moved, saved })
     }
 
     /// Repeats the identical command until it is stored. Gives up when the
@@ -733,6 +914,14 @@ impl Module {
             changes = self.remote.connection.changes();
         }
     }
+}
+
+/// What a step is about.
+enum Cause {
+    /// With the token that consumes it.
+    Message(Message, Value),
+    /// The first action in the answer to `get`.
+    Action,
 }
 
 struct Effect {

@@ -8,10 +8,11 @@ import dolly_module
 
 JSON = ["text", "json"]
 module = dolly_module.Module(
-    inputs={"echo": JSON, "hold": JSON, "release": JSON, "slow": JSON, "later": JSON, "kinds": JSON},
+    inputs={"echo": JSON, "hold": JSON, "release": JSON, "slow": JSON, "later": JSON, "kinds": JSON,
+            "store": [*JSON, dolly_module.BYTES]},
     outputs={
         "echoed": JSON, "held": JSON, "done": JSON, "rung": JSON,
-        "seen": [*JSON, "image/png"], "extra": JSON,
+        "seen": [*JSON, "image/png"], "extra": JSON, "stored": [*JSON, dolly_module.BYTES],
     },
 )
 
@@ -19,7 +20,7 @@ module = dolly_module.Module(
 @module.on_start
 def start(step):
     fresh = {"starts": 0, "stops": 0, "echoes": 0, "extras": 0, "ticks": 0,
-             "released": 0, "accepted": 0, "jobs": {}, "finished": []}
+             "released": 0, "accepted": 0, "jobs": {}, "finished": [], "album": {}, "shown": 0}
     step.state = step.state or fresh
     step.state["starts"] += 1
     for ref, ms in step.state["jobs"].items():
@@ -103,6 +104,25 @@ def extra(step):
     if step.state["extras"] < module.values["extras"]:
         step.state["extras"] += 1
         step.send("extra", {"number": step.state["extras"]})
+
+
+@module.on_message("store", sends="stored")
+def store(step):
+    name, photo = step.message.data["name"], step.message.data["photo"]
+    step.state["album"][name] = photo
+    step.hold(photo)
+    contents = photo.read()
+    loud = module.store_attachment(contents.upper())
+    step.send("stored", {"name": name, "size": len(contents), "photo": loud})
+
+
+@module.on_action("show", sends="stored")
+def show(step):
+    name = step.action.values["name"]
+    photo = module.attachment(step.state["album"].pop(name))
+    step.release(photo)
+    step.state["shown"] += 1
+    step.send("stored", {"name": name, "size": len(photo.read()), "photo": photo})
 
 
 if "shared" in module.folders:

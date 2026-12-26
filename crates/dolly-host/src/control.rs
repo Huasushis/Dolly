@@ -10,6 +10,7 @@ use crate::client::{read_frame, same_user, write_frame};
 use dolly_wire::frame::Decoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
@@ -60,9 +61,46 @@ pub struct Refill {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub base: u64,
+    pub template: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Configure {
     pub base: u64,
     pub template: Value,
+    /// The caller has seen that the connections change.
+    #[serde(default)]
+    pub connections: bool,
+    /// Seconds in which messages on connections that go away have to be
+    /// consumed.
+    #[serde(default)]
+    pub within: Option<u64>,
+    /// Lose such messages instead of waiting.
+    #[serde(default)]
+    pub discard: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub module: String,
+    pub action: String,
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+    /// Give up if the module did not get the request in this many seconds.
+    #[serde(default)]
+    pub within: Option<u64>,
+}
+
+/// Selects one entry by its number, or the latest ones.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Numbered {
+    #[serde(default)]
+    pub number: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

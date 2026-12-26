@@ -67,7 +67,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
                 println!("created {} as {}", target.display(), text(&created["iid"]));
             });
         }
-        Command::Apply { root, template, base, connections, dry_run } => {
+        Command::Apply { root, template, base, connections, discard, dry_run } => {
             let template: Template = dolly_config::read(&template)?;
             let opened = instance::Instance::open(&root)?;
             let library = c.library()?;
@@ -75,8 +75,8 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
                 let proposal = instance::propose(&opened.store()?, &template, &library)?;
                 println!("{:#}", serde_json::to_value(&proposal).expect("serializes"));
             } else {
-                let result =
-                    instance::apply(&opened, &template, &library, base, connections, None)?;
+                let consent = instance::Consent { base, connections, discard };
+                let result = instance::apply(&opened, &template, &library, consent, None)?;
                 c.show(&result, || println!("configuration is now at version {}", result["cfg"]));
             }
         }
@@ -338,6 +338,7 @@ fn run(c: &Context, arguments: RunArguments) -> Result<ExitCode> {
     }
     let options = Options {
         deployment: deployment(arguments.deploy.as_deref())?,
+        deployment_file: arguments.deploy,
         until_idle: arguments.until_idle,
         deadline: arguments.deadline.map(|s| Duration::from_secs_f64(s.clamp(0.0, 1e9))),
         echo_logs: !arguments.quiet,

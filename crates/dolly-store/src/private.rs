@@ -1,23 +1,31 @@
 //! Commits to a module's own data.
 
-use crate::{Flush, Result, Store, StoreError, hex};
+use crate::action::wall_clock;
+use crate::attachment::Needs;
+use crate::{Flush, Output, Result, Store, StoreError, hex};
 use dolly_graph::split_address;
 use dolly_wire::{ErrorCode, MAX_STATE, MAX_VALUE, Message, Rejection};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// One atomic change by a module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Commit {
     pub generation: u64,
     /// Version this commit creates.
     pub version: u64,
     pub state: Value,
-    /// Token of a waiting message to consume.
+    /// Token of a waiting message or action to consume.
     pub take: Option<String>,
     /// Local output name and message to queue.
     pub send: Option<(String, Message)>,
+    /// All attachments the module wants to be able to read later. Unchanged if
+    /// absent.
+    pub hold: Option<Vec<String>>,
+    /// Inputs at which this process accepts attachments.
+    pub accepts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +34,8 @@ pub struct Committed {
     pub staged: Option<String>,
     /// Hub, input port and position of the consumed message.
     pub consumed: Option<(String, String, u64)>,
+    /// Number of the action that was carried out.
+    pub action: Option<u64>,
     /// The same commit had succeeded before; nothing changed now.
     pub repeated: bool,
 }
@@ -54,7 +64,11 @@ impl Store {
         // The token stands for a fixed position and does not depend on the
         // process, so the digest recognises a repetition after a restart.
         let sent = c.send.as_ref().map(|(port, _)| json!([port, body]));
-        let command = json!([state, c.take, sent]).to_string();
+        let mut command = json!([state, c.take, sent]);
+        if let Some(hold) = &c.hold {
+            command.as_array_mut().expect("made above").push(json!(hold));
+        }
+        let command = command.to_string();
         let command = hex(&Sha256::digest(command.as_bytes()));
         let staged = |s: &Store| c.send.as_ref().map(|_| s.reference(module, c.version));
 
@@ -63,18 +77,26 @@ impl Store {
                 let text = format!("version {} was created by a different command", c.version);
                 return reject(ErrorCode::Conflict, text);
             }
-            return Ok(Committed { staged: staged(self), consumed: None, repeated: true });
+            return Ok(Committed {
+                staged: staged(self),
+                consumed: None,
+                action: None,
+                repeated: true,
+            });
         }
         if c.version != current.version + 1 {
             let text = format!("the next version is {}", current.version + 1);
             return reject(ErrorCode::Version, text);
         }
 
-        let taken = c.take.as_ref().map(|t| self.find_token(module, t)).transpose()?;
+        let action = c.take.as_ref().and_then(|t| self.is_action_token(module, t));
+        let message = c.take.as_ref().filter(|_| action.is_none());
+        let taken = message.map(|t| self.find_token(module, t)).transpose()?;
         let port = c.send.as_ref().map(|(local, _)| format!("{module}.{local}"));
         if let (Some(port), Some(body)) = (&port, &body) {
             self.check_send(port, body.len() as u64)?;
         }
+        let mut needs = self.needs(module, c)?;
 
         // Messages that no subscription needs any more after this commit.
         let mut finished = Vec::new();
@@ -100,8 +122,9 @@ impl Store {
             .filter(|(hub, port)| several(port) && self.mirror.last_source.get(port) != Some(hub));
 
         let turn = turn.cloned();
+        needs.finished.clone_from(&finished);
         let flush = if self.deferred { Flush::Later } else { Flush::Now };
-        self.transact(flush, |w, _| {
+        self.transact(flush, |w, mirror| {
             if let Some((hub, input)) = &taken {
                 w.one(
                     "UPDATE subscription SET consumed = consumed + 1 WHERE hub = ?1 AND port = ?2",
@@ -136,6 +159,14 @@ impl Store {
                     (port, c.version as i64),
                 )?;
             }
+            if let Some(number) = action {
+                w.one(
+                    "UPDATE action SET state = 'done', finished = ?2, version = ?3
+                     WHERE number = ?1 AND state = 'waiting'",
+                    (number as i64, wall_clock() as i64, c.version as i64),
+                )?;
+            }
+            needs.write(w, mirror)?;
             w.one(
                 "UPDATE module SET version = ?2, state = ?3, command = ?4 WHERE name = ?1",
                 (module, c.version as i64, &state, &command),
@@ -174,11 +205,45 @@ impl Store {
             output.queue.push_back((c.version, body.len() as u64));
             output.bytes += body.len() as u64;
         }
+        if action.is_some() {
+            mirror.actions.get_mut(module).expect("found above").pop_front();
+            mirror.forget_empty_actions(module);
+        }
+        needs.carry_out(mirror);
         let current = mirror.modules.get_mut(module).expect("found above");
         current.version = c.version;
         current.state = Arc::from(state);
         current.command = command;
-        Ok(Committed { staged: staged(self), consumed, repeated: false })
+        Ok(Committed { staged: staged(self), consumed, action, repeated: false })
+    }
+
+    /// What this commit changes about the attachments that are needed.
+    fn needs(&self, module: &str, c: &Commit) -> Result<Needs> {
+        let mut needs = Needs::default();
+        let holder = |id: u64| self.mirror.attachments[&id].holders.get(module).copied();
+        let mut wanted = BTreeSet::new();
+        if let Some(hold) = &c.hold {
+            for handle in hold {
+                wanted.insert(self.complete_and_readable(module, &c.accepts, handle)?);
+            }
+            for id in wanted.iter().filter(|id| holder(**id) != Some(true)) {
+                needs.hold.push((module.to_string(), *id, Some(true)));
+            }
+            for id in self.mirror.attachments.keys() {
+                if holder(*id) == Some(true) && !wanted.contains(id) {
+                    needs.hold.push((module.to_string(), *id, None));
+                }
+            }
+        }
+        if let Some((_, message)) = &c.send {
+            let ids = self.mentions(module, &c.accepts, message)?;
+            // What was stored to be sent is not needed by its sender any more.
+            for id in ids.iter().filter(|id| holder(**id) == Some(false) && !wanted.contains(id)) {
+                needs.hold.push((module.to_string(), *id, None));
+            }
+            needs.mention = Some(((Arc::from(module), c.version), ids));
+        }
+        Ok(needs)
     }
 
     /// Finds the subscription whose first waiting message has this token.
@@ -202,6 +267,10 @@ impl Store {
         let Some(output) = self.mirror.outputs.get(port) else {
             return reject(ErrorCode::NoRoute, format!("output {local:?} is not connected"));
         };
+        if self.sealed.contains(port) {
+            let text = format!("the connections of {local:?} are being changed");
+            return reject(ErrorCode::WouldBlock, text);
+        }
         let items = output.queue.len() as u64;
         let fits = items == 0
             || (items < self.limits.queue_items && output.bytes + bytes <= self.limits.queue_bytes);
@@ -216,7 +285,8 @@ impl Store {
 
     /// Whether a message of the largest permitted size fits.
     pub(crate) fn accepts_any(&self, port: &str) -> bool {
-        self.mirror.outputs.get(port).is_some_and(|o| {
+        let open = |_: &&Output| !self.sealed.contains(port);
+        self.mirror.outputs.get(port).filter(open).is_some_and(|o| {
             let items = o.queue.len() as u64;
             items == 0
                 || (items < self.limits.queue_items

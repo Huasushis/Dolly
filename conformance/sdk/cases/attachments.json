@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "summary": "Attachments are read, stored, sent and held across a restart; actions are carried out once",
+  "steps": [
+    {"send": {"in": "store", "data": {"name": "a"}, "attachments": {"photo": "hello"}}},
+    {"expect": {"out": "stored", "data": {"name": "a", "size": 5}, "attachments": {"photo": "HELLO"}}},
+    {"send": {"in": "store", "data": {"name": "b"}, "attachments": {"photo": {"text": "0123456789abcdef", "times": 10000}}}},
+    {"expect": {"out": "stored", "data": {"name": "b", "size": 160000}, "attachments": {"photo": {"text": "0123456789ABCDEF", "times": 10000}}}},
+    {"send": {"in": "store", "data": {"name": "c"}, "attachments": {"photo": ""}}},
+    {"expect": {"out": "stored", "data": {"name": "c", "size": 0}, "attachments": {"photo": ""}}},
+    {"restart": {"kill": true}},
+    {"action": {"name": "show"}},
+    {"expect": {"out": "stored", "data": {"name": "a", "size": 5}, "attachments": {"photo": "hello"}}},
+    {"action": {"name": "show", "values": {"name": "b"}}},
+    {"expect": {"out": "stored", "data": {"name": "b", "size": 160000}, "attachments": {"photo": {"text": "0123456789abcdef", "times": 10000}}}},
+    {"expectState": {"at": "/album/a", "is": null}},
+    {"expectNothing": {"out": "stored"}},
+    {"expectState": {"at": "/shown", "is": 2}}
+  ]
+}

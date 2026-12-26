@@ -11,6 +11,7 @@ python3 conformance/check_all.py
 - [Module authors](#module-authors)
 - [Network services](#network-services)
 - [Confinement](#confinement)
+- [Changes while modules work](#changes-while-modules-work)
 - [Many instances](#many-instances)
 - [Speed](#speed)
 - [What was not checked](#what-was-not-checked)
@@ -95,6 +96,26 @@ succeed.
 | Requests that would undermine the confinement: links, Dolly's own directories, a folder another module could replace, a secret others can read | Refused before the start |
 | Bubblewrap is not installed | Nothing runs |
 
+## Changes while modules work
+
+`dolly-store/tests` and `dolly-host/tests/worker.rs` change running instances:
+
+- A receiver is replaced by two others while messages flow. Every module checks the
+  numbers it receives itself. None is absent or repeated, and modules that are not
+  concerned keep their process.
+- A receiver that consumes nothing holds up the change until its time is over.
+  Afterwards everything is as before. With `--discard` the change happens, and the
+  number of lost messages is reported.
+- The instance is stopped during a change: the change is given up.
+- Attachments: a module can read only what it holds or what has just been brought to
+  it. The contents are deleted with the last reference, also if the process or the
+  host ended before.
+- Actions: carried out once, in order, by modules that are asleep as well, or
+  expired if no process got them in time.
+
+The test that interrupts every transaction at every write includes these, 15 kinds in
+all.
+
 ## Many instances
 
 All of this is checked with workers as services of systemd, and as plain processes.
@@ -106,6 +127,7 @@ All of this is checked with workers as services of systemd, and as plain process
 - If the manager is killed in the middle of a start, there is exactly one worker
   afterwards.
 - A repeated command acts once. An outdated one is refused.
+- Connections change while the instance runs, also when a module has failed.
 - A worker that ends three times within a minute stays off.
 - If the lock of a directory is held by an unknown process, nothing is started.
 

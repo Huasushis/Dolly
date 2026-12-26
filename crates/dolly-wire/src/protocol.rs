@@ -4,6 +4,8 @@
 //! `{"id":7,"ok":{...}}` or `{"id":7,"error":{"code":"VERSION","retry":false}}`.
 //! Both carry `clock`, the control counter described under [`Wait`].
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use dolly_json::MAX_INTEGER;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,8 +19,23 @@ pub const MINOR: u64 = 0;
 /// being asked. A module that does not list it never receives one.
 pub const EVENTS: &str = "events/1";
 
+/// Optional feature: operators may ask the module for actions that its package
+/// declares. `get` then contains `action`.
+pub const ACTIONS: &str = "actions/1";
+
+/// Optional feature: attachments, contents that are too large for a message.
+/// Also the name of the format in which messages refer to them.
+pub const BYTES: &str = "bytes/1";
+
 /// Features this host can negotiate.
-pub const FEATURES: &[&str] = &[EVENTS];
+pub const FEATURES: &[&str] = &[EVENTS, ACTIONS, BYTES];
+
+/// Bytes in each chunk of an attachment except the last.
+pub const CHUNK: u64 = 65_536;
+/// Largest attachment, in bytes.
+pub const MAX_ATTACHMENT: u64 = 1 << 30;
+/// Attachments that one module may hold.
+pub const MAX_HELD: usize = 256;
 
 /// Requests one connection may have unanswered. At most one may be `apply`.
 pub const MAX_IN_FLIGHT: usize = 8;
@@ -50,7 +67,8 @@ macro_rules! error_codes {
 }
 
 error_codes! {
-    /// The private queue of the output is full.
+    /// The private queue of the output is full, its connections are being
+    /// changed, or there is no room for more attachments.
     WouldBlock = "WOULD_BLOCK", retry true;
     /// Too many unanswered requests, or the host cannot store data right now.
     Busy = "BUSY", retry true;
@@ -66,7 +84,8 @@ error_codes! {
     WrongRev = "WRONG_REV", retry false;
     /// The output exists but is not connected to anything.
     NoRoute = "NO_ROUTE", retry false;
-    /// The port does not belong to this module.
+    /// The port or attachment is not for this module, or it has stored too many
+    /// attachments without using them.
     Denied = "DENIED", retry false;
     /// A field is absent, unknown or has the wrong type or value.
     BadShape = "BAD_SHAPE", retry false;
@@ -183,6 +202,37 @@ pub struct Apply {
     pub take: Option<String>,
     #[serde(default, deserialize_with = "not_null")]
     pub send: Option<Send>,
+    /// All attachments the module wants to be able to read after this step.
+    /// Unchanged if absent.
+    #[serde(default, deserialize_with = "not_null")]
+    pub hold: Option<Vec<String>>,
+}
+
+/// Announces an attachment of `size` bytes. The answer contains its handle.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Begin {
+    pub size: u64,
+}
+
+/// Stores the next chunk. The attachment is complete with its last byte.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Put {
+    pub attachment: String,
+    pub offset: u64,
+    /// Base64 with padding.
+    #[serde(deserialize_with = "base64")]
+    pub data: Vec<u8>,
+}
+
+/// Reads up to `length` bytes of an attachment.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Read {
+    pub attachment: String,
+    pub offset: u64,
+    pub length: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -217,6 +267,16 @@ pub struct Wait {
     pub timeout_ms: u64,
 }
 
+fn base64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let text = String::deserialize(d)?;
+    STANDARD.decode(text).map_err(|e| serde::de::Error::custom(format!("data: {e}")))
+}
+
+/// Contents of an attachment, the way a request or an answer carries them.
+pub fn to_base64(data: &[u8]) -> String {
+    STANDARD.encode(data)
+}
+
 fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
@@ -235,6 +295,9 @@ pub enum Request {
     Notify,
     Wake(Wake),
     Wait(Wait),
+    Begin(Begin),
+    Put(Put),
+    Read(Read),
     Bye,
 }
 
@@ -255,6 +318,10 @@ impl Request {
                 if ![a.generation, a.rev, a.n].iter().all(|x| exact.contains(x)) {
                     return Err(Rejection::new(ErrorCode::BadShape, "gen, rev and n start at 1"));
                 }
+                if a.hold.as_ref().is_some_and(|h| h.len() > MAX_HELD) {
+                    let limit = format!("a module can hold {MAX_HELD} attachments");
+                    return Err(Rejection::new(ErrorCode::TooLarge, limit));
+                }
                 Request::Apply(a)
             }
             "status" => Request::Status(read(parameters)?),
@@ -274,6 +341,16 @@ impl Request {
                     return Err(Rejection::new(ErrorCode::BadShape, limit));
                 }
                 Request::Wait(w)
+            }
+            "begin" => Request::Begin(read(parameters)?),
+            "put" => Request::Put(read(parameters)?),
+            "read" => {
+                let r: Read = read(parameters)?;
+                if !(1..=CHUNK).contains(&r.length) {
+                    let limit = format!("length must be in 1..={CHUNK}");
+                    return Err(Rejection::new(ErrorCode::BadShape, limit));
+                }
+                Request::Read(r)
             }
             "bye" => empty(parameters, Request::Bye)?,
             other => {

@@ -16,8 +16,9 @@
 
 use crate::{HostError, Result, fail, new_id};
 use dolly_config::{Library, Plan, ResolvedModule, Template, check_label};
-use dolly_graph::Difference;
+use dolly_graph::{Difference, Graph, Hub};
 use dolly_store::{Change, Operation, Store};
+use dolly_wire::start::Connected;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -82,24 +83,21 @@ pub struct Proposal {
     pub releases: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// Changed connections, if any. They can only change while stopped.
+    /// Existing modules that need a new process if the instance is running.
+    pub replaced: Vec<String>,
+    /// Changed connections, if any.
     pub connections: Option<Difference>,
+    /// Outputs that accept nothing for a moment while the connections change.
+    pub closed: Vec<String>,
     /// Waiting messages that have to be consumed before the connections change.
     pub obstacles: Vec<String>,
     #[serde(skip)]
-    plan: Plan,
+    pub(crate) plan: Plan,
     #[serde(skip)]
     template: Template,
 }
 
 impl Proposal {
-    /// Whether the change can be made while the instance is running: only
-    /// parameters and labels differ.
-    pub fn is_live(&self) -> bool {
-        self.connections.is_none()
-            && [&self.added, &self.removed, &self.releases].iter().all(|l| l.is_empty())
-    }
-
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
             && self.added.is_empty()
@@ -401,10 +399,18 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
     let difference =
         dolly_graph::compare(old, &plan.graph).map_err(|e| HostError(e.to_string()))?;
     let connections = (!difference.is_empty()).then_some(difference);
-    let obstacles = if connections.is_some() { store.obstacles(&plan.graph)? } else { Vec::new() };
+    let (mut obstacles, mut closed) = (Vec::new(), Vec::new());
     if connections.is_none() {
         plan.graph = old.clone();
+    } else {
+        obstacles = store.obstacles(&plan.graph)?;
+        closed.extend(store.changed_outputs(&plan.graph)?);
     }
+    let replaced = |name: &&String| {
+        current.modules.get(*name).is_some_and(|module| {
+            *module != plan.modules[*name] || connected(old, name) != connected(&plan.graph, name)
+        })
+    };
     let names = |a: &BTreeMap<String, ResolvedModule>, b: &BTreeMap<String, ResolvedModule>| {
         a.keys().filter(|n| !b.contains_key(*n)).cloned().collect::<Vec<_>>()
     };
@@ -423,7 +429,9 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
         modules: plan.modules.keys().filter(changed).cloned().collect(),
         added: names(&plan.modules, &current.modules),
         removed: names(&current.modules, &plan.modules),
+        replaced: plan.modules.keys().filter(replaced).cloned().collect(),
         connections,
+        closed,
         obstacles,
         template: template.clone(),
         plan,
@@ -433,7 +441,12 @@ pub fn propose(store: &Store, template: &Template, library: &Library) -> Result<
 /// Builds the store change that makes a proposal effective. Creates data
 /// directories for added modules; until the change commits nothing refers to
 /// them, so a failure in between leaves only empty directories behind.
-pub fn change_for(root: &Path, store: &Store, proposal: &Proposal) -> Result<Change> {
+pub fn change_for(
+    root: &Path,
+    store: &Store,
+    proposal: &Proposal,
+    discard: bool,
+) -> Result<Change> {
     let current = Configuration::read(store)?;
     let mut members = BTreeMap::new();
     for name in proposal.plan.modules.keys() {
@@ -459,20 +472,31 @@ pub fn change_for(root: &Path, store: &Store, proposal: &Proposal) -> Result<Cha
             identities: configuration.identities(),
             configuration: configuration.write(),
             graph: Box::new(proposal.plan.graph.clone()),
+            discard,
         },
     })
 }
 
-/// Changes a stopped instance. `base` must be the version the caller looked
-/// at. Changed connections additionally need `connections` to be true.
+/// What the caller of [`apply`] has looked at and agrees to.
+#[derive(Debug, Clone, Copy)]
+pub struct Consent {
+    /// Version of the configuration.
+    pub base: u64,
+    /// Connections change.
+    pub connections: bool,
+    /// Messages that have no place in the new connections are lost.
+    pub discard: bool,
+}
+
+/// Changes a stopped instance.
 pub fn apply(
     instance: &Instance,
     template: &Template,
     library: &Library,
-    base: u64,
-    connections: bool,
+    consent: Consent,
     operation: Option<&Operation>,
 ) -> Result<Value> {
+    let Consent { base, connections, discard } = consent;
     let mut store = instance.store()?;
     if base != store.cfg() {
         return fail(format!("the configuration is at version {}, not {base}", store.cfg()));
@@ -487,7 +511,43 @@ pub fn apply(
             difference.removed.len()
         ));
     }
-    let change = change_for(&instance.root, &store, &proposal)?;
-    let result = json!({"cfg": base + 1, "rev": proposal.plan.graph.rev});
+    let change = change_for(&instance.root, &store, &proposal, discard)?;
+    let result = json!({
+        "cfg": base + 1, "rev": proposal.plan.graph.rev, "added": proposal.added,
+        "removed": proposal.removed, "replaced": proposal.replaced,
+    });
     Ok(store.control(operation, &change, result)?.result)
+}
+
+/// The latest configurations of an instance, newest first.
+pub fn history(store: &Store) -> Result<Value> {
+    let one = |past: dolly_store::Past| json!({"cfg": past.cfg, "at": past.at, "label": past.configuration["template"]["label"]});
+    Ok(store.history(None)?.into_iter().map(one).collect())
+}
+
+/// The template of an earlier configuration, with the package releases that
+/// were used then. Applying it makes a new version that is equal to the old one.
+pub fn past_template(store: &Store, cfg: u64) -> Result<Template> {
+    let Some(past) = store.history(Some(cfg))?.pop() else {
+        return fail(format!("configuration {cfg} is not kept any more, or never existed"));
+    };
+    let mut past: Configuration = serde_json::from_value(past.configuration)
+        .map_err(|e| HostError(format!("configuration {cfg} is not readable: {e}")))?;
+    for (name, entry) in &mut past.template.modules {
+        entry.release = Some(past.modules[name].release.clone());
+    }
+    Ok(past.template)
+}
+
+/// The ports of a module that appear in at least one hub.
+pub(crate) fn connected(graph: &Graph, module: &str) -> Connected {
+    let ports = &graph.ports[module];
+    let used = |port: &&String, side: fn(&Hub) -> &Vec<String>| {
+        let address = format!("{module}.{port}");
+        graph.hubs.values().any(|h| side(h).contains(&address))
+    };
+    Connected {
+        inputs: ports.inputs.iter().filter(|p| used(p, |h| &h.to)).cloned().collect(),
+        outputs: ports.outputs.iter().filter(|p| used(p, |h| &h.from)).cloned().collect(),
+    }
 }

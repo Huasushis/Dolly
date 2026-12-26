@@ -39,6 +39,10 @@ pub struct StartConfig {
     /// Effective parameters: package defaults, then instance defaults, then
     /// the module's own settings.
     pub values: BTreeMap<String, Value>,
+    /// Names of the actions the package declares. The program must be able to
+    /// carry out each of them.
+    #[serde(default)]
+    pub actions: Vec<String>,
     /// Services bound to this module, by role. Unbound optional roles are absent.
     pub services: BTreeMap<String, ServiceAddress>,
     /// Folders given to this module, by role, as absolute paths.

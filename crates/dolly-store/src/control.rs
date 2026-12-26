@@ -1,12 +1,16 @@
 //! Changes made by the host or an operator rather than by a module.
 
+use crate::action::{Requested, wall_clock};
+use crate::attachment::Needs;
 use crate::{Flush, Limits, Result, Store, StoreError, Writer, exchange, load};
-use dolly_graph::{Graph, compile};
+use dolly_graph::{Graph, Plan, compile, split_address};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Results of control operations that are kept to answer repeated requests.
 const KEPT_OPERATIONS: u64 = 1000;
+/// Earlier configurations that one can return to.
+const KEPT_CONFIGURATIONS: i64 = 100;
 
 /// Identifies one request of an operator. Repeating it with the same id and
 /// content returns the first result; reusing the id for something else fails.
@@ -35,7 +39,27 @@ pub enum Change {
         limits: Limits,
         graph: Box<Graph>,
         identities: BTreeMap<String, String>,
+        /// Lose messages that have no place in the new connections, instead of
+        /// refusing the change.
+        discard: bool,
     },
+    /// Ask a module to carry out one of its actions.
+    Request {
+        module: String,
+        action: String,
+        values: Value,
+        /// Give up if the module did not get it in this many seconds.
+        within: Option<u64>,
+    },
+}
+
+/// An earlier configuration, or the current one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Past {
+    pub cfg: u64,
+    /// When it became effective, in seconds since 1970.
+    pub at: u64,
+    pub configuration: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,11 +78,36 @@ impl Store {
     /// that carry an older generation are refused from now on.
     pub fn start_generation(&mut self, module: &str) -> Result<u64> {
         let next = self.module(module)?.generation + 1;
-        self.transact(Flush::Now, |w, _| {
+        // What the last process stored but did not send is of no use any more.
+        let unused = |a: &crate::attachment::Attachment| a.holders.get(module) == Some(&false);
+        let mut needs = Needs::default();
+        for (id, _) in self.mirror.attachments.iter().filter(|(_, a)| unused(a)) {
+            needs.hold.push((module.to_string(), *id, None));
+        }
+        self.transact(Flush::Now, |w, mirror| {
+            needs.write(w, mirror)?;
             w.one("UPDATE module SET generation = ?2 WHERE name = ?1", (module, next as i64))
         })?;
+        needs.carry_out(&mut self.mirror);
         self.mirror.modules.get_mut(module).expect("found above").generation = next;
         Ok(next)
+    }
+
+    /// The latest configurations, newest first, or only the one with a number.
+    pub fn history(&self, cfg: Option<u64>) -> Result<Vec<Past>> {
+        let sql = "SELECT cfg, at, configuration FROM history WHERE ?1 IS NULL OR cfg = ?1
+                   ORDER BY cfg DESC";
+        let mut query = self.db.prepare_cached(sql)?;
+        let mut rows = query.query([cfg.map(|c| c as i64)])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (cfg, at): (i64, i64) = (row.get(0)?, row.get(1)?);
+            let text: String = row.get(2)?;
+            let configuration = serde_json::from_str(&text)
+                .map_err(|e| StoreError::Corrupt(format!("configuration {cfg}: {e}")))?;
+            found.push(Past { cfg: cfg as u64, at: at as u64, configuration });
+        }
+        Ok(found)
     }
 
     /// The stored result of an operation, if it was carried out.
@@ -136,15 +185,36 @@ impl Store {
                 self.configuration = configuration.clone();
                 self.limits = limits.clone();
             }
-            Change::Reconnect { base, configuration, limits, graph, identities } => {
+            Change::Reconnect { base, configuration, limits, graph, identities, discard } => {
                 self.check_base(*base, limits)?;
-                self.reconnect(graph, identities, |w| {
+                let mut result = result;
+                if *discard {
+                    let left = self.left_over(&compile(graph)?);
+                    result["discarded"] = left.iter().map(|(_, n)| n).sum::<u64>().into();
+                }
+                self.reconnect(graph, identities, *discard, |w| {
                     write_configuration(w, base + 1, configuration, limits)?;
                     record(w, operation, &result)
                 })?;
                 self.cfg = base + 1;
                 self.configuration = configuration.clone();
                 self.limits = limits.clone();
+                return Ok(Outcome { result, repeated: false });
+            }
+            Change::Request { module, action, values, within } => {
+                self.check_request(module, values)?;
+                let number = self.next_action()?;
+                let expires = within.map(|s| wall_clock() + s);
+                let (name, values) = (action.clone(), values.clone());
+                let request = Requested { number, name, values, expires };
+                let mut result = result;
+                result["number"] = number.into();
+                self.transact(Flush::Now, |w, _| {
+                    Store::write_request(w, module, &request)?;
+                    record(w, operation, &result)
+                })?;
+                self.mirror.actions.entry(module.clone()).or_default().push_back(request);
+                return Ok(Outcome { result, repeated: false });
             }
         }
         Ok(Outcome { result, repeated: false })
@@ -160,11 +230,18 @@ impl Store {
     /// Names everything that still holds messages and would be affected by
     /// switching to `graph`. The switch is possible when the list is empty.
     pub fn obstacles(&self, graph: &Graph) -> Result<Vec<String>> {
-        let plan = compile(graph)?;
+        let left = self.left_over(&compile(graph)?);
+        Ok(left.into_iter().map(|(text, _)| text).chain(self.too_full(graph)).collect())
+    }
+
+    /// Messages that have no place in other connections, with their number. A
+    /// message counts once for every reader.
+    fn left_over(&self, plan: &Plan) -> Vec<(String, u64)> {
         let mut found = Vec::new();
         for (port, output) in &self.mirror.outputs {
             if !output.queue.is_empty() && plan.routes.get(port) != self.plan.routes.get(port) {
-                found.push(format!("{port} has {} unpublished messages", output.queue.len()));
+                let number = output.queue.len() as u64;
+                found.push((format!("{port} has {number} unpublished messages"), number));
             }
         }
         for (port, sources) in &self.mirror.subscriptions {
@@ -172,27 +249,31 @@ impl Store {
                 let kept = plan.sources.get(port).is_some_and(|hubs| hubs.contains(hub));
                 let left = self.mirror.hubs[hub].head - s.consumed;
                 if !kept && left > 0 {
-                    found.push(format!("{port} has {left} unread messages from {hub}"));
+                    found.push((format!("{port} has {left} unread messages from {hub}"), left));
                 }
             }
         }
-        for (name, hub) in &graph.hubs {
-            if self.graph.hubs.contains_key(name) {
-                let waiting = self.mirror.waiting(&self.graph, name).items;
-                if waiting > hub.capacity {
-                    found.push(format!(
-                        "{name} holds {waiting} messages, more than the new capacity"
-                    ));
-                }
+        found
+    }
+
+    /// Hubs that hold more than they may in `graph`. Discarding would not help:
+    /// which messages would that be?
+    fn too_full(&self, graph: &Graph) -> Vec<String> {
+        let mut found = Vec::new();
+        for (name, hub) in graph.hubs.iter().filter(|(n, _)| self.graph.hubs.contains_key(*n)) {
+            let waiting = self.mirror.waiting(&self.graph, name).items;
+            if waiting > hub.capacity {
+                found.push(format!("{name} holds {waiting} messages, more than the new capacity"));
             }
         }
-        Ok(found)
+        found
     }
 
     fn reconnect(
         &mut self,
         graph: &Graph,
         identities: &BTreeMap<String, String>,
+        discard: bool,
         also: impl FnOnce(&Writer) -> Result<()>,
     ) -> Result<()> {
         if graph.rev != self.graph.rev + 1 {
@@ -209,17 +290,30 @@ impl Store {
                 return refuse(format!("module {name} cannot change its identity"));
             }
         }
-        let obstacles = self.obstacles(graph)?;
+        let obstacles = if discard { self.too_full(graph) } else { self.obstacles(graph)? };
         if !obstacles.is_empty() {
             return refuse(format!("messages must be consumed first: {}", obstacles.join("; ")));
         }
         let new_plan = compile(graph)?;
         let old_graph = self.graph.clone();
+        let old_routes = self.plan.routes.clone();
         let old_loops: BTreeSet<_> =
             self.plan.loops.iter().map(|l| (l.members.clone(), l.budget)).collect();
         self.transact(Flush::Now, |w, mirror| {
             for name in old_graph.ports.keys().filter(|n| !graph.ports.contains_key(*n)) {
                 w.one("DELETE FROM module WHERE name = ?1", [name])?;
+                w.run("DELETE FROM holder WHERE module = ?1", [name])?;
+                w.run(
+                    "UPDATE action SET state = 'cancelled', finished = ?2
+                     WHERE module = ?1 AND state = 'waiting'",
+                    (name, wall_clock() as i64),
+                )?;
+            }
+            // Only if something is discarded. Otherwise these are empty.
+            for (port, output) in &mirror.outputs {
+                if !output.queue.is_empty() && new_plan.routes.get(port) != old_routes.get(port) {
+                    w.run("DELETE FROM outbox WHERE port = ?1", [port])?;
+                }
             }
             for (name, identity) in identities {
                 if !old_graph.ports.contains_key(name) {
@@ -233,7 +327,8 @@ impl Store {
                     w.one("DELETE FROM subscription WHERE hub = ?1 AND port = ?2", (name, port))?;
                 }
                 if kept.is_none() {
-                    // Every reader is done, so only the hub itself is left.
+                    // Only something left if it is discarded.
+                    w.run("DELETE FROM delivery WHERE hub = ?1", [name])?;
                     w.one("DELETE FROM hub WHERE name = ?1", [name])?;
                 }
             }
@@ -285,6 +380,14 @@ impl Store {
                     WHERE o.port = message.port AND o.version = message.version)",
                 [],
             )?;
+            for sql in [
+                "DELETE FROM mention WHERE NOT EXISTS (SELECT 1 FROM message m
+                    WHERE m.module = mention.module AND m.version = mention.version)",
+                "DELETE FROM attachment WHERE id NOT IN (SELECT attachment FROM mention)
+                    AND id NOT IN (SELECT attachment FROM holder)",
+            ] {
+                w.run(sql, [])?;
+            }
             let text = serde_json::to_string(graph).expect("a graph serializes");
             w.one("UPDATE meta SET value = ?1 WHERE key = 'graph'", [text])?;
             also(w)
@@ -295,7 +398,59 @@ impl Store {
         self.plan = new_plan;
         self.last_move.clear();
         self.arrivals.clear();
+        self.sealed.clear();
         Ok(())
+    }
+
+    /// Prepares a change to `graph` while modules continue to work. Outputs
+    /// whose messages would be in the way accept nothing more, so that the
+    /// messages already there can be consumed. Returns what is left, like
+    /// [`obstacles`](Self::obstacles). Call it again after every exchange.
+    ///
+    /// A module that still has to consume such messages may keep sending the
+    /// results, unless it is part of a circle of such modules.
+    pub fn drain(&mut self, graph: &Graph) -> Result<Vec<String>> {
+        let mut busy: BTreeSet<&str> = BTreeSet::new();
+        for (name, port) in self.lost_readers(graph) {
+            if self.mirror.hubs[name].head > self.mirror.subscriptions[port][name].consumed {
+                busy.insert(split_address(port).0);
+            }
+        }
+        let mut sealed = self.changed_outputs(graph)?;
+        sealed.retain(|port| !busy.contains(split_address(port).0));
+        self.sealed = sealed;
+        self.obstacles(graph)
+    }
+
+    /// Pairs of a hub and an input that reads from it now, but not in `graph`.
+    fn lost_readers<'a>(&'a self, graph: &'a Graph) -> impl Iterator<Item = (&'a str, &'a String)> {
+        self.graph.hubs.iter().flat_map(move |(name, hub)| {
+            let kept =
+                move |port: &&String| graph.hubs.get(name).is_some_and(|h| h.to.contains(*port));
+            hub.to.iter().filter(move |p| !kept(p)).map(move |p| (name.as_str(), p))
+        })
+    }
+
+    /// Outputs that accept nothing for a moment while the connections change
+    /// to `graph`.
+    pub fn changed_outputs(&self, graph: &Graph) -> Result<BTreeSet<String>> {
+        let plan = compile(graph)?;
+        let moved =
+            self.plan.routes.iter().filter(|(p, routes)| plan.routes.get(*p) != Some(routes));
+        let mut found: BTreeSet<String> = moved.map(|(port, _)| port.clone()).collect();
+        let losing: BTreeSet<&str> = self.lost_readers(graph).map(|(hub, _)| hub).collect();
+        for (name, hub) in &self.graph.hubs {
+            let smaller = graph.hubs.get(name).is_some_and(|h| h.capacity < hub.capacity);
+            if smaller || losing.contains(name.as_str()) {
+                found.extend(hub.from.iter().cloned());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Gives up a change that [`drain`](Self::drain) prepared.
+    pub fn unseal(&mut self) {
+        self.sealed.clear();
     }
 }
 
@@ -308,6 +463,11 @@ fn write_configuration(w: &Writer, cfg: u64, configuration: &Value, limits: &Lim
     ] {
         w.one("UPDATE meta SET value = ?2 WHERE key = ?1", (key, value))?;
     }
+    w.one(
+        "INSERT INTO history VALUES (?1, ?2, ?3)",
+        (cfg as i64, wall_clock() as i64, dolly_json::canonical(configuration)),
+    )?;
+    w.run("DELETE FROM history WHERE cfg <= ?1", [cfg as i64 - KEPT_CONFIGURATIONS])?;
     Ok(())
 }
 

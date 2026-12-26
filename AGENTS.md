@@ -30,6 +30,7 @@ Terms specific to Dolly, and where they are defined:
 | hub | [docs/files.md](docs/files.md#hubs) |
 | step | [docs/module-guide.md](docs/module-guide.md#steps-what-is-saved-together) |
 | generation (`gen`), connection version (`rev`), configuration version (`cfg`) | [docs/protocol.md](docs/protocol.md#hello) |
+| action, attachment, handle, to hold an attachment | [docs/protocol.md](docs/protocol.md#actions) |
 | epoch, unresolved | [docs/architecture.md](docs/architecture.md#many-instances) |
 
 ## Code

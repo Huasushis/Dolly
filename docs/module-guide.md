@@ -15,7 +15,9 @@ or Rust. Any other language works too, with the [protocol](protocol.md).
 - [State](#state)
 - [Time](#time)
 - [Slow work](#slow-work)
-- [Actions outside Dolly](#actions-outside-dolly)
+- [Attachments](#attachments)
+- [Actions](#actions)
+- [Effects outside Dolly](#effects-outside-dolly)
 - [Parameters](#parameters)
 - [Network services](#network-services)
 - [Folders, secrets and listeners](#folders-secrets-and-listeners)
@@ -166,7 +168,7 @@ def handle(step):
     step.message.type      # the format of each of them
     step.message.alt       # descriptions
     step.message.missing   # names of entries in other formats
-    step.message.ref       # identifies this message, see "Actions outside Dolly"
+    step.message.ref       # identifies this message, see "Effects outside Dolly"
 ```
 
 Name the output you send to in `sends`. The handler is then only called while
@@ -228,9 +230,9 @@ updates of the package.
 - Keep what you need to continue. Variables of your program are lost when it
   ends, and it can end at any time.
 - Integers must be within ±(2⁵³ − 1). Send larger ones as strings.
-- For more data, use files in the working directory and keep their names in the
-  state. Write the file first, then refer to it. Files are not part of the
-  transaction.
+- For more data, use [attachments](#attachments), or files in the working directory
+  whose names are in the state. Write the file first, then refer to it. Files are
+  not part of the transaction.
 - If a new version of your program needs another layout, see
   [Publishing](#publishing-and-updating-a-package).
 
@@ -307,7 +309,66 @@ exceeds its limit. The complete program is in
 `call_soon(handler)` turns an event from a thread of your own, such as a message
 from a socket, into a step. It may be called from any thread.
 
-## Actions outside Dolly
+## Attachments
+
+An **attachment** is contents that are too large for a message, such as an image, up
+to 1 GiB. List the format `bytes/1` for the ports that receive or send them:
+
+```python
+from dolly_module import BYTES, Module
+
+module = Module(inputs={"photo": ["json", BYTES]}, outputs={"small": ["json", BYTES]})
+
+
+@module.on_message("photo", sends="small")
+def shrink(step):
+    image = step.message.data["image"]              # an Attachment
+    smaller = module.store_attachment(resize(image.read()))
+    step.send("small", {"image": smaller})
+```
+
+What travels in the message is a text that stands for the contents, the **handle**.
+Dolly stores the contents once, however many modules receive them, and deletes them
+when nobody needs them any more.
+
+The contents can be read as long as the message is waiting. If you need them later,
+**hold** the attachment, and keep it in the state:
+
+```python
+@module.on_message("cover", sends=None)
+def keep_cover(step):
+    if step.state and step.state["cover"]:
+        step.release(step.state["cover"])
+    step.hold(step.message.data["cover"])
+    step.state = {"cover": step.message.data["cover"]}
+```
+
+Later, `module.attachment(step.state["cover"]).read()` returns the contents, also
+after a restart. Work in the background must read an attachment before the step
+ends, or hold it.
+
+What you store is lost if the process ends before it was sent or held. That is
+harmless, because then the step has not happened either.
+
+## Actions
+
+An **action** is something the person who runs the instance can ask your module to do,
+such as clearing a cache. Declare it in the [manifest](files.md#actions) and write a
+handler:
+
+```python
+@module.on_action("recount")
+def recount(step):
+    step.state = {"total": count_from(step.action.values["from"])}
+```
+
+The action is done when the step is saved, exactly once. If the process ends before
+that, the handler runs again. Use actions for exceptional cases. What belongs to
+normal work should arrive as a message, and what is always the same is a parameter.
+
+An operator runs `dolly instance action INSTANCE MODULE recount --set from=3`.
+
+## Effects outside Dolly
 
 Dolly guarantees that a step takes effect exactly once **in Dolly's data**. It
 cannot undo an e-mail. If the process ends after the mail was sent but before
@@ -453,6 +514,11 @@ does not, if it has a default and works unconnected.
 | `module.in_background(work, then)` | `module.inBackground(work, then)` | `module.remote().in_background(work, then)` |
 | `module.connected("y")`, `module.stop()` | the same | `module.is_connected("y")`, `module.remote().stop()` |
 | `step.state`, `step.message`, `step.send`, `step.keep()` | the same | the same, `step.message()` is a method |
+| `@module.on_action("name")`, `step.action.values` | `module.onAction("name", fn)`, the same | `module.on_action("name", None, fn)`, `step.action().values` |
+| `step.message.data["image"].read()` | `await step.message.data.image.read()` | `step.attachment("image")?.read()?` |
+| `module.store_attachment(contents)` | `await module.storeAttachment(contents)` | `step.remote().store_attachment(&contents)?` |
+| `step.hold(a)`, `step.release(a)` | the same | `step.hold(&a)`, `step.release(handle)` |
+| `module.attachment(handle)` | the same | `step.remote().attachment(&handle)` |
 
 In JavaScript a handler may be `async`; the step ends when its promise resolves.
 In Rust a handler returns a `Result`, and an error has the effect described
@@ -470,12 +536,13 @@ needed. It cannot wait for timers or connections while it does not run.
 |---|---|
 | One message | 256 KiB as JSON, 512 entries |
 | State | 256 KiB as JSON |
+| Attachment | 1 GiB. A module can hold 256 |
 | Nesting | 32 levels |
 | Ports | 32 inputs and 32 outputs |
 | Queue of an output or input | 8 messages or 1 MiB, unless the template says otherwise |
 | Package | 20 000 files, 512 MiB, no symbolic links |
 
-For larger data, write a file to a place both modules know, and send its name.
+For larger data, use [attachments](#attachments).
 
 ## Checklist
 
@@ -483,7 +550,7 @@ For larger data, write a file to a place both modules know, and send its name.
 - [ ] A test case kills the process in the middle: `{"restart": {"kill": true}}`.
 - [ ] Every list and dictionary in the state has a limit.
 - [ ] Malformed messages are consumed, not retried forever.
-- [ ] Actions outside Dolly may be repeated, or are recorded.
+- [ ] Effects outside Dolly may be repeated, or are recorded.
 - [ ] Parameters and the package have descriptions.
 - [ ] No passwords in parameters, state or log.
 

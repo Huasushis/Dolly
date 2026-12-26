@@ -10,13 +10,13 @@ use crate::engine::{self, Handle};
 use crate::grants;
 use crate::logs::ModuleLog;
 use crate::process::{self, Method};
-use crate::supervisor::{Directive, ModuleStatus, Phase, Supervised, Supervisor};
-use crate::{HostError, Result, fail, new_id, worker};
+use crate::supervisor::{Assignment, Directive, ModuleStatus, Phase, Supervised, Supervisor};
+use crate::{HostError, Result, fail, instance, new_id};
 use dolly_config::deploy::Listener;
-use dolly_config::manifest::Start;
+use dolly_config::manifest::{self, Start};
 use dolly_config::{Deployment, Installed, Library, Template};
 use dolly_graph::{Feedback, Graph, Hub, Ports};
-use dolly_store::{Commit, Limits, Store};
+use dolly_store::{ATTACHMENT, CHUNK, Change, Commit, Limits, Store};
 use dolly_wire::start::ServiceAddress;
 use dolly_wire::{ErrorCode, Message};
 use serde::Deserialize;
@@ -83,6 +83,8 @@ pub enum Step {
     ExpectIdle(Empty),
     /// Like `expectIdle`, and no message may be waiting at an output.
     ExpectNothing(Output),
+    /// Asks the module to carry out one of its actions, and waits until it has.
+    Action(Asked),
     /// Connects to a listener of the module, sends a text and compares the
     /// beginning of the answer.
     Connect(Connect),
@@ -96,10 +98,42 @@ pub enum Step {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
+/// The contents of an attachment, in UTF-8.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Contents {
+    Text(String),
+    /// The text again and again, for long contents.
+    Repeated {
+        text: String,
+        times: usize,
+    },
+}
+
+impl Contents {
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Contents::Text(text) => text.as_bytes().to_vec(),
+            Contents::Repeated { text, times } => text.repeat(*times).into_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub name: String,
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Sent {
     #[serde(rename = "in")]
     pub input: String,
+    /// Entries that are attachments.
+    #[serde(default)]
+    pub attachments: BTreeMap<String, Contents>,
     /// `data`, `type` and `alt` of the message.
     #[serde(flatten)]
     pub message: serde_json::Map<String, Value>,
@@ -109,6 +143,8 @@ pub struct Sent {
 pub struct Expected {
     #[serde(rename = "out")]
     pub output: String,
+    #[serde(default)]
+    pub attachments: BTreeMap<String, Contents>,
     #[serde(flatten)]
     pub message: serde_json::Map<String, Value>,
 }
@@ -178,6 +214,7 @@ struct Tester {
     version: u64,
     /// Failures caused by the case itself.
     kills: usize,
+    actions: BTreeMap<String, manifest::Action>,
     listeners: BTreeMap<String, std::net::SocketAddr>,
     folders: BTreeMap<String, std::path::PathBuf>,
 }
@@ -200,7 +237,6 @@ pub async fn run(
     .expect("has the right form");
     let plan = template.compile(&library, 1, &BTreeMap::new())?;
     let graph = connect(&package.manifest.ports, &case.unconnected)?;
-    let connected = worker::connected(&graph, MODULE);
 
     let directory = tempfile::Builder::new()
         .prefix("dolly-test-")
@@ -268,7 +304,7 @@ pub async fn run(
     without_services.manifest.services.clear();
     let mut grants = deployment.bind(&plan, &Library::of(without_services))?;
     grants.get_mut(MODULE).expect("one module").services = services;
-    let mut prepared = grants::prepare(grants, &[], None)?;
+    let mut prepared = grants::prepare(grants, &[], None, &BTreeMap::new())?;
     let given = prepared.remove(MODULE).expect("one module");
     let addresses = given.listeners.iter();
     let listeners = addresses.map(|(r, l)| (r.clone(), l.local_addr().expect("is bound")));
@@ -280,30 +316,28 @@ pub async fn run(
     let reach = given.reach.clone();
 
     let on_demand = package.manifest.run.start == Start::OnDemand;
-    let status = Arc::new(Mutex::new(ModuleStatus {
-        phase: if on_demand { Phase::Asleep } else { Phase::Starting },
-        generation: 0,
-        pid: None,
-        failures: 0,
-        last_error: None,
-    }));
+    let status = Arc::new(Mutex::new(ModuleStatus::new(on_demand)));
     let log = Arc::new(ModuleLog::new(&logs, MODULE, echo));
     let (directives, inbox) = mpsc::unbounded_channel();
     let (stop, stopped) = watch::channel(false);
-    let supervisor = Supervisor {
-        engine: engine.clone(),
-        name: MODULE.into(),
-        mid,
+    let assigned = Assignment {
         package: package.clone(),
         module: plan.modules[MODULE].clone(),
         cfg: 1,
+        rev: 1,
+        connected: instance::connected(&graph, MODULE),
+        given,
+    };
+    let seat = engine.seat(MODULE);
+    let supervisor = Supervisor {
+        engine: engine.clone(),
+        seat: seat.clone(),
+        name: MODULE.into(),
+        mid,
+        assigned,
         run: new_id("e"),
         method,
-        grants: given.grants,
-        listeners: given.listeners,
-        reach: given.reach,
         remains: Vec::new(),
-        connected,
         data,
         cache,
         log: log.clone(),
@@ -313,7 +347,6 @@ pub async fn run(
     };
     let supervising = tokio::spawn(supervisor.run());
     let generation = engine.call(|e| e.start_generation(TESTER)).await??;
-    let seat = engine.seat(MODULE).clone();
     let module = Supervised { status, directives, log: log.clone(), on_demand, seat, reach };
     let mut tester = Tester {
         engine: engine.clone(),
@@ -321,6 +354,7 @@ pub async fn run(
         generation,
         version: 0,
         kills: 0,
+        actions: package.manifest.actions.clone(),
         listeners,
         folders,
     };
@@ -422,8 +456,41 @@ async fn stand_in(
     Ok((address, task))
 }
 
-fn message(fields: &serde_json::Map<String, Value>) -> std::result::Result<Message, String> {
-    Message::from_value(Value::Object(fields.clone())).map_err(|e| e.to_string())
+/// `handles` names the entries that are attachments.
+fn message(
+    fields: &serde_json::Map<String, Value>,
+    handles: &BTreeMap<String, String>,
+) -> std::result::Result<Message, String> {
+    let mut fields = fields.clone();
+    for (key, handle) in handles {
+        for (part, value) in [("data", handle.as_str()), ("type", ATTACHMENT)] {
+            let part = fields.entry(part).or_insert_with(|| json!({}));
+            part.as_object_mut().ok_or("expected an object")?.insert(key.clone(), value.into());
+        }
+    }
+    Message::from_value(Value::Object(fields)).map_err(|e| e.to_string())
+}
+
+/// The entries of a message that are attachments, with their handles.
+fn attachments(message: &Message) -> BTreeMap<String, String> {
+    let all = message.data().iter().filter(|(k, _)| message.format_of(k) == Some(ATTACHMENT));
+    all.map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect()
+}
+
+/// Says how contents differ, without showing all of them.
+fn compare_contents(key: &str, expected: &[u8], actual: &[u8]) -> std::result::Result<(), String> {
+    if expected == actual {
+        return Ok(());
+    }
+    let same = expected.iter().zip(actual).take_while(|(a, b)| a == b).count();
+    let show = |bytes: &[u8]| {
+        let part = &bytes[same..bytes.len().min(same + 40)];
+        format!("{:?} ({} bytes in all)", String::from_utf8_lossy(part), bytes.len())
+    };
+    let (expected, actual) = (show(expected), show(actual));
+    Err(format!(
+        "attachment {key:?}: from byte {same}\n     expected {expected}\n     but got {actual}"
+    ))
 }
 
 /// Data, the format of every entry, and descriptions.
@@ -488,6 +555,7 @@ impl Tester {
                 state: Value::Null,
                 take: take.clone(),
                 send: send.clone(),
+                ..Commit::default()
             };
             match self.engine.commit(TESTER, commit).await {
                 Ok(_) => {
@@ -507,27 +575,75 @@ impl Tester {
         }
     }
 
+    /// Stores an attachment to be sent to the module.
+    async fn store(&self, contents: Vec<u8>) -> std::result::Result<String, String> {
+        let generation = self.generation;
+        let store = move |s: &mut Store| {
+            let handle = s.begin_attachment(TESTER, generation, contents.len() as u64)?;
+            for (i, chunk) in contents.chunks(CHUNK as usize).enumerate() {
+                s.put_chunk(TESTER, generation, &handle, i as u64 * CHUNK, chunk)?;
+            }
+            Ok(handle)
+        };
+        self.engine.attachment(TESTER, store).await.map_err(|r| r.to_string())
+    }
+
+    /// Reads an attachment of the first message from an output.
+    async fn read(&self, output: &str, handle: &str) -> std::result::Result<Vec<u8>, String> {
+        let (generation, inputs, handle) =
+            (self.generation, vec![output.to_string()], handle.to_string());
+        let read = move |s: &mut Store| {
+            let mut all = Vec::new();
+            loop {
+                let at = all.len() as u64;
+                let (part, size) =
+                    s.read_attachment(TESTER, generation, &inputs, &handle, at, CHUNK)?;
+                all.extend(part);
+                if all.len() as u64 >= size {
+                    return Ok(all);
+                }
+            }
+        };
+        self.engine.attachment(TESTER, read).await.map_err(|r| r.to_string())
+    }
+
     async fn perform(&mut self, step: &Step, deadline: Instant) -> std::result::Result<(), String> {
         match step {
             Step::Send(s) => {
-                let port = (s.input.clone(), message(&s.message)?);
+                let mut handles = BTreeMap::new();
+                for (key, contents) in &s.attachments {
+                    handles.insert(key.clone(), self.store(contents.bytes()).await?);
+                }
+                let port = (s.input.clone(), message(&s.message, &handles)?);
                 self.commit(deadline, None, Some(port)).await
             }
             Step::Expect(e) => {
-                let expected = complete(&message(&e.message)?);
-                let seat = self.engine.seat(TESTER).clone();
+                // Handles are not known in advance, only contents.
+                let same = |keys: &mut dyn Iterator<Item = &String>| {
+                    keys.map(|k| (k.clone(), "(attachment)".to_string())).collect()
+                };
+                let expected = complete(&message(&e.message, &same(&mut e.attachments.keys()))?);
+                let seat = self.engine.seat(TESTER);
                 let look = || seat.view.borrow().heads.get(&e.output).cloned();
                 let none = || format!("no message arrived from {:?}", e.output);
                 let head = self.until(deadline, none, look).await?;
-                self.commit(deadline, Some(head.token.clone()), None).await?;
-                let actual = complete(&head.message);
-                if actual == expected {
-                    return Ok(());
+                let handles = attachments(&head.message);
+                let mut contents = BTreeMap::new();
+                for (key, handle) in &handles {
+                    contents.insert(key, self.read(&e.output, handle).await?);
                 }
-                Err(format!("expected {expected}\n     but got {actual}"))
+                self.commit(deadline, Some(head.token.clone()), None).await?;
+                let Value::Object(fields) = head.message.to_value() else { unreachable!() };
+                let actual = complete(&message(&fields, &same(&mut handles.keys()))?);
+                if actual != expected {
+                    return Err(format!("expected {expected}\n     but got {actual}"));
+                }
+                e.attachments
+                    .iter()
+                    .try_for_each(|(key, c)| compare_contents(key, &c.bytes(), &contents[key]))
             }
             Step::ExpectState(e) => {
-                let seat = self.engine.seat(MODULE).clone();
+                let seat = self.engine.seat(MODULE);
                 let state = || -> Value {
                     serde_json::from_str(&seat.view.borrow().state).expect("stored by the host")
                 };
@@ -542,6 +658,24 @@ impl Tester {
                     None => Ok(()),
                     Some(head) => Err(format!("unexpected message {}", complete(&head.message))),
                 }
+            }
+            Step::Action(a) => {
+                let Some(action) = self.actions.get(&a.name) else {
+                    return Err(format!("the package has no action {:?}", a.name));
+                };
+                let change = Change::Request {
+                    module: MODULE.into(),
+                    action: a.name.clone(),
+                    values: json!(action.complete(&a.values).map_err(|e| e.to_string())?),
+                    within: None,
+                };
+                let request = self.engine.call(move |e| e.control(None, &change, json!({}))).await;
+                let request = request.map_err(|_| "the writer thread has stopped")?;
+                request.map_err(|e| e.to_string())?;
+                let seat = self.engine.seat(MODULE);
+                let waits = || format!("the module did not carry out {:?}", a.name);
+                let look = || seat.view.borrow().action.is_none().then_some(());
+                self.until(deadline, waits, look).await
             }
             Step::Connect(c) => {
                 let Some(address) = self.listeners.get(&c.listener) else {

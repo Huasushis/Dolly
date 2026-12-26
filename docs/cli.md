@@ -157,6 +157,7 @@ dolly apply [OPTIONS] --base <CFG> <ROOT> <TEMPLATE>
 - `<TEMPLATE>`
 - `--base <CFG>`: Configuration version the change is based on, see `inspect`.
 - `--connections`: Allow the change to add or remove modules and connections.
+- `--discard`: Lose messages that have no place in the new connections, instead of refusing the change.
 - `--dry-run`: Only show what would change.
 
 ## `dolly adopt`
@@ -337,6 +338,8 @@ dolly instance apply [OPTIONS] <NAME> <PLAN>
 - `<NAME>`
 - `<PLAN>`
 - `--connections`: Allow the change to add or remove modules and connections.
+- `--within <SECONDS>`: Give up if messages on connections that go away are not consumed in this time. Default: `10`.
+- `--discard`: Lose such messages instead of waiting.
 
 ## `dolly instance restart-module`
 

@@ -6,10 +6,11 @@
 
 use crate::engine::{Activity, Handle, Seat, View};
 use dolly_graph::Ports;
-use dolly_store::{Commit, MessageStatus};
+use dolly_store::{Commit, MessageStatus, Store, StoreError};
 use dolly_wire::frame::{self, Decoder};
 use dolly_wire::protocol::{
-    self, Apply, EVENTS, Envelope, FEATURES, Hello, MAX_IN_FLIGHT, Request, Wait, response,
+    self, ACTIONS, Apply, BYTES, EVENTS, Envelope, FEATURES, Hello, MAX_IN_FLIGHT, Request, Wait,
+    response,
 };
 use dolly_wire::{ErrorCode, MAX_STATE, MAX_VALUE, Message, Rejection};
 use serde_json::{Map, Value, json};
@@ -51,13 +52,18 @@ struct Agreement {
     inputs: BTreeMap<String, BTreeSet<String>>,
     outputs: BTreeMap<String, BTreeSet<String>>,
     events: bool,
+    actions: bool,
+    /// Inputs at which the module accepts attachments, if it knows them at all.
+    attachments: Option<Vec<String>>,
 }
 
 struct Session {
     seat: Arc<Seat>,
     engine: Handle,
     generation: u64,
+    rev: u64,
     ports: Ports,
+    has_actions: bool,
     agreed: Option<Agreement>,
     out: mpsc::Sender<Vec<u8>>,
     /// Ids of unanswered requests.
@@ -76,8 +82,13 @@ struct Session {
 pub struct Peer {
     pub module: String,
     pub generation: u64,
+    /// Version of the connections that the process was started with. Later ones
+    /// do not concern it, or it would have been replaced.
+    pub rev: u64,
     /// Ports from the package manifest.
     pub ports: Ports,
+    /// Whether the package declares actions.
+    pub has_actions: bool,
 }
 
 /// Serves the connection until it ends. `stop` ends it from the host's side.
@@ -91,15 +102,17 @@ pub async fn serve(
     mut stop: watch::Receiver<bool>,
     greeted: impl FnOnce(bool),
 ) -> End {
-    let Peer { module, generation, ports } = peer;
-    let seat = engine.seat(&module).clone();
+    let Peer { module, generation, rev, ports, has_actions } = peer;
+    let seat = engine.seat(&module);
     let (out, frames) = mpsc::channel(MAX_IN_FLIGHT * 2);
     let writing = tokio::spawn(write_frames(writer, frames));
     let mut session = Session {
         seat: seat.clone(),
         engine,
         generation,
+        rev,
         ports,
+        has_actions,
         agreed: None,
         out,
         open: BTreeSet::new(),
@@ -268,7 +281,7 @@ impl Session {
         match request {
             Request::Hello(_) => unreachable!("handled above"),
             Request::Get => {
-                let view = self.seat.view.borrow().clone();
+                let view = self.seat.read();
                 let fields = self.get(&view);
                 self.reply(id, Ok(fields), view.clock).await
             }
@@ -303,6 +316,43 @@ impl Session {
                 }
                 Err(rejection) => self.answer(id, Err(rejection)).await,
             },
+            Request::Begin(_) | Request::Put(_) | Request::Read(_)
+                if self.agreed.as_ref().is_none_or(|a| a.attachments.is_none()) =>
+            {
+                let text = format!("this needs the feature {BYTES}");
+                self.answer(id, Err(Rejection::new(ErrorCode::Unsupported, text))).await
+            }
+            Request::Begin(b) => {
+                let generation = self.generation;
+                self.attachment(id, move |store, module, _| {
+                    let handle = store.begin_attachment(module, generation, b.size)?;
+                    Ok(json!({"attachment": handle}))
+                });
+                Ok(())
+            }
+            Request::Put(p) => {
+                let generation = self.generation;
+                self.attachment(id, move |store, module, _| {
+                    store.put_chunk(module, generation, &p.attachment, p.offset, &p.data)?;
+                    Ok(json!({"stored": p.offset + p.data.len() as u64}))
+                });
+                Ok(())
+            }
+            Request::Read(r) => {
+                let g = self.generation;
+                self.attachment(id, move |store, module, inputs| {
+                    let (data, size) = store.read_attachment(
+                        module,
+                        g,
+                        inputs,
+                        &r.attachment,
+                        r.offset,
+                        r.length,
+                    )?;
+                    Ok(json!({"data": protocol::to_base64(&data), "size": size}))
+                });
+                Ok(())
+            }
             Request::Bye => {
                 self.leaving = Some(id);
                 let _ = self.hurry.send(true);
@@ -346,21 +396,49 @@ impl Session {
             return bad("a feature is listed twice");
         }
         let common: Vec<&str> = FEATURES.iter().copied().filter(|f| features.contains(f)).collect();
-        self.agreed = Some(Agreement { inputs, outputs, events: common.contains(&EVENTS) });
+        let has = |feature: &str| common.contains(&feature);
+        let uses = |list: &BTreeMap<String, BTreeSet<String>>| -> Vec<String> {
+            let ports = list.iter().filter(|(_, formats)| formats.contains(BYTES));
+            ports.map(|(port, _)| port.clone()).collect()
+        };
+        if !has(BYTES) && !(uses(&inputs).is_empty() && uses(&outputs).is_empty()) {
+            return bad("the format bytes/1 needs the feature of the same name");
+        }
+        if self.has_actions && !has(ACTIONS) {
+            return bad("the package declares actions, but the program does not accept actions/1");
+        }
+        self.agreed = Some(Agreement {
+            events: has(EVENTS),
+            actions: has(ACTIONS),
+            attachments: has(BYTES).then(|| uses(&inputs)),
+            inputs,
+            outputs,
+        });
         Ok(fields(json!({
             "major": protocol::MAJOR, "minor": hello.minor.min(protocol::MINOR), "features": common,
-            "gen": self.generation, "rev": self.engine.rev,
+            "gen": self.generation, "rev": self.rev,
             "maxFrame": frame::MAX_FRAME, "maxValue": MAX_VALUE, "maxState": MAX_STATE,
         })))
     }
 
     fn get(&self, view: &View) -> Map<String, Value> {
         let state: Value = serde_json::from_str(&view.state).expect("stored by the host");
-        fields(json!({
-            "v": view.version, "state": state, "gen": view.generation, "rev": self.engine.rev,
+        let mut fields = fields(json!({
+            "v": view.version, "state": state, "gen": view.generation, "rev": self.rev,
             "due": view.due.map(|(_, ms)| ms), "alarm": view.alarm,
             "ready": view.ready, "writable": view.writable,
-        }))
+        }));
+        let agreed = self.agreed.as_ref().expect("checked by the caller");
+        if agreed.actions {
+            let action = view.action.as_ref().map(|a| {
+                json!({"token": a.token, "name": a.requested.name, "values": a.requested.values})
+            });
+            fields.insert("action".into(), action.unwrap_or_default());
+        }
+        if agreed.attachments.is_some() {
+            fields.insert("held".into(), view.held.clone().into());
+        }
+        fields
     }
 
     fn peek(&self, view: &View, input: &str) -> Outcome {
@@ -382,8 +460,8 @@ impl Session {
         if self.applying {
             return Err(Rejection::new(ErrorCode::Busy, "another apply is unanswered"));
         }
-        if a.rev != self.engine.rev {
-            let text = format!("the connections have version {}", self.engine.rev);
+        if a.rev != self.rev {
+            let text = format!("this process has connections of version {}", self.rev);
             return Err(Rejection::new(ErrorCode::WrongRev, text));
         }
         if a.generation != self.generation {
@@ -407,7 +485,19 @@ impl Session {
                 Some((send.out, message))
             }
         };
-        Ok(Commit { generation: a.generation, version: a.n, state: a.state, take: a.take, send })
+        if a.hold.is_some() && agreed.attachments.is_none() {
+            let text = format!("\"hold\" needs the feature {BYTES}");
+            return Err(Rejection::new(ErrorCode::BadShape, text));
+        }
+        Ok(Commit {
+            generation: a.generation,
+            version: a.n,
+            state: a.state,
+            take: a.take,
+            send,
+            hold: a.hold,
+            accepts: agreed.attachments.clone().unwrap_or_default(),
+        })
     }
 
     fn begin(&mut self, id: u64, waiting_since: Option<u64>) {
@@ -418,13 +508,33 @@ impl Session {
     fn apply(&mut self, id: u64, commit: Commit) {
         self.begin(id, None);
         self.applying = true;
-        let (engine, seat) = (self.engine.clone(), self.seat.clone());
+        let seat = self.seat.clone();
+        let version = commit.version;
+        let answer = self.engine.commit(&seat.name, commit);
         self.answers.spawn(async move {
-            let version = commit.version;
-            let outcome = engine.commit(&seat.name, commit).await;
+            let outcome = answer.await;
             let outcome = outcome.map(|c| fields(json!({"v": version, "staged": c.staged})));
             let clock = seat.view.borrow().clock;
             Answer { id, outcome, clock, was_apply: true }
+        });
+    }
+
+    fn attachment(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut Store, &str, &[String]) -> Result<Value, StoreError> + Send + 'static,
+    ) {
+        self.begin(id, None);
+        let seat = self.seat.clone();
+        let agreed = self.agreed.as_ref().expect("checked by the caller");
+        let inputs = agreed.attachments.clone().expect("checked by the caller");
+        let name = seat.name.clone();
+        // Submitted here and not in the task, to keep the order of requests.
+        let answer = self.engine.attachment(&seat.name, move |store| f(store, &name, &inputs));
+        self.answers.spawn(async move {
+            let outcome = answer.await.map(fields);
+            let clock = seat.view.borrow().clock;
+            Answer { id, outcome, clock, was_apply: false }
         });
     }
 

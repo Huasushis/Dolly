@@ -47,10 +47,18 @@ A case is a JSON file in the `tests` directory of the package:
 | `{"expectState": {"at": "/total", "is": 5}}` | Waits until the saved state has this value. `at` is a place inside the state, written as a JSON Pointer. Without it the whole state is compared |
 | `{"expectIdle": {}}` | Waits until the module has nothing left to do |
 | `{"expectNothing": {"out": "y"}}` | Waits until the module has nothing left to do, and fails if a message was sent |
+| `{"action": {"name": "recount", "values": {"from": 3}}}` | Asks the module to carry out an [action](files.md#actions), and waits until it has |
 | `{"connect": {"listener": "web", "send": "…", "receive": "…"}}` | Connects to a listener of the module, sends the text, and compares the beginning of the answer. Every listener in the manifest has an address in a test |
 | `{"expectFile": {"folder": "photos", "name": "b.txt", "is": "…"}}` | Waits until a file in a folder has exactly this text |
 | `{"restart": {}}` | Stops the process in an orderly way. A new one continues |
 | `{"restart": {"kill": true}}` | Kills the process at once, as a crash would |
+
+For attachments, `send` and `expect` have a field `attachments`, with the contents
+as text. `text` and `times` stand for a repeated text:
+
+```json
+{"send": {"in": "photo", "data": {"name": "a"}, "attachments": {"image": {"text": "0123456789", "times": 20000}}}}
+```
 
 A module with a pending timer always has something left to do, so `expectIdle` and
 `expectNothing` do not fit modules that use `every`.

@@ -49,16 +49,33 @@ contains no addresses, and a package no assumptions about its neighbours.
 | `run.start` | `resident`, the default: runs as long as the instance. `on-demand`: is started when a message arrives |
 | `ports.in`, `ports.out` | Names of the inputs and outputs, up to 32 each |
 | `fields` | Parameters, see the [module guide](module-guide.md#parameters). Optional |
+| `actions` | What an operator can ask the running module to do, see below. Optional |
 | `services` | Services the module connects to, by role. Optional. `protocol` is a name you choose for what is spoken over the connection, and `required` says whether the module cannot work without it |
 | `folders` | Folders of the user, by role: `{"photos": {"write": false, "required": true, "description": "…"}}`. Optional |
 | `secrets` | Passwords, keys and similar, by role: `{"token": {"required": true, "description": "…"}}`. Optional |
 | `listeners` | Addresses at which the module accepts connections, by role, written like `services`. Optional |
 | `network` | `true` if the module cannot work with the services it lists, but needs the whole network. Optional |
 
-The last five are requests. What a module really gets is decided in the deployment
+The last five are wishes. What a module really gets is decided in the deployment
 file, see [what a module can do](confinement.md).
 
 Check a package with `dolly module check DIRECTORY`.
+
+### Actions
+
+An **action** is something an operator can ask a running module to do. `fields`
+says what can be specified, written like parameters. Up to 32:
+
+```json
+{
+  "actions": {
+    "recount": {
+      "summary": "Counts everything again",
+      "fields": {"from": {"kind": "int", "min": 0, "max": 1000, "default": 0}}
+    }
+  }
+}
+```
 
 ## Instance template
 

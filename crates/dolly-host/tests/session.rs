@@ -5,6 +5,7 @@ use dolly_host::engine::{self, Handle};
 use dolly_host::session::{self, End, Peer};
 use dolly_store::{Change, Limits, Store};
 use dolly_wire::frame::{Decoder, encode};
+use dolly_wire::protocol::to_base64;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -61,6 +62,10 @@ struct Client {
 
 impl World {
     async fn connect(&self, module: &'static str) -> Client {
+        self.connect_as(module, false).await
+    }
+
+    async fn connect_as(&self, module: &'static str, has_actions: bool) -> Client {
         let generation =
             self.engine.call(move |e| e.start_generation(module).unwrap()).await.unwrap();
         let ports =
@@ -70,7 +75,7 @@ impl World {
         let (stop, stopped) = watch::channel(false);
         let engine = self.engine.clone();
         let session = tokio::spawn(async move {
-            let peer = Peer { module: module.into(), generation, ports };
+            let peer = Peer { module: module.into(), generation, rev: 1, ports, has_actions };
             session::serve(engine, peer, r, w, stopped, |_| ()).await
         });
         let (reader, writer) = split(ours);
@@ -202,7 +207,7 @@ async fn hello_comes_first_and_must_match_the_manifest() {
     let mut c = w.connect("A").await;
     assert_eq!(c.ask("get", json!({})).await, Err("BAD_SHAPE".into()));
     let answer = c.hello("A", &["events/1", "bytes/1", "other/9"]).await.unwrap();
-    assert_eq!(answer["features"], json!(["events/1"]), "bytes/1 is reserved, not offered");
+    assert_eq!(answer["features"], json!(["events/1", "bytes/1"]));
     assert_eq!((&answer["major"], &answer["minor"]), (&json!(1), &json!(0)));
     assert_eq!((&answer["maxFrame"], &answer["gen"]), (&json!(1048576), &json!(1)));
     assert!(matches!(c.hello("A", &[]).await, Err(e) if e == "BAD_SHAPE"));
@@ -514,4 +519,141 @@ async fn a_module_that_does_not_read_is_disconnected() {
         let _ = tokio::time::timeout(Duration::from_millis(100), write).await;
     }
     assert!(matches!(a.end().await, End::Failed(m) if m.contains("does not read")));
+}
+
+/// Like `ready`, for the format `bytes/1` at every port.
+async fn with_attachments(w: &World, module: &'static str) -> Client {
+    let mut c = w.connect(module).await;
+    let all = json!(["text", "json", "bytes/1"]);
+    let (inputs, outputs) = if module == "A" {
+        (json!({"p": all}), json!({"x": all, "free": all}))
+    } else {
+        (json!({"q": all}), json!({"y": all}))
+    };
+    let hello =
+        json!({"major": 1, "minor": 0, "features": ["bytes/1"], "in": inputs, "out": outputs});
+    c.ask("hello", hello).await.unwrap();
+    c
+}
+
+#[tokio::test]
+async fn attachments_are_stored_sent_and_read_over_the_connection() {
+    let w = world();
+    let (mut a, mut b) = (with_attachments(&w, "A").await, with_attachments(&w, "B").await);
+    let contents: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let begun = a.ask("begin", json!({"size": contents.len()})).await.unwrap();
+    let handle = begun["attachment"].clone();
+    // All at once: requests about attachments are carried out in order.
+    for (i, chunk) in contents.chunks(65_536).enumerate() {
+        let offset = i * 65_536;
+        let put = json!({"attachment": handle, "offset": offset, "data": to_base64(chunk)});
+        a.submit("put", put).await;
+    }
+    let message = json!({"data": {"k": handle}, "type": {"k": "bytes/1"}});
+    let mut p = a.command(1, json!(null));
+    p["send"] = json!({"out": "x", "value": message});
+    let id = a.submit("apply", p).await;
+    for _ in 0..3 {
+        let answer = a.frame().await.unwrap();
+        assert!(answer.get("ok").is_some(), "{answer}");
+        assert!(answer["id"].as_u64().unwrap() <= id);
+    }
+
+    b.until(|g| g["ready"] == json!(["q"])).await;
+    let head = b.ask("peek", json!({"in": "q"})).await.unwrap();
+    assert_eq!((&head["data"]["k"], &head["type"]["k"]), (&handle, &json!("bytes/1")));
+    let part = json!({"attachment": handle, "offset": 65_530, "length": 65_536});
+    let read = b.ask("read", part.clone()).await.unwrap();
+    let expected = json!({"data": to_base64(&contents[65_530..]), "size": 70_000});
+    assert_eq!((&read["data"], &read["size"]), (&expected["data"], &expected["size"]));
+    let mut p = b.command(1, json!(null));
+    p["take"] = head["token"].clone();
+    p["hold"] = json!([handle]);
+    b.ask("apply", p).await.unwrap();
+    assert_eq!(b.ask("get", json!({})).await.unwrap()["held"], json!([handle]));
+    b.ask("read", part.clone()).await.unwrap();
+    // The next process still holds it, and can give it up.
+    let mut b = with_attachments(&w, "B").await;
+    b.ask("read", part.clone()).await.unwrap();
+    let mut p = b.command(2, json!(null));
+    p["hold"] = json!([]);
+    b.ask("apply", p).await.unwrap();
+    assert_eq!(b.ask("read", part).await, Err("DENIED".into()));
+}
+
+#[tokio::test]
+async fn features_have_to_be_agreed_on() {
+    let w = world();
+    let mut a = w.ready("A").await;
+    for (op, p) in [
+        ("begin", json!({"size": 1})),
+        ("put", json!({"attachment": "", "offset": 0, "data": ""})),
+        ("read", json!({"attachment": "", "offset": 0, "length": 1})),
+    ] {
+        assert_eq!(a.ask(op, p).await, Err("UNSUPPORTED".into()));
+    }
+    let mut p = a.command(1, json!(null));
+    p["hold"] = json!([]);
+    assert_eq!(a.ask("apply", p).await, Err("BAD_SHAPE".into()));
+    let now = a.ask("get", json!({})).await.unwrap();
+    assert!(now.get("held").is_none() && now.get("action").is_none());
+
+    let mut a = with_attachments(&w, "A").await;
+    for p in [
+        json!({"attachment": "", "offset": 0, "data": "a"}),
+        json!({"attachment": "", "offset": 0, "data": [1]}),
+        json!({"attachment": "", "offset": -1, "data": ""}),
+    ] {
+        assert_eq!(a.ask("put", p).await, Err("BAD_SHAPE".into()));
+    }
+    for length in [0, 65_537] {
+        let p = json!({"attachment": "", "offset": 0, "length": length});
+        assert_eq!(a.ask("read", p).await, Err("BAD_SHAPE".into()));
+    }
+
+    // Using the format without knowing the feature is a mistake, and so is a
+    // package with actions whose program does not know them.
+    let hello = |format: &str, features: Value| {
+        let (inputs, outputs) = (json!({"q": [format]}), json!({"y": ["json"]}));
+        json!({"major": 1, "minor": 0, "features": features, "in": inputs, "out": outputs})
+    };
+    let mut b = w.connect("B").await;
+    assert_eq!(b.ask("hello", hello("bytes/1", json!([]))).await, Err("BAD_SHAPE".into()));
+    let mut b = w.connect_as("B", true).await;
+    assert_eq!(b.ask("hello", hello("text", json!([]))).await, Err("BAD_SHAPE".into()));
+}
+
+#[tokio::test]
+async fn an_action_expires_only_until_a_process_knows_it() {
+    let w = world();
+    let mut b = w.connect_as("B", true).await;
+    b.hello("B", &["actions/1"]).await.unwrap();
+    assert_eq!(b.ask("get", json!({})).await.unwrap()["action"], Value::Null);
+    let request = |name: &str| Change::Request {
+        module: "B".into(),
+        action: name.into(),
+        values: json!({"n": 1}),
+        within: Some(1),
+    };
+    let ask = async |name: &str| {
+        let change = request(name);
+        w.engine.call(move |e| e.control(None, &change, json!({}))).await.unwrap().unwrap();
+    };
+    ask("first").await;
+    ask("second").await;
+    let now = b.until(|g| !g["action"].is_null()).await;
+    assert_eq!(
+        (&now["action"]["name"], &now["action"]["values"]),
+        (&json!("first"), &json!({"n": 1}))
+    );
+    // Both are late now. The process has the first one and may finish it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let mut p = b.command(1, json!("done"));
+    p["take"] = now["action"]["token"].clone();
+    b.ask("apply", p).await.unwrap();
+    assert_eq!(b.ask("get", json!({})).await.unwrap()["action"], Value::Null);
+    let records = w.engine.call(|e| e.store().action_records(None, 9)).await.unwrap().unwrap();
+    let states: Vec<&str> = records.iter().map(|r| r.state.as_str()).collect();
+    assert_eq!(states, ["expired", "done"]);
+    assert_eq!(w.engine.call(|e| e.counters().missed).await.unwrap(), 0);
 }

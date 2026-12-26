@@ -5,16 +5,59 @@ mod common;
 use common::*;
 use dolly_store::{Change, Commit, Fault, Limits, Operation, Store, StoreError};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
 /// before and after a failure.
-const ACTIONS: [&str; 6] = ["commit", "publish", "receive", "consume", "pause", "reconnect"];
+const ACTIONS: [&str; 15] = [
+    "commit",
+    "publish",
+    "receive",
+    "consume",
+    "pause",
+    "reconnect",
+    "request",
+    "carry out",
+    "expire",
+    "begin attachment",
+    "chunk",
+    "send attachment",
+    "last reader of attachment",
+    "delete chunks",
+    "generation",
+];
 
 /// Brings a new store to the moment before `action`.
 fn prepare(dir: &Scratch, action: &str) -> Store {
     let mut s = create(dir, &branching(), &small());
+    match action {
+        "carry out" | "expire" => {
+            let within = (action == "expire").then_some(0);
+            request(&mut s, within).unwrap();
+            return s;
+        }
+        "chunk" => {
+            s.begin_attachment("A", 1, 10).unwrap();
+            return s;
+        }
+        "send attachment" | "generation" => {
+            attach(&mut s, "A", b"contents");
+            return s;
+        }
+        "last reader of attachment" | "delete chunks" => {
+            attach(&mut s, "B", b"contents");
+            send_attachment(&mut s).unwrap();
+            settle(&mut s);
+            consume(&mut s, "C", "p");
+            if action == "delete chunks" {
+                consume(&mut s, "D", "p");
+            }
+            return s;
+        }
+        _ => {}
+    }
     offer(&mut s, "A", "x", 1).unwrap();
     if action != "publish" {
         assert_eq!(step(&mut s, "A"), "T/A.x");
@@ -30,9 +73,45 @@ fn prepare(dir: &Scratch, action: &str) -> Store {
     s
 }
 
+fn request(s: &mut Store, within: Option<u64>) -> Result<(), StoreError> {
+    let (module, action) = ("C".into(), "tidy".into());
+    let op = Operation { id: "op".into(), request: json!(1) };
+    let change = Change::Request { module, action, values: json!({}), within };
+    s.control(Some(&op), &change, json!({})).map(drop)
+}
+
+/// A or B sends the attachment that it has stored.
+fn send_attachment(s: &mut Store) -> Result<(), StoreError> {
+    let module = if s.held_now("A").is_empty() { "B" } else { "A" };
+    let handle = s.held_now(module).remove(0);
+    let send = Some(("x".into(), with_attachment(&handle)));
+    let c = Commit { send, ..next(s, module) };
+    s.commit(module, &c).map(drop)
+}
+
 fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
     match action {
         "commit" => offer(s, "A", "x", 2).map(drop),
+        "request" => request(s, None),
+        "carry out" => {
+            let token = s.action("C").unwrap().token.clone();
+            let c = Commit { take: Some(token), ..next(s, "C") };
+            s.commit("C", &c).map(drop)
+        }
+        "expire" => s.expire_actions(&BTreeSet::new()).map(drop),
+        "begin attachment" => s.begin_attachment("A", 1, 10).map(drop),
+        "chunk" => {
+            let handle = s.held_now("A").remove(0);
+            s.put_chunk("A", 1, &handle, 0, b"0123456789")
+        }
+        "send attachment" => send_attachment(s),
+        "last reader of attachment" => {
+            let token = s.head("D", "p")?.unwrap().token.clone();
+            let c = Commit { take: Some(token), ..next(s, "D") };
+            s.commit("D", &c).map(drop)
+        }
+        "delete chunks" => s.collect_garbage().map(drop),
+        "generation" => s.start_generation("A").map(drop),
         "publish" => s.exchange("A", 1).map(drop),
         "receive" => s.exchange("C", 1).map(drop),
         // The last reader: removes the delivery and the message, and answers.
@@ -61,6 +140,7 @@ fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
                 limits: Limits::default(),
                 identities: identities(&g),
                 graph: Box::new(g),
+                discard: false,
             };
             s.control(None, &change, json!({})).map(drop)
         }
@@ -83,6 +163,12 @@ fn contents(path: &Path) -> String {
         "last_source",
         "loop",
         "operation",
+        "history",
+        "action",
+        "attachment",
+        "chunk",
+        "mention",
+        "holder",
     ] {
         let mut statement = db.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
         let columns = statement.column_count();
@@ -169,7 +255,7 @@ fn a_process_that_dies_at_any_step_leaves_one_of_two_states() {
 #[test]
 fn child_process() {
     let Ok(fault) = std::env::var("DOLLY_FAULT") else { return };
-    let (action, step) = fault.split_once(' ').unwrap();
+    let (action, step) = fault.rsplit_once(' ').unwrap();
     let file = std::env::var("DOLLY_FAULT_FILE").unwrap();
     let mut s = Store::open(Path::new(&file)).unwrap();
     s.inject(Some(Fault { step: step.parse().unwrap(), abort: true }));

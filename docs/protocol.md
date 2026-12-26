@@ -34,6 +34,7 @@ process lives:
   "connected": {"in": ["x"], "out": []},
   "run": "e-51b7a2c4",
   "values": {"factor": 2, "enabled": true},
+  "actions": ["recount"],
   "services": {"scale": {"host": "127.0.0.1", "port": 17800, "protocol": "scale-1", "timeout_ms": 3000}},
   "folders": {"photos": "/folders/photos"},
   "secrets": {"token": 5},
@@ -50,6 +51,7 @@ process lives:
 | `connected` | Those of the module's ports that are connected |
 | `run` | Identity of this run of the host. All modules of an instance see the same value, and it changes when the host is started again |
 | `values` | All parameters |
+| `actions` | Names of the actions the package declares. The program must be able to carry out each of them |
 | `services` | Bound services by role, with `host` and `port`, or `path`. Roles without a service are absent |
 | `folders` | Paths of the folders the module was given, by role |
 | `secrets` | By role, the number of an open descriptor from which the secret can be read to its end |
@@ -95,7 +97,8 @@ The module sends requests, and the host answers each of them once:
 `id` is a positive integer that is not in use by an unanswered request. Answers
 may arrive in a different order than the requests. At most 8 requests may be
 unanswered, and only one of them may be `apply`. A request beyond that is refused
-with `BUSY`.
+with `BUSY`. Requests about [attachments](#attachments) and `apply` are carried out
+in the order in which they were sent.
 
 `p` is always present. Unknown fields are refused with `BAD_SHAPE`. `message` is
 for people; decide by `code`.
@@ -132,8 +135,14 @@ the formats the module reads, and for each output the formats it may send.
 | `minor` | The lower of both numbers. If `major` differs, the connection is closed |
 | `features` | The features both sides know. Use nothing that is not listed |
 | `gen` | Generation: number of this process of the module. Needed in `apply` |
-| `rev` | Version of the connections between modules. Needed in `apply` |
+| `rev` | Version of the connections between modules when this process was started. Needed in `apply`. If the connections change later in a way that concerns this module, it gets a new process |
 | `maxValue`, `maxState` | Largest message and state in bytes, as compact JSON |
+
+| Feature | Meaning |
+|---|---|
+| `events/1` | The host may send [notices](#notices) |
+| `actions/1` | The module can carry out [actions](#actions). Required if its package declares any |
+| `bytes/1` | The module can use [attachments](#attachments). Required if a port lists the format `bytes/1` |
 
 ### `get`
 
@@ -148,6 +157,8 @@ the formats the module reads, and for each output the formats it may send.
 | `writable` | Outputs that accept any message of permitted size right now |
 | `due` | Time of the pending alarm in milliseconds on a clock of the host, or `null` |
 | `alarm` | Number of the last alarm that rang, 0 at first |
+| `action` | With `actions/1`: the next [action](#actions), or `null` |
+| `held` | With `bytes/1`: handles of the [attachments](#attachments) the module holds |
 
 ### `peek`
 
@@ -184,8 +195,9 @@ the sending of another. Everything takes effect together or not at all.
 |---|---|
 | `n` | `v` + 1 |
 | `state` | The new state. Always required |
-| `take` | Token of the message to consume. Leave it out to consume nothing |
+| `take` | Token of the message or action to consume. Leave it out to consume nothing |
 | `send` | A [message](#messages) and its output. Leave it out to send nothing |
+| `hold` | With `bytes/1`: handles of all [attachments](#attachments) the module wants to be able to read from now on, at most 256. Leave it out to change nothing |
 
 The answer contains the new `v` and `staged`: a name for the message sent, or
 `null`. It is given only after the step has reached the storage device.
@@ -243,6 +255,56 @@ It is never necessary, because the host notices by itself.
 `{}` ends the connection: open requests are answered first, then this one. Then
 end the process with status 0. The module counts as finished.
 
+## Actions
+
+An **action** is something an operator asks one module to do, such as clearing a
+cache. The package manifest [declares](files.md#actions) which ones exist. With the
+feature `actions/1`, `get` contains the next one:
+
+```json
+{"action": {"token": "41d7…", "name": "recount", "values": {"from": 0}}}
+```
+
+`values` contains every declared field, with its default if the operator gave no
+other value. Carry the action out and finish it with `apply`, with its token as
+`take`. So it is finished together with the change of the state, exactly once. If
+the process ends before, the next process gets the action again. If there are
+several, they come one after the other.
+
+An operator can limit the time in which a module has to get the action. Once a
+process has got it from `get`, the action does not expire any more.
+
+## Attachments
+
+An **attachment** is contents that are too large for a message, such as an image,
+up to 1 GiB. It is stored in the database of the instance. A text, its **handle**,
+stands for it in messages and in the state. In a message, the entry with the handle
+has the format `bytes/1`:
+
+```json
+{"data": {"photo": "5f3a…"}, "type": {"photo": "bytes/1"}}
+```
+
+A handle by itself permits nothing. A module can read an attachment
+
+- while the message that brought it is the first one of an input that reads
+  `bytes/1`,
+- while the module **holds** it.
+
+A module holds what it has just stored, until it sends it or its process ends, and
+everything that the last `hold` of an `apply` contained, also after a restart. It can
+only send and hold what it can read. When no message refers to an attachment and no
+module holds it, it is deleted.
+
+| Request | Meaning |
+|---|---|
+| `begin` | `{"size": 70000}` announces an attachment and returns its handle as `attachment` |
+| `put` | `{"attachment": "5f3a…", "offset": 0, "data": "…"}` stores the next chunk. `data` is Base64 with padding. Every chunk has 65 536 bytes, only the last one has fewer. The attachment is complete with its last byte. Storing the same chunk again is harmless |
+| `read` | `{"attachment": "5f3a…", "offset": 0, "length": 65536}` returns `data`, up to that many bytes, and `size`, that of the whole attachment. `length` is at most 65 536 |
+
+At most 16 attachments may be stored without being sent or held. Beyond that,
+`begin` is refused with `DENIED`.
+
 ## Notices
 
 If both sides know the feature `events/1`, the host sends frames nobody asked for:
@@ -278,18 +340,18 @@ If a request is refused, nothing was changed.
 
 | Code | Try again? | Meaning |
 |---|---|---|
-| `WOULD_BLOCK` | yes | The queue of the output is full. Wait until it is in `writable`, then repeat the same command |
+| `WOULD_BLOCK` | yes | The queue of the output is full, or its connections are being changed. Wait until it is in `writable`, then repeat the same command. For attachments: there is no room at the moment |
 | `BUSY` | yes | Too many open requests, or the storage is not available right now. Wait a little, longer each time, then repeat the same command |
 | `VERSION` | no | `n` is not `v` + 1. Call `get` |
 | `CONFLICT` | no | `n` was already used for a different command |
-| `NOT_HEAD` | no | `take` is not the first message of an input. Call `peek` |
+| `NOT_HEAD` | no | `take` is neither the first message of an input nor the next action. Call `get` |
 | `FENCED` | no | A newer process of this module exists. End |
 | `WRONG_REV` | no | The connections have another version. End |
 | `NO_ROUTE` | no | The output is not connected |
-| `DENIED` | no | No such port in this module |
+| `DENIED` | no | The module has no such port, may not read such an attachment, or stored too many without using them |
 | `BAD_SHAPE` | no | A field is absent, unknown or wrong |
-| `TOO_LARGE` | no | State or message exceeds its limit |
-| `UNSUPPORTED` | no | Unknown operation |
+| `TOO_LARGE` | no | State, message or attachment exceeds its limit |
+| `UNSUPPORTED` | no | Unknown operation, or its feature was not agreed on |
 
 ## A minimal module
 

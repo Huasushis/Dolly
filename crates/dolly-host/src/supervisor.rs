@@ -1,18 +1,17 @@
 //! Keeps the process of one module running.
 
-use crate::engine::{Handle, Seat};
+use crate::engine::{Handle, Seat, View};
 use crate::forward::Reach;
+use crate::grants::Prepared;
 use crate::logs::ModuleLog;
 use crate::process::{self, Launch, Method, Remains, Running};
 use crate::resources::{MEASURE_EVERY, Usage, usage};
 use crate::session::{self, End, Peer};
-use dolly_config::deploy::Grants;
 use dolly_config::manifest::Start;
 use dolly_config::{Installed, ResolvedModule};
 use dolly_wire::start::{Connected, StartConfig};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
@@ -53,16 +52,55 @@ pub struct ModuleStatus {
     /// Failures within the current window.
     pub failures: usize,
     pub last_error: Option<String>,
+    /// There is no process, and there will be none until the worker says so.
+    #[serde(skip)]
+    pub suspended: bool,
 }
 
-#[derive(Debug)]
+impl ModuleStatus {
+    pub fn new(on_demand: bool) -> ModuleStatus {
+        ModuleStatus {
+            phase: if on_demand { Phase::Asleep } else { Phase::Starting },
+            generation: 0,
+            pid: None,
+            failures: 0,
+            last_error: None,
+            suspended: false,
+        }
+    }
+}
+
+/// Everything that a change of the configuration can change about a module.
+/// Applies from the next process on.
+pub struct Assignment {
+    pub package: Installed,
+    pub module: ResolvedModule,
+    pub cfg: u64,
+    /// Version of the connections.
+    pub rev: u64,
+    pub connected: Connected,
+    pub given: Prepared,
+}
+
+impl Assignment {
+    pub fn is_on_demand(&self) -> bool {
+        self.package.manifest.run.start == Start::OnDemand
+    }
+}
+
 pub enum Directive {
     /// End the current process, if any, and start a new one.
     Restart,
     /// End the current process and keep the module stopped.
     Quarantine,
-    /// Use other parameters from the next process on.
-    Configure(Box<ResolvedModule>, u64),
+    Assign(Box<Assignment>),
+    /// End the current process and do not start another one.
+    Suspend,
+    /// The opposite of `Suspend`. A quarantined or finished module stays that
+    /// way unless `revive` is set.
+    Continue {
+        revive: bool,
+    },
 }
 
 /// What the rest of the worker sees of a supervisor.
@@ -79,6 +117,14 @@ pub struct Supervised {
 pub type Services = BTreeMap<String, Arc<Mutex<Reach>>>;
 
 impl Supervised {
+    /// Ends a suspension, if there is one or one was asked for.
+    pub fn resume(&self, revive: bool) {
+        // Not only by the supervisor, later. Otherwise the next change could
+        // take what is left of this suspension for its own.
+        self.status.lock().expect("no panic while held").suspended = false;
+        let _ = self.directives.send(Directive::Continue { revive });
+    }
+
     /// What the current processes of the module use.
     pub fn usage(&self) -> Usage {
         let pid = self.status.lock().expect("no panic while held").pid;
@@ -89,26 +135,26 @@ impl Supervised {
     pub fn is_quiet(&self) -> bool {
         match self.status.lock().expect("no panic while held").phase {
             Phase::Finished | Phase::Quarantined | Phase::Stopped => true,
-            Phase::Asleep => self.seat.view.borrow().ready.is_empty(),
+            Phase::Asleep => !has_work(&self.seat.view.borrow()),
             Phase::Ready => self.seat.is_waiting(),
             Phase::Starting | Phase::Backoff => false,
         }
     }
 }
 
+/// Whether an on-demand module without a process needs one.
+fn has_work(view: &View) -> bool {
+    !view.ready.is_empty() || view.action.is_some()
+}
+
 pub struct Supervisor {
     pub engine: Handle,
+    pub seat: Arc<Seat>,
     pub name: String,
     pub mid: String,
-    pub package: Installed,
-    pub module: ResolvedModule,
-    pub cfg: u64,
+    pub assigned: Assignment,
     pub run: String,
     pub method: Method,
-    pub grants: Grants,
-    pub listeners: BTreeMap<String, Arc<TcpListener>>,
-    pub reach: Services,
-    pub connected: Connected,
     pub data: PathBuf,
     pub cache: PathBuf,
     pub log: Arc<ModuleLog>,
@@ -132,6 +178,7 @@ enum Exit {
 enum Intent {
     Restart,
     Quarantine,
+    Suspend,
     Stop,
 }
 
@@ -144,14 +191,10 @@ impl Supervisor {
         self.engine.progress.notify_waiters();
     }
 
-    fn on_demand(&self) -> bool {
-        self.package.manifest.run.start == Start::OnDemand
-    }
-
     pub async fn run(mut self) {
         let mut failures: VecDeque<Instant> = VecDeque::new();
-        while !*self.stop.borrow() {
-            if self.on_demand() && !self.wait_for_input().await {
+        while !self.is_over() {
+            if self.assigned.is_on_demand() && !self.wait_for_input().await {
                 continue;
             }
             let exit = self.run_once().await;
@@ -160,11 +203,10 @@ impl Supervisor {
                 self.log.host(&format!("processes {left:?} could not be ended"));
             }
             match exit {
-                Exit::Finished if self.on_demand() => {}
+                Exit::Finished if self.assigned.is_on_demand() => {}
                 Exit::Finished => {
                     self.log.host("finished");
-                    self.enter(Phase::Finished, |s| s.pid = None);
-                    self.idle_until_restart().await;
+                    self.idle_until_restart(Phase::Finished).await;
                     failures.clear();
                 }
                 Exit::Asked(Intent::Quarantine) => {
@@ -172,6 +214,10 @@ impl Supervisor {
                     failures.clear();
                 }
                 Exit::Asked(Intent::Restart) => failures.clear(),
+                Exit::Asked(Intent::Suspend) => {
+                    self.enter(Phase::Starting, |s| s.pid = None);
+                    self.suspend().await;
+                }
                 Exit::Asked(Intent::Stop) => break,
                 Exit::Failed(reason) => {
                     self.log.host(&format!("failed: {reason}"));
@@ -187,7 +233,7 @@ impl Supervisor {
                     if count >= MAX_FAILURES {
                         self.enter(Phase::Quarantined, note);
                         self.log.host(&format!("quarantined after {count} failures"));
-                        self.idle_until_restart().await;
+                        self.idle_until_restart(Phase::Quarantined).await;
                         failures.clear();
                     } else {
                         self.enter(Phase::Backoff, note);
@@ -201,47 +247,92 @@ impl Supervisor {
         self.enter(Phase::Stopped, |s| s.pid = None);
     }
 
-    /// The next stop or directive. Changed parameters are stored on the way.
+    /// Whether the worker stops, or has removed this module and dropped its end
+    /// of the channel.
+    fn is_over(&self) -> bool {
+        *self.stop.borrow() || self.directives.is_closed()
+    }
+
+    /// The next stop or directive. Assignments are stored on the way.
     /// Nothing is lost if this is dropped before it returns.
     async fn asked(&mut self) -> Intent {
         loop {
             tokio::select! {
                 _ = self.stop.wait_for(|s| *s) => return Intent::Stop,
-                Some(directive) = self.directives.recv() => match directive {
+                directive = self.directives.recv() => match directive {
+                    None => return Intent::Stop,
+                    Some(directive) => match directive {
                     Directive::Restart => return Intent::Restart,
                     Directive::Quarantine => return Intent::Quarantine,
-                    Directive::Configure(module, cfg) => {
-                        self.module = *module;
-                        self.cfg = cfg;
+                    Directive::Suspend => return Intent::Suspend,
+                    Directive::Assign(new) => self.assigned = *new,
+                    Directive::Continue { .. } => {}
                     }
                 }
             }
         }
     }
 
-    /// Returns `true` when an input has a waiting message.
+    /// Waits without a process until the worker has changed what it wants to
+    /// change, or has given up. Returns whether the module should be revived.
+    async fn suspend(&mut self) -> bool {
+        self.set_suspended(true);
+        let revive = loop {
+            tokio::select! {
+                _ = self.stop.wait_for(|s| *s) => break false,
+                directive = self.directives.recv() => match directive {
+                    Some(Directive::Assign(new)) => self.assigned = *new,
+                    Some(Directive::Continue { revive }) => break revive,
+                    // The worker accepts no such request while it changes something.
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        };
+        self.set_suspended(false);
+        revive
+    }
+
+    fn set_suspended(&self, suspended: bool) {
+        self.status.lock().expect("no panic while held").suspended = suspended;
+        self.engine.progress.notify_waiters();
+    }
+
+    /// Returns `true` when there is something to do.
     async fn wait_for_input(&mut self) -> bool {
         self.enter(Phase::Asleep, |s| s.pid = None);
-        let mut view = self.engine.seat(&self.name).view.subscribe();
+        let mut view = self.seat.view.subscribe();
         let asked = tokio::select! {
-            r = view.wait_for(|v| !v.ready.is_empty()) => return r.is_ok(),
+            r = view.wait_for(has_work) => return r.is_ok(),
             asked = self.asked() => asked,
         };
-        if asked == Intent::Quarantine {
-            self.isolate().await;
-        }
+        self.follow(asked).await;
         false
+    }
+
+    /// Reacts to a directive while there is no process.
+    async fn follow(&mut self, asked: Intent) {
+        match asked {
+            Intent::Quarantine => self.isolate().await,
+            Intent::Suspend => drop(self.suspend().await),
+            Intent::Restart | Intent::Stop => {}
+        }
     }
 
     async fn isolate(&mut self) {
         self.log.host("quarantined by an operator");
-        self.enter(Phase::Quarantined, |s| s.pid = None);
-        self.idle_until_restart().await;
+        self.idle_until_restart(Phase::Quarantined).await;
     }
 
-    async fn idle_until_restart(&mut self) {
-        while self.asked().await == Intent::Quarantine {
-            self.enter(Phase::Quarantined, |_| ());
+    async fn idle_until_restart(&mut self, phase: Phase) {
+        self.enter(phase, |s| s.pid = None);
+        loop {
+            match self.asked().await {
+                Intent::Quarantine => self.enter(Phase::Quarantined, |_| ()),
+                Intent::Suspend if self.suspend().await => break,
+                Intent::Suspend if !self.is_over() => {}
+                Intent::Suspend | Intent::Restart | Intent::Stop => break,
+            }
         }
         self.status.lock().expect("no panic while held").failures = 0;
     }
@@ -258,9 +349,7 @@ impl Supervisor {
             () = sleep(pause) => return false,
             asked = self.asked() => asked,
         };
-        if asked == Intent::Quarantine {
-            self.isolate().await;
-        }
+        self.follow(asked).await;
         true
     }
 
@@ -279,20 +368,21 @@ impl Supervisor {
             Ok(Err(e)) => return Exit::Failed(e.to_string()),
             Err(_) => return Exit::Asked(Intent::Stop),
         };
-        self.engine.seat(&self.name).update(|v| v.stopping = false);
+        self.seat.update(|v| v.stopping = false);
         self.enter(Phase::Starting, |s| s.generation = generation);
         let config = StartConfig {
             format: 1,
             module: self.name.clone(),
             mid: self.mid.clone(),
-            package: self.module.package.clone(),
-            release: self.module.release.clone(),
-            state_format: self.module.state_format,
-            cfg: self.cfg,
-            start: if self.on_demand() { "on-demand" } else { "resident" }.into(),
-            connected: self.connected.clone(),
+            package: self.assigned.module.package.clone(),
+            release: self.assigned.module.release.clone(),
+            state_format: self.assigned.module.state_format,
+            cfg: self.assigned.cfg,
+            start: if self.assigned.is_on_demand() { "on-demand" } else { "resident" }.into(),
+            connected: self.assigned.connected.clone(),
             run: self.run.clone(),
-            values: self.module.values.clone(),
+            values: self.assigned.module.values.clone(),
+            actions: self.assigned.package.manifest.actions.keys().cloned().collect(),
             services: BTreeMap::new(),
             folders: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -300,11 +390,11 @@ impl Supervisor {
         };
         let launch = Launch {
             method: &self.method,
-            package: &self.package,
+            package: &self.assigned.package,
             config,
-            grants: &self.grants,
-            listeners: &self.listeners,
-            reach: &self.reach,
+            grants: &self.assigned.given.grants,
+            listeners: &self.assigned.given.listeners,
+            reach: &self.assigned.given.reach,
             data: &self.data,
             cache: &self.cache,
         };
@@ -344,7 +434,9 @@ impl Supervisor {
             let peer = Peer {
                 module: self.name.clone(),
                 generation,
-                ports: self.package.manifest.ports.clone(),
+                rev: self.assigned.rev,
+                ports: self.assigned.package.manifest.ports.clone(),
+                has_actions: !self.assigned.package.manifest.actions.is_empty(),
             };
             tokio::spawn(async move {
                 let greeted = move |negotiated: bool| {
@@ -417,7 +509,7 @@ impl Supervisor {
             if let Some(asked) = asked {
                 intent = Some(asked);
                 if end.is_none() && status.is_none() {
-                    self.engine.seat(&self.name).update(|v| v.stopping = true);
+                    self.seat.update(|v| v.stopping = true);
                     // A module that cannot be told is asked with a signal.
                     let told = *events.lock().expect("no panic while held");
                     let grace = if told { STOP_GRACE } else { Duration::ZERO };
