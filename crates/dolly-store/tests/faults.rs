@@ -11,7 +11,9 @@ use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
 /// before and after a failure.
-const ACTIONS: [&str; 21] = [
+const ACTIONS: [&str; 23] = [
+    "set current",
+    "publish current",
     "commit",
     "publish",
     "paced publish",
@@ -53,6 +55,11 @@ fn prepare(dir: &Scratch, action: &str) -> Store {
     }
     let mut s = create(dir, &branching(), &small());
     match action {
+        "set current" => return s,
+        "publish current" => {
+            perform(&mut s, "set current").unwrap();
+            return s;
+        }
         "confirm restart" => {
             let (op, pending) = restart();
             s.control(Some(&op), &Change::Note, pending).unwrap();
@@ -130,6 +137,15 @@ fn send_attachment(s: &mut Store) -> Result<(), StoreError> {
 
 fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
     match action {
+        "set current" => {
+            let c = Commit {
+                current: [("x".into(), json!(21))].into(),
+                send: Some(("x".into(), message(3))),
+                ..next(s, "A")
+            };
+            s.commit("A", &c).map(drop)
+        }
+        "publish current" => s.exchange("A", 1).map(drop),
         "commit" => offer(s, "A", "x", 2).map(drop),
         "confirm restart" => {
             let (op, pending) = restart();

@@ -202,6 +202,28 @@ def measure(step):
 
 [双向示例](../examples/packages/relay/main.py)只发起一次交流，重启后从上次保存的状态继续。需要先消费、以后再发送时，给待处理状态设上限，并明确饱和时的行为。输出可写通知不负责定时。回路之外的独立状态报告请使用独立输出，避免慢读者阻塞同一次发布。
 
+## 反复读取输入的当前值
+
+两支温度计的输出可以接到显示器的同一个输入。各自保留最新读数。即使两支都报 21 度也能区分来源。使用原有端口和接线即可。
+
+```python
+# 温度计的处理函数里
+step.set_current("reading", 21)
+
+# 显示器里
+@display.on_change("readings")
+def redraw(step):
+    step.state = [r["value"] for r in step.current("readings")]
+```
+
+任何处理函数都能读取。一个步骤内对同一个输入的多次读取返回同一份快照。启动时已有可读的值，或者之后发生了变化，才会调用变化处理函数。最后一个值被撤回也算变化。要在启动时处理空输入，可在 `on_start` 中主动读一次。连续变化可以合并，必须逐条处理的内容仍应发送消息。
+
+把值设为 `None` 可以撤回。重复写同一值不会再通知。后来接入也能读到已发布的值。进程重启后值还在。需要判断是否过时时，请在值里带上时间。仅改变值不会启动休眠的按需模块。
+
+接收消息时，Python 和 JavaScript 用 `step.source`，Rust 用 `step.source()` 查看直接发送者及其输出的两个标识。同一个接收者可以将它们和当前值中的 `source` 比较。标识不包含图里的名字。旧宿主不提供这项功能。
+
+JavaScript 对应的调用是 `step.setCurrent`、`await step.current` 和 `module.onChange`，Rust 是 `step.set_current`、`step.current` 和 `module.on_change`。限制和通知规则见[当前值协议](protocol.md#current)。
+
 ## 状态
 
 `step.state` 可以是任何 JSON 值，最大 256 KiB，首次启动时是 `None`。可以就地修改，也可以赋新值。它在重启、崩溃和更新包之后仍然保留。

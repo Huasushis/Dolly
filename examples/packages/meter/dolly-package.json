@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "meter",
-  "release": "1.0.2",
+  "release": "1.0.3",
   "summary": "Sends a running total, a fixed number of times per run or without end",
   "stateFormat": 1,
   "run": {"runtime": "python", "entry": "main.py"},

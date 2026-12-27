@@ -440,3 +440,70 @@ fn waiting_to_change_a_rate_earns_credit_at_the_old_rate() {
     let wait = worker.join().unwrap();
     assert!(wait + released.elapsed() >= Duration::from_millis(199));
 }
+
+#[test]
+fn replacing_a_value_uses_one_turn_and_does_not_discard_an_event() {
+    let dir = Scratch::new();
+    let mut s = create(&dir, &pair(1, 10), &small());
+    at(&mut s, 0);
+    let put = |s: &mut Store, n: u64| {
+        let c = Commit { current: [("o".into(), json!(n))].into(), ..next(s, "A") };
+        s.commit("A", &c).unwrap();
+    };
+    put(&mut s, 1);
+    assert_eq!(step(&mut s, "A"), "V/A.o");
+    assert_eq!(balance(&s), (0, 10, 1));
+    put(&mut s, 2);
+    put(&mut s, 3);
+    assert_eq!(s.levels().unwrap().pending_values, ["A.o"]);
+    assert!(!s.levels().unwrap().is_drained());
+    assert!(matches!(s.blocked()["A.o"][0], Obstacle::Pace { .. }));
+    assert_eq!(&*s.current("B", "i").unwrap()[0].body, "1");
+    assert_eq!(s.next_paced_exchange(), Some(Duration::from_millis(10)));
+    pause(&mut s, "A", true);
+    at(&mut s, 10);
+    assert_eq!(step(&mut s, "A"), "paused");
+    pause(&mut s, "A", false);
+    assert_eq!(step(&mut s, "A"), "V/A.o");
+    assert_eq!(balance(&s), (0, 10, 2));
+    assert_eq!(&*s.current("B", "i").unwrap()[0].body, "3");
+    assert_eq!(&*s.current("C", "copy").unwrap()[0].body, "3");
+    // A newer value cannot overtake or erase the queued message.
+    offer(&mut s, "A", "o", 7).unwrap();
+    put(&mut s, 4);
+    pause(&mut s, "B", true);
+    at(&mut s, 20);
+    assert_eq!(step(&mut s, "A"), "T/A.o");
+    at(&mut s, 30);
+    assert_eq!(step(&mut s, "A"), "V/A.o");
+    assert!(s.current("B", "i").unwrap().is_empty());
+    pause(&mut s, "B", false);
+    assert_eq!(&*s.current("B", "i").unwrap()[0].body, "4");
+    assert_eq!(step(&mut s, "B"), "R/H/B.i");
+    assert_eq!(consume(&mut s, "B", "i").message, message(7));
+    assert_eq!(balance(&s), (0, 10, 4));
+    s.audit().unwrap();
+}
+
+#[test]
+fn finite_credit_also_bounds_current_changes() {
+    let dir = Scratch::new();
+    let mut g = serde_json::to_value(pair(1, 10)).unwrap();
+    g["feedback"] = json!([{"members":["A","B"],"budget":1}]);
+    let mut s = create(&dir, &graph(g), &small());
+    for n in 1..=2 {
+        let c = Commit { current: [("o".into(), json!(n))].into(), ..next(&s, "A") };
+        s.commit("A", &c).unwrap();
+        assert_eq!(step(&mut s, "A"), if n == 1 { "V/A.o" } else { "idle" });
+    }
+    assert!(matches!(s.blocked()["A.o"][0], Obstacle::Budget { .. }));
+    assert_eq!(s.levels().unwrap().loops[0].1, 0);
+    s.control(
+        None,
+        &Change::Refill { members: vec!["A".into(), "B".into()], budget: 1 },
+        Value::Null,
+    )
+    .unwrap();
+    assert_eq!(step(&mut s, "A"), "V/A.o");
+    assert_eq!(&*s.current("B", "i").unwrap()[0].body, "2");
+}

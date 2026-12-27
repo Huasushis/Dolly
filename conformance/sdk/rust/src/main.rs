@@ -7,6 +7,10 @@ use std::time::Duration;
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    readings: Vec<u64>,
+    #[serde(default)]
+    updates: u64,
     starts: u64,
     stops: u64,
     echoes: u64,
@@ -57,9 +61,17 @@ fn main() -> Result<()> {
     let value = |name: &str| module.config().values[name].as_u64().unwrap_or(0);
     let (ticks, extras) = (value("ticks"), value("extras"));
 
-    module.on_start(|step| {
+    let reading = value("reading");
+    let check_source = module.config().values["checkSource"] == true;
+    module.on_start(move |step| {
         let mut state: State = step.read_state()?;
         state.starts += 1;
+        if reading > 0 {
+            step.set_current("echoed", json!(reading))?;
+            if state.starts == 1 {
+                step.send("echoed", json!({"v":reading}))?;
+            }
+        }
         for (reference, ms) in &state.jobs {
             work(step.remote(), reference.clone(), *ms);
         }
@@ -70,8 +82,22 @@ fn main() -> Result<()> {
         state.stops += 1;
         step.write_state(&state)
     });
+    module.on_change("echo", None, |step| {
+        let mut state: State = step.read_state()?;
+        let rows = step.current("echo")?.to_vec();
+        assert_eq!(rows, step.current("echo")?);
+        state.readings = rows.iter().map(|r| r.value.as_u64().unwrap()).collect();
+        state.readings.sort_unstable();
+        state.updates += 1;
+        step.write_state(&state)
+    });
     for input in ["echo", "echoed"] {
-        module.on_message(input, Some("echoed"), |step| {
+        module.on_message(input, Some("echoed"), move |step| {
+            if check_source {
+                let sender = step.source().cloned().expect("source");
+                let v = step.message().data["v"].clone();
+                assert!(step.current("echo")?.iter().any(|r| r.source == sender && r.value == v));
+            }
             let mut state: State = step.read_state()?;
             state.echoes += 1;
             let answer = json!({"v": step.message().data["v"], "n": state.echoes});

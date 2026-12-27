@@ -20,6 +20,10 @@ module.onStart((step) => {
     released: 0, accepted: 0, jobs: {}, finished: [], album: {}, shown: 0,
   };
   step.state.starts++;
+  if (module.values.reading) {
+    step.setCurrent("echoed", module.values.reading);
+    if (step.state.starts === 1) step.send("echoed", { v: module.values.reading });
+  }
   for (const [ref, ms] of Object.entries(step.state.jobs)) work(ref, ms);
 });
 
@@ -27,7 +31,18 @@ module.onStop((step) => {
   step.state.stops++;
 });
 
-function echo(step) {
+module.onChange("echo", async (step) => {
+  const rows = await step.current("echo");
+  if (JSON.stringify(rows) !== JSON.stringify(await step.current("echo"))) throw new Error("different reads");
+  step.state.readings = rows.map(x => x.value).sort((a, b) => a - b);
+  step.state.updates = (step.state.updates ?? 0) + 1;
+});
+
+async function echo(step) {
+  if (module.values.checkSource && !(await step.current("echo")).some(x =>
+    x.source.module === step.source.module && x.source.output === step.source.output && x.value === step.message.data.v)) {
+    throw new Error("source does not match");
+  }
   console.log("a line that must not damage the protocol");
   process.stdout.write("neither must this\n");
   step.state.echoes++;

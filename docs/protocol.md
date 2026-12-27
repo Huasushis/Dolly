@@ -143,6 +143,7 @@ the formats the module reads, and for each output the formats it may send.
 | `events/1` | The host may send [notices](#notices) |
 | `actions/1` | The module can carry out [actions](#actions). Required if its package declares any |
 | `bytes/1` | The module can use [attachments](#attachments). Required if a port lists the format `bytes/1` |
+| `current/1` | Set and read [current values](#current) and tell sources apart |
 
 ### `get`
 
@@ -154,6 +155,7 @@ the formats the module reads, and for each output the formats it may send.
 | `state` | The saved state, `null` at first |
 | `gen`, `rev` | As in `hello` |
 | `ready` | Inputs with a waiting message |
+| `current` | With `current/1`, a map from each input with visible values to its change counter. An absent input has counter zero |
 | `writable` | Outputs that accept any permitted message right now, even without consuming an input |
 | `reply` | Optional. Additional outputs available only when consuming a listed input in the same step |
 | `due` | Time of the pending alarm in milliseconds on a clock of the host, or `null` |
@@ -199,6 +201,7 @@ or `{"empty": true}`.
 |---|---|
 | `token` | Names this message in `apply`. Stays the same as long as the message waits, also after a restart |
 | `ref` | Identifies the message, the same for all its receivers. May be kept |
+| `source` | With `current/1`, the sending module and output as described under [current](#current) |
 | `data` | Entries in a format the input reads |
 | `type` | Format of each entry in `data` |
 | `alt` | Descriptions, if the input reads `text`. May describe entries that are not in `data` |
@@ -209,6 +212,58 @@ normally comes next. When a paced loop reserves room for replies and no
 message has been shown yet, a waiting message that frees room in that loop
 takes priority. As long as nothing is consumed, the answer to `peek` stays
 the same, even if a new source becomes eligible for a reply.
+
+### `current`
+
+A **current value** is the last published value of one output. Each connected
+input can read it repeatedly, even if connected after publication. The
+publisher explicitly selects the value. Private state remains private.
+
+With `current/1`, ask with `{"in":"x"}`. A single read returns a snapshot.
+For example, these are two separate readings of 21, with identifiers shortened.
+
+```json
+{"id":4,"ok":{"clock":18,"version":16,"values":[
+  {"source":{"module":"5ab…","output":"78c…"},"version":"9af…","value":21},
+  {"source":{"module":"6fe…","output":"120…"},"version":"70e…","value":21}
+]}}
+```
+
+- The outer `version` is the counter in `get.current` for this input.
+  Compare for equality only within the same process. Empty inputs return
+  `{"version":0,"values":[]}`. Changes move `clock` and wake `wait`.
+  Notifications can merge. Read the latest values after waking. Changes
+  do not add items to `ready` or start a sleeping on-demand program.
+- `values` contains one entry per connected output with a value, in
+  unspecified order. Its `version` is an opaque identifier of that
+  publication. Its `value` is ordinary JSON and grants no attachment rights.
+  Allow 256 bytes for the envelope and 192 bytes per entry in addition to
+  the values. A read exceeding this frame budget fails with `TOO_LARGE`
+  and returns no partial snapshot.
+- `source.module` identifies the immediate sender and `source.output` its
+  output, for this reader only. Both identifiers are opaque. They are stable
+  across restarts while module identities and the output name remain the
+  same. They give no graph names or earlier senders. The same identifiers
+  appear in `peek` even if the output has no current value.
+- Asking without negotiation gives `UNSUPPORTED`. An undeclared input gives
+  `DENIED`. A reader cannot name another module.
+
+Include `current` in `apply` to replace values. Its keys are local outputs.
+Null withdraws a value. Omitted outputs keep theirs. Changes are saved
+together, then published separately per output. A step can also send a
+message. Repeating the same canonical JSON value does not announce a
+change. Each output keeps at most one pending replacement.
+
+```json
+{"id":5,"op":"apply","p":{"gen":3,"rev":1,"n":2,"state":{"count":2},"current":{"reading":21,"detail":null}}}
+```
+
+Current values have a combined limit of `maxState` bytes per module,
+independent of private state. Count the larger of the visible and pending
+encoded values for each output. Each value may nest at most 28 arrays and
+objects so it fits in the response. An undeclared output gives `DENIED`.
+An invalid map, excessive nesting or a change without negotiation gives
+`BAD_SHAPE`. See [publication and pauses](architecture.md#current-values).
 
 ### `apply`
 
@@ -230,6 +285,7 @@ the sending of another. Everything takes effect together or not at all.
 | `state` | The new state. Always required |
 | `take` | Token of the message or action to consume. Leave it out to consume nothing |
 | `send` | A [message](#messages) and its output. Leave it out to send nothing |
+| `current` | With `current/1`, a map of [output values to change](#current). Omit to keep all values |
 | `hold` | With `bytes/1`: handles of all [attachments](#attachments) the module wants to be able to read from now on, at most 256. Leave it out to change nothing |
 
 The answer contains the new `v` and `staged`: a name for the message sent, or

@@ -1111,3 +1111,50 @@ async fn freeing_abandoned_chunks_wakes_an_unrelated_sender() {
     assert_ne!(free["clock"], full["clock"]);
     assert!(w.engine.call(|e| e.store().held_now("A").is_empty()).await.unwrap());
 }
+
+#[tokio::test]
+async fn current_is_negotiated_separately_from_event_and_message_delivery() {
+    let w = world();
+    let mut old = w.ready("A").await;
+    assert_eq!(old.ask("current", json!({"in":"p"})).await.unwrap_err(), "UNSUPPORTED");
+    let mut first = old.command(1, Value::Null);
+    first["current"] = json!({"x":12});
+    assert_eq!(old.ask("apply", first).await.unwrap_err(), "BAD_SHAPE");
+    assert!(old.ask("get", json!({})).await.unwrap().get("current").is_none());
+    let mut a = w.connect("A").await;
+    let mut b = w.connect("B").await;
+    a.hello("A", &["current/1"]).await.unwrap();
+    b.hello("B", &["current/1"]).await.unwrap();
+    assert_eq!(b.ask("current", json!({"in":"y"})).await.unwrap_err(), "DENIED");
+    let empty = b.ask("current", json!({"in":"q"})).await.unwrap();
+    assert_eq!(empty["values"], json!([]));
+    let mut first = a.command(1, json!({"private":42}));
+    first["current"] = json!({"x":{"answer":21},"free":false});
+    a.ask("apply", first.clone()).await.unwrap();
+    a.ask("apply", first).await.unwrap();
+    let ready = b.until(|now| now["current"]["q"].is_number()).await;
+    assert_eq!(ready["ready"], json!([]));
+    let one = b.ask("current", json!({"in":"q"})).await.unwrap();
+    assert_eq!(one["values"].as_array().unwrap().len(), 1);
+    assert_eq!(one["values"][0]["value"], json!({"answer":21}));
+    assert_eq!(one["version"], ready["current"]["q"]);
+    let mut same = a.command(2, json!("new private state"));
+    same["current"] = json!({"x":{"answer":21}});
+    a.ask("apply", same).await.unwrap();
+    let still = b.ask("current", json!({"in":"q"})).await.unwrap();
+    assert_eq!(one, still);
+    a.send(3, "x", json!({"m":"one"})).await.unwrap();
+    b.until(|now| !now["ready"].as_array().unwrap().is_empty()).await;
+    let head = b.ask("peek", json!({"in":"q"})).await.unwrap();
+    assert_eq!(head["source"], one["values"][0]["source"]);
+    let mut clear = a.command(4, Value::Null);
+    clear["current"] = json!({"x":null});
+    a.ask("apply", clear).await.unwrap();
+    b.until(|now| now["current"] == json!({})).await;
+    assert_eq!(b.ask("current", json!({"in":"q"})).await.unwrap()["values"], json!([]));
+    assert_eq!(b.ask("peek", json!({"in":"q"})).await.unwrap()["ref"], head["ref"]);
+    let mut legacy = w.ready("B").await;
+    let before = legacy.ask("peek", json!({"in":"q"})).await.unwrap();
+    assert!(before.get("source").is_none());
+    assert_eq!(before["ref"], head["ref"]);
+}

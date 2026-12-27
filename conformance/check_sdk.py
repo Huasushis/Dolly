@@ -82,6 +82,37 @@ def scaffold(language, directory):
     return package / "package"
 
 
+def current_values(root, packages):
+    """Three writers, three readers, two hubs and one value per output."""
+    def ask(*args):
+        command = [DOLLY, "--home", root / "home", "--json", *args]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, (args, result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    for package in packages:
+        copy = shutil.copytree(package, root / package.name)
+        path = copy / "dolly-package.json"
+        manifest = json.loads(path.read_text())
+        manifest["name"] = "current-" + package.name
+        path.write_text(json.dumps(manifest))
+        ask("package", "install", copy)
+    instance = root / "test"
+    ask("init", instance, SDK / "current.json")
+    observed = {}
+    for restart in (False, True):
+        ask("run", instance, "--quiet", "--until-idle", "--deadline", "20")
+        modules = ask("inspect", instance)["modules"]
+        for name in ("P", "N", "R"):
+            state = modules[name]["state"]
+            assert state["readings"] == [17, 21, 21] and state["echoes"] == 3, modules
+            if restart:
+                # One initial observation per new process. Repeating a write does not notify.
+                assert state["updates"] == observed[name] + 1, state
+            observed[name] = state["updates"]
+    print("current values: Python, Node and Rust agree on fan-in, sources and restart")
+
+
 def upgrade_examples(root):
     """A fresh install and an upgrade must both work with the shipped packages."""
     def ask(*args):
@@ -141,6 +172,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
         upgrade_examples(Path(directory) / "upgrade")
         packages = [assemble(language, Path(directory)) for language in ("python", "node", "rust")]
+        current_values(Path(directory) / "current", packages)
         new = [scaffold(language, Path(directory)) for language in ("python", "node", "rust")]
         ok = all(list(pool.map(run, packages + new + examples)))
     sys.exit(0 if ok else 1)

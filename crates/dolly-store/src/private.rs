@@ -7,7 +7,7 @@ use dolly_graph::split_address;
 use dolly_wire::{ErrorCode, MAX_STATE, MAX_VALUE, Message, Rejection};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One atomic change by a module.
@@ -17,6 +17,8 @@ pub struct Commit {
     /// Version this commit creates.
     pub version: u64,
     pub state: Value,
+    /// Changes to current values, committed with private state and message queues.
+    pub current: BTreeMap<String, Value>,
     /// Token of a waiting message or action to consume.
     pub take: Option<String>,
     /// Local output name and message to queue.
@@ -81,6 +83,10 @@ impl Store {
         if let Some(hold) = &c.hold {
             command.as_array_mut().expect("made above").push(json!(hold));
         }
+        if !c.current.is_empty() {
+            // Preserve the digest of all older commands, including ones with a hold list.
+            command.as_array_mut().expect("made above").push(json!({"current":c.current}));
+        }
         let command = command.to_string();
         let command = hex(&Sha256::digest(command.as_bytes()));
         let staged = |s: &Store| c.send.as_ref().map(|_| s.reference(module, c.version));
@@ -102,6 +108,7 @@ impl Store {
             return reject(ErrorCode::Version, text);
         }
 
+        let changes = self.prepare_values(module, c)?;
         let action = c.take.as_ref().and_then(|t| self.is_action_token(module, t));
         let message = c.take.as_ref().filter(|_| action.is_none());
         let taken = message.map(|t| self.find_token(module, t)).transpose()?;
@@ -182,6 +189,9 @@ impl Store {
                     (number as i64, wall_clock() as i64, c.version as i64),
                 )?;
             }
+            for (port, next) in &changes {
+                next.save(w, port)?;
+            }
             needs.write(w, mirror)?;
             w.one(
                 "UPDATE module SET version = ?2, state = ?3, command = ?4 WHERE name = ?1",
@@ -191,6 +201,9 @@ impl Store {
         self.unflushed |= flush == Flush::Later;
 
         let mirror = &mut self.mirror;
+        for (port, next) in changes {
+            next.install(mirror, port);
+        }
         let mut consumed = None;
         if let Some((hub, input)) = taken {
             let subscriptions = mirror.subscriptions.get_mut(&input).expect("found above");

@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "label": "Read current values from three sources in three languages",
+  "modules": {
+    "A": {"package":"current-python","label":"First sensor","set":{"reading":21}},
+    "B": {"package":"current-node","label":"Second sensor","set":{"reading":21}},
+    "C": {"package":"current-rust","label":"Third sensor","set":{"reading":17}},
+    "P": {"package":"current-python","label":"Python","set":{"checkSource":true}},
+    "N": {"package":"current-node","label":"Node","set":{"checkSource":true}},
+    "R": {"package":"current-rust","label":"Rust","set":{"checkSource":true}}
+  },
+  "hubs": {
+    "Shared": {"from":["A.echoed","B.echoed"],"to":["P.echo","N.echo","R.echo"],"capacity":3},
+    "Other": {"from":["C.echoed"],"to":["P.echo","N.echo","R.echo"],"capacity":1}
+  }
+}

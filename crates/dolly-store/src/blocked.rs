@@ -27,7 +27,10 @@ impl Store {
         let mut blocked = BTreeMap::new();
         let now = self.pacing.now();
         for (port, output) in &self.mirror.outputs {
-            let Some((_, bytes)) = output.queue.front() else { continue };
+            let value = self.due_value(port).is_some();
+            if !value && output.queue.is_empty() {
+                continue;
+            }
             let mut obstacles = Vec::new();
             if self.mirror.modules[dolly_graph::split_address(port).0].paused {
                 obstacles.push(Obstacle::Paused);
@@ -46,7 +49,7 @@ impl Store {
                 }
             }
             for hub in self.plan.routes.get(port).into_iter().flatten() {
-                if self.has_room(hub, *bytes) {
+                if value || self.has_room(hub, output.queue[0].1) {
                     continue;
                 }
                 let slowest = self.mirror.received_by_all(&self.graph, hub);

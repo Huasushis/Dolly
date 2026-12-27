@@ -59,6 +59,7 @@ fn main() {
                     Ok(Exchange::Paused) => json!("paused"),
                     Ok(Exchange::Idle) => json!("idle"),
                     Ok(Exchange::Published { port, .. }) => json!(format!("T/{port}")),
+                    Ok(Exchange::Updated { port, .. }) => json!(format!("V/{port}")),
                     Ok(Exchange::Received { hub, port, .. }) => json!(format!("R/{hub}/{port}")),
                     Err(e) => rejection(e),
                 }

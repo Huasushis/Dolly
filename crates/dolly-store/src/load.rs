@@ -263,6 +263,7 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
     if !m.modules.keys().eq(graph.ports.keys()) {
         return Err(corrupt("modules do not match the connections".into()));
     }
+    crate::current::restore(db, graph, &mut m)?;
     for (name, module) in &m.modules {
         dolly_json::parse(module.state.as_bytes())
             .map_err(|e| corrupt(format!("invalid saved state of {name}: {e}")))?;

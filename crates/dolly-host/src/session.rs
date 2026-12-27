@@ -10,8 +10,8 @@ use dolly_graph::Ports;
 use dolly_store::{Arrival, Commit, Store, StoreError};
 use dolly_wire::frame::{self, Decoder};
 use dolly_wire::protocol::{
-    self, ACTIONS, Apply, BYTES, EVENTS, Envelope, FEATURES, Hello, MAX_IN_FLIGHT, Request, Wait,
-    response,
+    self, ACTIONS, Apply, BYTES, CURRENT, EVENTS, Envelope, FEATURES, Hello, MAX_IN_FLIGHT,
+    Request, Wait, response,
 };
 use dolly_wire::{ErrorCode, MAX_STATE, MAX_VALUE, Message, Rejection};
 use serde_json::{Map, Value, json};
@@ -53,6 +53,7 @@ struct Agreement {
     inputs: BTreeMap<String, BTreeSet<String>>,
     outputs: BTreeMap<String, BTreeSet<String>>,
     events: bool,
+    current: bool,
     actions: bool,
     /// Inputs at which the module accepts attachments, if it knows them at all.
     attachments: Option<Vec<String>>,
@@ -354,6 +355,11 @@ impl Session {
                 let fields = self.get(&view);
                 self.reply(id, Ok(fields), view.clock).await
             }
+            Request::Current(p) => {
+                self.note_activity(|a| a.fruitless = a.fruitless.saturating_add(1));
+                let view = self.seat.read();
+                self.reply(id, self.values(&view, &p.input), view.clock).await
+            }
             Request::Peek(p) => {
                 let (head, clock) = if let Some(answer) = self.seat.peek(&p.input) {
                     answer
@@ -502,6 +508,7 @@ impl Session {
         *self.seat.formats.lock().expect("no panic while held") = Some(Arc::new(formats));
         self.agreed = Some(Agreement {
             events: has(EVENTS),
+            current: has(CURRENT),
             actions: has(ACTIONS),
             attachments: has(BYTES).then(|| uses(&inputs)),
             inputs,
@@ -525,6 +532,11 @@ impl Session {
             fields.insert("reply".into(), json!(view.reply));
         }
         let agreed = self.agreed.as_ref().expect("checked by the caller");
+        if agreed.current {
+            let versions: BTreeMap<_, _> =
+                view.current.iter().map(|(k, (version, _))| (k, version)).collect();
+            fields.insert("current".into(), json!(versions));
+        }
         if agreed.actions {
             let action = view.action.as_ref().map(|a| {
                 json!({"token": a.token, "name": a.requested.name, "values": a.requested.values})
@@ -535,6 +547,32 @@ impl Session {
             fields.insert("held".into(), view.held.clone().into());
         }
         fields
+    }
+
+    fn values(&self, view: &View, input: &str) -> Outcome {
+        let agreed = self.agreed.as_ref().expect("checked by the caller");
+        if !agreed.current {
+            return Err(Rejection::new(ErrorCode::Unsupported, "current requires current/1"));
+        }
+        if !agreed.inputs.contains_key(input) {
+            return Err(Rejection::new(ErrorCode::Denied, "not an input"));
+        }
+        let Some((version, entries)) = view.current.get(input) else {
+            return Ok(fields(json!({"version":0,"values":[]})));
+        };
+        // The envelope and each entry have fixed-size overhead. Reject the
+        // complete read rather than returning a misleading partial snapshot.
+        let mut room = frame::MAX_FRAME - 256;
+        let mut values = Vec::new();
+        for entry in entries.iter() {
+            room = room.checked_sub(entry.body.len() + 192).ok_or_else(|| {
+                Rejection::new(ErrorCode::TooLarge, "the values on this input do not fit one frame")
+            })?;
+            let value: Value =
+                dolly_json::parse(entry.body.as_bytes()).expect("validated by the store");
+            values.push(json!({"source":entry.source,"version":entry.version,"value":value}));
+        }
+        Ok(fields(json!({"version":version,"values":values})))
     }
 
     fn peek(&self, head: Option<&Arrival>, input: &str) -> Outcome {
@@ -549,6 +587,9 @@ impl Session {
         let mut fields = head.message.view(formats).to_fields();
         fields.insert("token".into(), head.token.clone().into());
         fields.insert("ref".into(), head.reference.clone().into());
+        if agreed.current {
+            fields.insert("source".into(), json!(head.source));
+        }
         Ok(fields)
     }
 
@@ -585,10 +626,14 @@ impl Session {
             let text = format!("\"hold\" needs the feature {BYTES}");
             return Err(Rejection::new(ErrorCode::BadShape, text));
         }
+        if a.current.is_some() && !agreed.current {
+            return Err(Rejection::new(ErrorCode::BadShape, "current requires current/1"));
+        }
         Ok(Commit {
             generation: a.generation,
             version: a.n,
             state: a.state,
+            current: a.current.unwrap_or_default(),
             take: a.take,
             send,
             hold: a.hold,

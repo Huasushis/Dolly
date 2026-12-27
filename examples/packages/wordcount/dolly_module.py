@@ -42,7 +42,7 @@ __all__ = [
     "BYTES", "Action", "Attachment", "Connection", "Disconnected", "Message", "Module", "Refused",
     "Step",
 ]
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 #: Format of the entries of a message that are attachments.
 BYTES = "bytes/1"
@@ -276,6 +276,23 @@ class Step:
         self._held = set(held)
         self._kept = False
         self._sent: tuple[str, dict[str, Any]] | None = None
+        #: Reader-local identifiers for the sending module and output, when available.
+        self.source: dict[str, str] | None = None
+        self._read: dict[str, list[dict[str, Any]]] = {}
+        self._current: dict[str, Any] = {}
+
+    def current(self, port: str) -> list[dict[str, Any]]:
+        """Read this input without consuming anything. Repeated reads in a step agree."""
+        if port not in self._read:
+            self._read[port] = self._module.connection.request("current", {"in": port})["values"]
+        return copy.deepcopy(self._read[port])
+
+    def set_current(self, port: str, value: Any) -> None:
+        """Update an output's current value with this step. None withdraws it."""
+        if port not in self._module.outputs:
+            raise ValueError(f"{port!r} is not an output of this module")
+        _check(value, "current")
+        self._current[port] = copy.deepcopy(value)
 
     def send(
         self,
@@ -348,6 +365,8 @@ class _Source:
         self.handler, self.port, self.sends, self.action = handler, port, sends, action
         #: Control counter at which the handler had nothing to do.
         self.tried: int | None = None
+        self.watch: str | None = None
+        self.seen = 0
 
 
 class Module:
@@ -421,6 +440,19 @@ class Module:
         if port not in self.inputs:
             raise ValueError(f"{port!r} is not an input of this module")
         return self._register(port, sends)
+
+    def on_change(self, port: str, sends: str | None = None) -> Callable[[Handler], Handler]:
+        """Read initial values, if any, and changes, including the last withdrawal."""
+        if port not in self.inputs:
+            raise ValueError(f"{port!r} is not an input of this module")
+        register = self._register(None, sends)
+
+        def add(handler: Handler) -> Handler:
+            register(handler)
+            self._sources[-1].watch = port
+            return handler
+
+        return add
 
     def on_writable(self, port: str) -> Callable[[Handler], Handler]:
         """Calls the handler while an output has room. If it does not send
@@ -554,9 +586,11 @@ class Module:
         if missing := [a for a in self.config.get("actions", []) if a not in able]:
             raise SystemExit(f"no handler for the actions {missing}, see Module.on_action")
         ports = {"in": self.inputs, "out": self.outputs}
-        features = ["events/1", "actions/1", BYTES]
+        features = ["events/1", "actions/1", BYTES, "current/1"]
         hello = {"major": 1, "minor": 0, "features": features, **ports}
         answer = self.connection.request("hello", hello)
+        if any(s.watch for s in self._sources) and "current/1" not in answer.get("features", ()):
+            raise RuntimeError("This host does not support current/1")
         self._fixed = {"gen": answer["gen"], "rev": answer["rev"]}
         for handler in self._starting:
             self._step(self.connection.request("get"), handler)
@@ -599,12 +633,22 @@ class Module:
 
     def _try_source(self, source: _Source, now: dict[str, Any]) -> bool:
         clock = now["clock"]
-        produces = source.port is None and source.action is None
+        produces = source.port is None and source.action is None and source.watch is None
         blocked = source.sends and not _can_send(now, source.sends, source.port) and (
             produces or source.sends in self.config["connected"]["out"]
         )
         if blocked or source.tried == clock:
             return False
+        if source.watch is not None:
+            port = source.watch
+            if now.get("current", {}).get(port, 0) == source.seen:
+                return False
+            snapshot = self.connection.request("current", {"in": port})
+            # The last value can disappear between get and current.
+            if snapshot["version"] == source.seen:
+                return False
+            source.seen = snapshot["version"]
+            return self._step(now, source.handler, snapshot=(port, snapshot["values"]))
         if source.action is not None:
             asked = now.get("action")
             if not asked or asked["name"] != source.action:
@@ -631,7 +675,7 @@ class Module:
             message = Message(
                 source.port, head["ref"], data, head["type"], head["alt"], head["missing"]
             )
-            return self._step(now, source.handler, message, head["token"], source)
+            return self._step(now, source.handler, message, head["token"], source, origin=head.get("source"))
         return self._step(now, source.handler, None, None, source)
 
     def _run_timer(self, now: dict[str, Any]) -> bool:
@@ -652,9 +696,14 @@ class Module:
         token: str | None = None,
         source: _Source | None = None,
         action: Action | None = None,
+        origin: dict[str, str] | None = None,
+        snapshot: tuple[str, list[dict[str, Any]]] | None = None,
     ) -> bool:
         before = _encode(now["state"])
         step = Step(self, now["state"], message, action, now.get("held", ()))
+        step.source = origin
+        if snapshot:
+            step._read[snapshot[0]] = snapshot[1]
         handler(step)
         _check(step.state, "state")
         command: dict[str, Any] = {**self._fixed, "n": now["v"] + 1, "state": step.state}
@@ -664,7 +713,9 @@ class Module:
             command["send"] = {"out": step._sent[0], "value": step._sent[1]}
         if step._held != step._held_before:
             command["hold"] = sorted(step._held)
-        moves = any(part in command for part in ("take", "send", "hold"))
+        if step._current:
+            command["current"] = step._current
+        moves = any(part in command for part in ("take", "send", "hold", "current"))
         saves = moves or _encode(step.state) != before
         if source and "take" not in command and "send" not in command:
             # Do not call again until something other than this step changed.

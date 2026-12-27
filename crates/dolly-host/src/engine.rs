@@ -60,6 +60,8 @@ pub struct View {
     pub generation: u64,
     pub version: u64,
     pub state: Arc<str>,
+    /// Per input, the clock of the last change and all visible values at that clock.
+    pub current: BTreeMap<String, (u64, Arc<[dolly_store::Current]>)>,
     pub ready: Vec<String>,
     pub writable: Vec<String>,
     pub reply: ReplyPorts,
@@ -108,6 +110,7 @@ impl Seat {
             generation: s.generation,
             version: s.version,
             state: s.state,
+            current: BTreeMap::new(),
             ready: s.ready,
             writable: s.writable,
             reply: ReplyPorts::default(),
@@ -226,6 +229,8 @@ struct Held {
     steps: usize,
     since: Option<Instant>,
     changed: BTreeSet<String>,
+    /// Value changes must not become observable until their publications are durable.
+    readers: BTreeSet<String>,
     /// A downstream consumption may let another module initiate a message.
     recheck: BTreeSet<String>,
     answers: Vec<(oneshot::Sender<Answer>, Answer)>,
@@ -426,6 +431,7 @@ pub fn start(
         engine.private.register(name.clone(), 1).expect("names are distinct");
         engine.exchange.register(name.clone(), 1).expect("names are distinct");
         engine.refresh(name)?;
+        engine.refresh_values(name)?;
         engine.offer(name);
     }
     let (commands, inbox) = mpsc::channel();
@@ -538,6 +544,9 @@ impl Engine {
         let held = std::mem::take(&mut self.held_back);
         for module in &held.changed {
             self.refresh(module)?;
+        }
+        for reader in &held.readers {
+            self.refresh_values(reader)?;
         }
         for module in held.recheck.difference(&held.changed) {
             self.refresh_writable(module)?;
@@ -778,6 +787,14 @@ impl Engine {
                 self.counters.idle += 1;
                 return Ok(EventKind::Exchange(done));
             }
+            Exchange::Updated { port, .. } => {
+                self.counters.published += 1;
+                for hub in &self.store.plan().routes[port] {
+                    for target in &self.store.graph().hubs[hub].to {
+                        self.held_back.readers.insert(split_address(target).0.to_owned());
+                    }
+                }
+            }
             Exchange::Published { hubs, .. } => {
                 self.counters.published += 1;
                 for (hub, _) in hubs {
@@ -801,6 +818,39 @@ impl Engine {
         let ports = side(&self.store.graph().hubs[hub]);
         let modules: Vec<String> = ports.iter().map(|p| split_address(p).0.to_string()).collect();
         modules.iter().for_each(|m| self.offer(m));
+    }
+
+    fn refresh_values(&self, module: &str) -> Result<(), StoreError> {
+        let seat = &self.seats[module];
+        let mut values = BTreeMap::new();
+        for input in &self.store.graph().ports[module].inputs {
+            let rows = self.store.current(module, input)?;
+            if !rows.is_empty() {
+                values.insert(input.clone(), Arc::<[dolly_store::Current]>::from(rows));
+            }
+        }
+        // Publish each reader's complete set at once, including withdrawals.
+        // A change to one input cannot make unrelated handlers run again.
+        seat.view.send_if_modified(|v| {
+            let mut changed = values.len() != v.current.len();
+            let mut next = BTreeMap::new();
+            for (input, rows) in values {
+                let previous = v.current.get(&input).filter(|(_, old)| *old == rows);
+                let pair = if let Some(old) = previous {
+                    old.clone()
+                } else {
+                    changed = true;
+                    (v.clock + 1, rows)
+                };
+                next.insert(input, pair);
+            }
+            if changed {
+                v.current = next;
+                v.clock += 1;
+            }
+            changed
+        });
+        Ok(())
     }
 
     /// Copies the current contents into the view of a module.
@@ -984,6 +1034,11 @@ impl Engine {
         let outcome = self.store.control(operation, change, result)?;
         match change {
             dolly_store::Change::Reconnect { .. } => self.reseat()?,
+            dolly_store::Change::Pause { .. } => {
+                for name in self.seats.keys() {
+                    self.refresh_values(name)?;
+                }
+            }
             dolly_store::Change::Configure { .. } => self.show_writable()?,
             dolly_store::Change::Request { module, .. } => self.refresh(module)?,
             _ => {}
@@ -1027,6 +1082,7 @@ impl Engine {
                 self.exchange.allow(name, !self.held).expect("just registered");
                 self.seats.insert(name.clone(), Seat::new(name, &self.store)?);
             }
+            self.refresh_values(name)?;
             self.refresh(name)?;
         }
         *self.shared.write().expect("no panic while held") = self.seats.clone();

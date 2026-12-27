@@ -27,8 +27,18 @@ pub const ACTIONS: &str = "actions/1";
 /// Also the name of the format in which messages refer to them.
 pub const BYTES: &str = "bytes/1";
 
+/// Read the latest value from each connected output, without consuming a message.
+pub const CURRENT: &str = "current/1";
+
+/// Opaque identifiers scoped to a single reader, not names in the graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub module: String,
+    pub output: String,
+}
+
 /// Features this host can negotiate.
-pub const FEATURES: &[&str] = &[EVENTS, ACTIONS, BYTES];
+pub const FEATURES: &[&str] = &[EVENTS, ACTIONS, BYTES, CURRENT];
 
 /// Bytes in each chunk of an attachment except the last.
 pub const CHUNK: u64 = 65_536;
@@ -212,6 +222,9 @@ pub struct Apply {
     pub take: Option<String>,
     #[serde(default, deserialize_with = "not_null")]
     pub send: Option<Send>,
+    /// Local outputs to update, with null for withdrawal. Other outputs keep their value.
+    #[serde(default, deserialize_with = "not_null")]
+    pub current: Option<BTreeMap<String, Value>>,
     /// All attachments the module wants to be able to read after this step.
     /// Unchanged if absent.
     #[serde(default, deserialize_with = "not_null")]
@@ -312,6 +325,7 @@ pub enum Request {
     Hello(Hello),
     Get,
     Peek(Peek),
+    Current(Peek),
     Apply(Apply),
     Status(Status),
     Notify,
@@ -334,6 +348,7 @@ impl Request {
             "hello" => Request::Hello(read(parameters)?),
             "get" => empty(parameters, Request::Get)?,
             "peek" => Request::Peek(read(parameters)?),
+            "current" => Request::Current(read(parameters)?),
             "apply" => {
                 let a: Apply = read(parameters)?;
                 let exact = 1..=MAX_INTEGER as u64;

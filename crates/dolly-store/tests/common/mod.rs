@@ -94,6 +94,7 @@ pub fn step(s: &mut Store, module: &str) -> String {
         Exchange::Paused => "paused".into(),
         Exchange::Idle => "idle".into(),
         Exchange::Published { port, .. } => format!("T/{port}"),
+        Exchange::Updated { port, .. } => format!("V/{port}"),
         Exchange::Received { hub, port, .. } => format!("R/{hub}/{port}"),
     }
 }

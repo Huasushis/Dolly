@@ -130,9 +130,32 @@ pub struct Service {
     pub timeout_ms: u64,
 }
 
+/// Names chosen by the host for one reader only. Not graph names.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MessageSource {
+    pub module: String,
+    pub output: String,
+}
+
+/// A value read from one output, unchanged by reading it.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Current {
+    pub source: MessageSource,
+    pub version: String,
+    pub value: Value,
+}
+
+#[derive(Deserialize)]
+struct Values {
+    version: u64,
+    values: Vec<Current>,
+}
+
 /// The first waiting message of an input.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Message {
+    #[serde(default)]
+    pub source: Option<MessageSource>,
     #[serde(skip)]
     pub port: String,
     /// Identifies the message. The same after a restart, so it can serve as a
@@ -324,9 +347,34 @@ pub struct Step {
     remote: Remote,
     kept: bool,
     sent: Option<(String, Value)>,
+    changes: BTreeMap<String, Value>,
+    snapshots: BTreeMap<String, Vec<Current>>,
 }
 
 impl Step {
+    /// Read the current values at an input, once per input per step.
+    pub fn current(&mut self, port: &str) -> Result<&[Current]> {
+        if !self.snapshots.contains_key(port) {
+            let reply = self.remote.connection.request("current", json!({"in":port}))?;
+            let result: Values = serde_json::from_value(reply)?;
+            self.snapshots.insert(port.to_owned(), result.values);
+        }
+        Ok(&self.snapshots[port])
+    }
+
+    /// Commit the output's new value with the step. Null withdraws it.
+    pub fn set_current(&mut self, port: &str, value: Value) -> Result<()> {
+        if !self.outputs.iter().any(|p| p == port) {
+            return Err(format!("{port:?} is not an output of this module").into());
+        }
+        self.changes.insert(port.to_owned(), value);
+        Ok(())
+    }
+
+    pub fn source(&self) -> Option<&MessageSource> {
+        self.message.as_ref().and_then(|m| m.source.as_ref())
+    }
+
     /// The message this step is about.
     ///
     /// # Panics
@@ -417,6 +465,7 @@ impl Step {
 
 /// A handler that is called because of a message or because an output has room.
 struct Source {
+    watch: Option<(String, u64)>,
     port: Option<String>,
     action: Option<String>,
     sends: Option<String>,
@@ -427,6 +476,8 @@ struct Source {
 
 #[derive(Deserialize)]
 struct Now {
+    #[serde(default)]
+    current: BTreeMap<String, u64>,
     v: u64,
     state: Value,
     clock: u64,
@@ -631,7 +682,19 @@ impl Module {
             );
         }
         let [port, sends, action] = [port, sends, action].map(|name| name.map(String::from));
-        self.sources.push(Source { port, action, sends, handler, tried: None });
+        self.sources.push(Source { port, action, sends, handler, tried: None, watch: None });
+    }
+
+    /// Read the first non-empty set and subsequent changes, including withdrawals.
+    pub fn on_change(
+        &mut self,
+        port: &str,
+        sends: Option<&str>,
+        handler: impl FnMut(&mut Step) -> Result<()> + 'static,
+    ) {
+        assert!(self.inputs.contains_key(port), "{port:?} is not an input of this module");
+        self.register(None, sends, None, Box::new(handler));
+        self.sources.last_mut().expect("just registered").watch = Some((port.to_string(), 0));
     }
 
     /// Calls the handler once per process, before any other.
@@ -670,10 +733,15 @@ impl Module {
         if let Some(name) = self.config.actions.iter().find(|name| !able(name)) {
             return Err(format!("no handler for the action {name:?}, see Module::on_action").into());
         }
-        let features = ["events/1", "actions/1", BYTES];
+        let features = ["events/1", "actions/1", BYTES, "current/1"];
         let hello = json!({"major": 1, "minor": 0, "features": features,
                            "in": self.inputs, "out": self.outputs});
         let answer = self.request("hello", hello)?;
+        if self.sources.iter().any(|s| s.watch.is_some())
+            && !answer["features"].as_array().is_some_and(|v| v.iter().any(|f| f == "current/1"))
+        {
+            return Err("This host does not support current/1".into());
+        }
         self.generation = answer["gen"].as_u64().ok_or("the host sent no generation")?;
         self.rev = answer["rev"].as_u64().ok_or("the host sent no rev")?;
         for mut handler in std::mem::take(&mut self.starting) {
@@ -745,12 +813,26 @@ impl Module {
         }
         if let Some(output) = &source.sends
             && !current.can_send(output, source.port.as_deref())
-            && ((source.port.is_none() && source.action.is_none())
+            && ((source.port.is_none() && source.action.is_none() && source.watch.is_none())
                 || self.config.connected.outputs.contains(output))
         {
             return Ok(false);
         }
         let head = match &source.port {
+            None if source.watch.is_some() => {
+                let (port, seen) = source.watch.as_ref().expect("checked above");
+                if current.current.get(port).copied().unwrap_or(0) == *seen {
+                    return Ok(false);
+                }
+                let values: Values =
+                    serde_json::from_value(self.request("current", json!({"in":port}))?)?;
+                if values.version == *seen {
+                    return Ok(false);
+                }
+                let name = port.clone();
+                self.sources[i].watch = Some((name.clone(), values.version));
+                Some(Cause::Change(name, values.values))
+            }
             None => match (&source.action, &current.action) {
                 (None, _) => None,
                 (Some(name), Some(asked)) if asked.name == *name => Some(Cause::Action),
@@ -787,7 +869,7 @@ impl Module {
         let mut handler = std::mem::replace(&mut self.sources[i].handler, unused);
         let effect = self.step(now, &mut handler, head)?;
         self.sources[i].handler = handler;
-        if !effect.moved {
+        if !effect.moved && self.sources[i].watch.is_none() {
             // Do not call again until something other than this step changed.
             self.sources[i].tried = Some(clock + u64::from(effect.saved));
         }
@@ -825,8 +907,13 @@ impl Module {
         handler: &mut dyn FnMut(&mut Step) -> Result<()>,
         cause: Option<Cause>,
     ) -> Result<Effect> {
+        let mut snapshots = BTreeMap::new();
         let (message, action, token) = match cause {
             None => (None, None, None),
+            Some(Cause::Change(name, values)) => {
+                snapshots.insert(name, values);
+                (None, None, None)
+            }
             Some(Cause::Message(message, token)) => (Some(message), None, Some(token)),
             Some(Cause::Action) => {
                 let token = now.action.as_ref().map(|a| a.token.clone());
@@ -834,6 +921,8 @@ impl Module {
             }
         };
         let mut step = Step {
+            snapshots,
+            changes: BTreeMap::new(),
             state: now.state.clone(),
             message,
             action,
@@ -862,7 +951,10 @@ impl Module {
         if holds {
             command["hold"] = json!(step.held);
         }
-        let saved = changed || moved || holds;
+        if !step.changes.is_empty() {
+            command["current"] = json!(step.changes);
+        }
+        let saved = changed || moved || holds || !step.changes.is_empty();
         if saved {
             let take_input = step.message.as_ref().filter(|_| !step.kept).map(|m| m.port.as_str());
             self.save(&command, take_input)?;
@@ -971,6 +1063,7 @@ impl Module {
 
 /// What a step is about.
 enum Cause {
+    Change(String, Vec<Current>),
     /// With the token that consumes it.
     Message(Message, Value),
     /// The first action in the answer to `get`.

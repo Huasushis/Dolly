@@ -23,6 +23,10 @@ def start(step):
              "released": 0, "accepted": 0, "jobs": {}, "finished": [], "album": {}, "shown": 0}
     step.state = step.state or fresh
     step.state["starts"] += 1
+    if module.values["reading"]:
+        step.set_current("echoed", module.values["reading"])
+        if step.state["starts"] == 1:
+            step.send("echoed", {"v": module.values["reading"]})
     for ref, ms in step.state["jobs"].items():
         work(ref, ms)
 
@@ -32,9 +36,20 @@ def stop(step):
     step.state["stops"] += 1
 
 
+@module.on_change("echo")
+def observe(step):
+    values = step.current("echo")
+    assert step.current("echo") == values
+    step.state["readings"] = sorted(x["value"] for x in values)
+    step.state["updates"] = step.state.get("updates", 0) + 1
+
+
 @module.on_message("echo", sends="echoed")
 @module.on_message("echoed", sends="echoed")
 def echo(step):
+    if module.values["checkSource"]:
+        assert any(x["source"] == step.source and x["value"] == step.message.data["v"]
+                   for x in step.current("echo"))
     print("a line that must not damage the protocol")
     step.state["echoes"] += 1
     step.send("echoed", {"v": step.message.data["v"], "n": step.state["echoes"]})

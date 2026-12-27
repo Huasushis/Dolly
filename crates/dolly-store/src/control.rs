@@ -665,6 +665,14 @@ impl Store {
             .collect();
         let had_pace = self.plan.loops.len() != old_budgets.len();
         let (updated, now) = self.transact(Flush::Now, |w, mirror| {
+            // A disconnected output can still exist. A removed output must not
+            // leave a value for a future output with the same name.
+            for port in mirror.current.keys() {
+                let (owner, local) = dolly_graph::split_address(port);
+                if !graph.ports.get(owner).is_some_and(|p| p.outputs.iter().any(|o| o == local)) {
+                    w.one("DELETE FROM meta WHERE key='current/' || ?1", [port])?;
+                }
+            }
             for name in old_graph.ports.keys().filter(|n| !graph.ports.contains_key(*n)) {
                 w.one("DELETE FROM module WHERE name = ?1", [name])?;
                 w.run(

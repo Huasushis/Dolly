@@ -170,6 +170,8 @@ fn parameters_are_closed_and_exact() {
         ("take", Value::Null),
         ("send", Value::Null),
         ("send", json!({"out": "x"})),
+        ("current", Value::Null),
+        ("current", json!([{"foo":"bar"}])),
         ("other", json!(1)),
     ] {
         let mut p = apply.clone();
@@ -184,6 +186,9 @@ fn parameters_are_closed_and_exact() {
     assert!(Request::parse("wake", json!({"afterMs": null})).is_ok());
     assert_eq!(code("wait", json!({"seen": 0, "timeoutMs": MAX_WAIT_MS + 1})), ErrorCode::BadShape);
     assert_eq!(code("get", json!({"x": 1})), ErrorCode::BadShape);
+    assert_eq!(code("current", json!({"in":"x","from":"M"})), ErrorCode::BadShape);
+    assert_eq!(code("current", json!({})), ErrorCode::BadShape);
+    assert!(matches!(Request::parse("current", json!({"in":"x"})), Ok(Request::Current(_))));
     assert_eq!(code("steal", json!({})), ErrorCode::Unsupported);
 }
 

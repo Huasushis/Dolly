@@ -35,6 +35,7 @@ mod action;
 mod attachment;
 mod blocked;
 mod control;
+mod current;
 mod exchange;
 mod load;
 mod pace;
@@ -57,6 +58,7 @@ pub use action::{ActionRecord, PendingAction, Requested};
 pub use attachment::{CHUNK, FORMAT as ATTACHMENT, MAX_ATTACHMENT};
 pub use blocked::Obstacle;
 pub use control::{Change, Operation, Outcome, Past};
+pub use current::Current;
 pub use exchange::Exchange;
 pub use pace::PacedLoop;
 pub use private::{Commit, Committed};
@@ -166,6 +168,7 @@ pub struct Arrival {
     pub token: String,
     /// Names the publication. Equal for every input that got the same one.
     pub reference: String,
+    pub source: dolly_wire::protocol::Source,
     pub message: Message,
 }
 
@@ -196,6 +199,9 @@ pub struct Level {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Levels {
+    /// Connected outputs with a change waiting to publish. These are not queued messages.
+    #[serde(rename = "pendingValues", skip_serializing_if = "Vec::is_empty")]
+    pub pending_values: Vec<String>,
     /// Queued, unpublished messages by output.
     pub outputs: BTreeMap<String, Level>,
     /// By hub: messages that some subscription has not received.
@@ -217,11 +223,12 @@ pub struct Levels {
 }
 
 impl Levels {
-    /// Whether any message is waiting anywhere.
+    /// Whether no message or connected value change is waiting.
     pub fn is_drained(&self) -> bool {
-        [&self.outputs, &self.hubs, &self.inputs]
-            .iter()
-            .all(|levels| levels.values().all(|l| l.items == 0))
+        self.pending_values.is_empty()
+            && [&self.outputs, &self.hubs, &self.inputs]
+                .iter()
+                .all(|levels| levels.values().all(|l| l.items == 0))
     }
 }
 
@@ -288,6 +295,8 @@ impl Subscription {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Mirror {
+    /// The visible value and, at most, one unexchanged replacement per output.
+    current: BTreeMap<String, current::Slot>,
     modules: BTreeMap<String, Module>,
     outputs: BTreeMap<String, Output>,
     hubs: BTreeMap<String, HubState>,
@@ -527,6 +536,12 @@ impl Store {
             pace::Balance::Pace(_) => None,
         });
         Ok(Levels {
+            pending_values: m
+                .current
+                .iter()
+                .filter(|(port, value)| m.outputs.contains_key(*port) && value.due(None).is_some())
+                .map(|(port, _)| port.clone())
+                .collect(),
             outputs: m.outputs.iter().map(|(p, o)| (p.clone(), output(o))).collect(),
             hubs: m.hubs.keys().map(|h| (h.clone(), m.waiting(&self.graph, h))).collect(),
             positions: m.hubs.iter().map(|(h, s)| (h.clone(), s.head)).collect(),
@@ -718,10 +733,13 @@ impl Store {
         }
         let sequence = self.mirror.subscriptions[port][hub].consumed + 1;
         let item = self.mirror.hubs[hub].item(sequence);
-        let body: String = self
+        let (sender, body): (String, String) = self
             .db
-            .prepare_cached("SELECT body FROM message WHERE module = ?1 AND version = ?2")?
-            .query_row((&*item.module, item.version as i64), |r| r.get(0))?;
+            .prepare_cached("SELECT port,body FROM message WHERE module = ?1 AND version = ?2")?
+            .query_row((&*item.module, item.version as i64), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if dolly_graph::split_address(&sender).0 != &*item.module {
+            return Err(StoreError::Corrupt("message output belongs to another module".into()));
+        }
         let message = dolly_json::parse(body.as_bytes())
             .map_err(|e| e.to_string())
             .and_then(|v| Message::from_value(v).map_err(|e| e.to_string()))
@@ -729,6 +747,7 @@ impl Store {
         let arrival = Arc::new(Arrival {
             token: self.token(hub, port, sequence),
             reference: self.reference(&item.module, item.version),
+            source: self.source(dolly_graph::split_address(port).0, &sender),
             message,
         });
         self.arrivals.insert(key, arrival.clone());

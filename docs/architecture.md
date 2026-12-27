@@ -4,6 +4,7 @@ For people who want to change Dolly, or to judge whether it does what it says.
 
 - [Processes](#processes)
 - [The way of a message](#the-way-of-a-message)
+- [Current values](#current-values)
 - [Rules that always hold](#rules-that-always-hold)
 - [Who is next](#who-is-next)
 - [Storage](#storage)
@@ -54,6 +55,27 @@ deleted when the last receiver has consumed it.
 
 Publishing and receiving are called an **exchange**. A module does not take part
 in it: the worker carries it out for the module, also while the module is busy.
+
+## Current values
+
+An output may also keep a [current value](protocol.md#current). The step
+stores a pending replacement. Writing the visible value cancels an older
+pending change. No message is removed.
+
+A connected output publishes changes in its ordinary exchange turn. The
+older of the pending change and the first queued message goes first. A tie
+publishes the change first. A value uses the same loop credit, pause and
+scheduling rules as a message. Its publication needs no receiver queue
+space. After the flush the worker updates affected input views. Readers
+can miss intermediate values. Use messages if every transition matters.
+
+Disconnecting an input removes its access. An output can keep a value
+without readers. Removing the output deletes it. Pausing a sender keeps
+its last publication visible and delays the next one. A paused reader
+sees empty inputs until it resumes. A saved value can outlive a process.
+Its presence alone says nothing about availability. The optional
+`pendingValues` list in queue levels identifies connected outputs waiting
+to publish a change.
 
 ## When attachment space becomes available
 

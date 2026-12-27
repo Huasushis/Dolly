@@ -4,6 +4,12 @@ One module, written three times: with the Python, Node.js and Rust SDK. All
 three must pass the same cases in `cases/`. Run them with
 `python3 conformance/check_sdk.py`.
 
+The [current value case](current.json) runs the three implementations as
+publishers and readers. Two hubs connect the three senders to one input
+of each reader. Two readings coincide. Readers match source identifiers
+to ordinary messages, read twice, restart, and check that identical writes
+cause no additional notification.
+
 A new SDK is ready when the same module, written with it, passes too.
 
 Run `python3 conformance/check_ports.py` for an instance with input and

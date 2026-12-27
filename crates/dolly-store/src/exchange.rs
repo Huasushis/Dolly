@@ -32,6 +32,8 @@ pub enum Exchange {
     /// Nothing was possible, for example because another module took the last
     /// free place first. Nothing changed.
     Idle,
+    /// Replaced or withdrew an output's value. No message was queued.
+    Updated { port: String, version: u64 },
     Published {
         port: String,
         /// The commit that queued the message.
@@ -93,6 +95,9 @@ impl Store {
         if self.pending_queue_limits.is_some() && self.sealed.contains(port) {
             return false;
         }
+        if self.due_value(port).is_some() {
+            return true;
+        }
         let Some((_, bytes)) = self.mirror.outputs[port].queue.front() else {
             return false;
         };
@@ -106,7 +111,8 @@ impl Store {
                     match self.mirror.balances[index] {
                         Balance::Budget(0) => return false,
                         Balance::Pace(_) => {
-                            return !self.mirror.outputs[port].queue.is_empty()
+                            return (!self.mirror.outputs[port].queue.is_empty()
+                                || self.due_value(port).is_some())
                                 && self.pace_wait(index, now).is_zero()
                                 && self.next_output(index) == Some(port);
                         }
@@ -176,8 +182,13 @@ impl Store {
         name: &str,
         now: Duration,
     ) -> Result<Exchange> {
-        let (version, bytes) = *self.mirror.outputs[&port].queue.front().expect("is_possible");
-        let hubs = self.plan.routes[&port].clone();
+        let update = self.due_value(&port).map(|v| (v, self.mirror.current[&port].published()));
+        let (version, bytes, hubs) = if let Some((v, _)) = &update {
+            (*v, 0, Vec::new())
+        } else {
+            let (v, n) = *self.mirror.outputs[&port].queue.front().expect("is_possible");
+            (v, n, self.plan.routes[&port].clone())
+        };
         let clock = self.pacing.clock;
         let group = self.plan.loop_of_output.get(&port).map(|&index| {
             let members = self.plan.loops[index].members.join(",");
@@ -203,11 +214,26 @@ impl Store {
             } else {
                 None
             };
-            w.one("DELETE FROM outbox WHERE port = ?1 AND version = ?2", (&port, version as i64))?;
+            if let Some((_, slot)) = &update {
+                slot.save(w, &port)?;
+            } else {
+                w.one(
+                    "DELETE FROM outbox WHERE port = ?1 AND version = ?2",
+                    (&port, version as i64),
+                )?;
+            }
             mirror.save_turn(w, module, name)?;
             Ok(charged)
         })?;
         let mirror = &mut self.mirror;
+        if let Some((index, stamp, balance)) = charged {
+            mirror.balances[index] = balance;
+            self.pacing.settled(index, stamp);
+        }
+        if let Some((_, slot)) = update {
+            slot.install(mirror, port.clone());
+            return Ok(Exchange::Updated { port, version });
+        }
         let output = mirror.outputs.get_mut(&port).expect("is_possible");
         output.queue.pop_front();
         output.bytes -= bytes;
@@ -219,10 +245,6 @@ impl Store {
             state.items.push_back(Item { module: sender.clone(), version, bytes });
         }
         mirror.references.insert((sender, version), hubs.len());
-        if let Some((index, stamp, balance)) = charged {
-            mirror.balances[index] = balance;
-            self.pacing.settled(index, stamp);
-        }
         let positions = hubs.into_iter().map(|h| {
             let head = mirror.hubs[&h].head;
             (h, head)

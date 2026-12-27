@@ -248,6 +248,37 @@ define what happens at capacity and use a writable handler to send later.
 A writable handler is a capacity notification, not a periodic timer.
 See [queue reservations](architecture.md#making-room-for-replies).
 
+## Reading the latest value
+
+Two thermometers can supply the same input. Each output keeps its own
+reading, even when both report the same temperature. Use ordinary ports.
+
+```python
+# In the thermometer's handler
+step.set_current("reading", 21)
+
+# In the display
+@display.on_change("readings")
+def redraw(step):
+    step.state = [r["value"] for r in step.current("readings")]
+```
+
+Read an input from any handler. Each step keeps the first snapshot it
+reads per input. The change handler runs for an initial non-empty set
+and later changes, including withdrawal of the last value. Several updates
+can result in one call. Use `on_start` to initialize an empty display as
+well. Set `None` to withdraw a value. A reading can survive a restart.
+Record a time in the value if freshness matters.
+
+The sending module and output of a message are available as `step.source`
+in Python and JavaScript, and `step.source()` in Rust. The two opaque
+identifiers match the `source` of a current value for the same reader.
+Older hosts do not provide them.
+
+JavaScript uses `step.setCurrent`, `await step.current` and `module.onChange`.
+Rust uses `step.set_current`, `step.current` and `module.on_change`.
+See [current values](protocol.md#current) for limits and wake-up rules.
+
 ## State
 
 `step.state` is any JSON value of up to 256 KiB, and `None` at the very first

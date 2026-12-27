@@ -30,6 +30,8 @@
     ]
   },
   "fields": {
+    "reading": {"kind": "int", "min": 0, "max": 99, "default": 0, "description": "A reading to publish, zero to disable"},
+    "checkSource": {"kind": "bool", "default": false, "description": "Compare each sender with the reader's current values"},
     "ticks": {
       "kind": "int",
       "min": 0,

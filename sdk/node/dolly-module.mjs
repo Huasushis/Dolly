@@ -27,7 +27,7 @@
 import fs from "node:fs";
 import { Console } from "node:console";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 
 const MAX_FRAME = 1 << 20;
 const MAX_WAIT_MS = 60_000;
@@ -266,6 +266,24 @@ export class Step {
     this.message = message;
     /** What an operator asked for, in handlers for actions: `name`, `values`. */
     this.action = action;
+    this.source = null;
+    this.changes = new Map();
+    this.snapshots = new Map();
+  }
+
+  /** Read the values at an input without consuming them. */
+  async current(port) {
+    if (!this.snapshots.has(port)) {
+      this.snapshots.set(port, this.#module.connection.request("current", { in: port }).then(r => r.values));
+    }
+    return structuredClone(await this.snapshots.get(port));
+  }
+
+  /** Commit an output's current value with this step. null withdraws it. */
+  setCurrent(port, value) {
+    if (!Object.hasOwn(this.#module.outputs, port)) throw new RangeError("Unknown output");
+    check(value, "current");
+    this.changes.set(port, structuredClone(value));
   }
 
   /**
@@ -389,6 +407,13 @@ export class Module {
     this.#register({ sends: port, handler });
   }
 
+  /** Observe the initial non-empty set, then changes and withdrawals. */
+  onChange(port, options, handler) {
+    if (!Object.hasOwn(this.inputs, port)) throw new RangeError("Unknown input");
+    if (typeof options === "function") [options, handler] = [{}, options];
+    this.#register({ watch: port, seen: 0, sends: options.sends, handler });
+  }
+
   /**
    * Calls the handler when an operator asks for this action. Every action in
    * the package manifest needs one. What was asked is in `step.action`, and is
@@ -510,10 +535,13 @@ export class Module {
       throw new Error(`no handler for the actions ${missing.join(", ")}, see Module.onAction`);
     }
     const answer = await this.connection.request("hello", {
-      major: 1, minor: 0, features: ["events/1", "actions/1", BYTES],
+      major: 1, minor: 0, features: ["events/1", "actions/1", BYTES, "current/1"],
       in: this.inputs, out: this.outputs,
     });
     this.#fixed = { gen: answer.gen, rev: answer.rev };
+    if (this.#sources.some(s => s.watch) && !answer.features?.includes("current/1")) {
+      throw new Error("This host does not support current/1");
+    }
     for (const handler of this.#starting) {
       await this.#step(await this.connection.request("get"), handler);
     }
@@ -565,8 +593,18 @@ export class Module {
     const { port, sends, action, handler } = source;
     if (source.tried === now.clock) return false;
     if (sends !== undefined && !canSend(now, sends, port)) {
-      const produces = port === undefined && action === undefined;
+      const produces = port === undefined && action === undefined && source.watch === undefined;
       if (produces || this.config.connected.out.includes(sends)) return false;
+    }
+    if (source.watch !== undefined) {
+      if ((now.current?.[source.watch] ?? 0) === source.seen) return false;
+      const snapshot = await this.connection.request("current", { in: source.watch });
+      if (snapshot.version === source.seen) return false;
+      source.seen = snapshot.version;
+      return this.#step(now, step => {
+        step.snapshots.set(source.watch, snapshot.values);
+        return handler(step);
+      });
     }
     if (action !== undefined) {
       if (now.action?.name !== action) return false;
@@ -587,7 +625,7 @@ export class Module {
     for (const [key, value] of Object.entries(data)) {
       if (type[key] === BYTES) data[key] = this.attachment(value);
     }
-    return this.#step(now, handler, { port, ref, data, type, alt, missing }, token, source);
+    return this.#step(now, handler, { port, ref, data, type, alt, missing }, token, source, null, head.source);
   }
 
   async #runTimer(now) {
@@ -601,9 +639,10 @@ export class Module {
     return this.#step(now, first.handler);
   }
 
-  async #step(now, handler, message = null, token, source, action = null) {
+  async #step(now, handler, message = null, token, source, action = null, origin = null) {
     const before = JSON.stringify(now.state);
     const step = new Step(this, now.state, message, action, now.held);
+    step.source = origin;
     await handler(step);
     if (step.state === undefined) step.state = null;
     check(step.state, "state");
@@ -613,7 +652,8 @@ export class Module {
     const moves = "take" in command || "send" in command;
     const held = [...step.held].sort();
     if (JSON.stringify(held) !== JSON.stringify([...(now.held ?? [])].sort())) command.hold = held;
-    const saves = moves || "hold" in command || JSON.stringify(step.state) !== before;
+    if (step.changes.size) command.current = Object.fromEntries(step.changes);
+    const saves = moves || "hold" in command || "current" in command || JSON.stringify(step.state) !== before;
     // Do not call again until something other than this step changed.
     if (source && !moves) source.tried = now.clock + Number(saves);
     if (saves) await this.#save(command, "take" in command ? source?.port : undefined);
