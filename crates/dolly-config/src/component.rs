@@ -179,7 +179,7 @@ impl Template {
         }
         flat.feedback.extend(component.feedback.iter().map(|f| Feedback {
             members: f.members.iter().map(|m| inside(name, m)).collect(),
-            budget: f.budget,
+            policy: f.policy,
         }));
         Ok(())
     }

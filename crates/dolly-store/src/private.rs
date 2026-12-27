@@ -44,6 +44,19 @@ fn reject<T>(code: ErrorCode, message: impl Into<String>) -> Result<T> {
     Err(StoreError::Rejected(Rejection::new(code, message)))
 }
 
+/// An outside sender cannot consume an input of the loop whose space it needs.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Admission {
+    Open,
+    Reply,
+    Wait,
+}
+
+/// Even the smallest byte limit admits a single maximum-size message.
+pub(crate) fn guaranteed_places(items: u64, bytes: u64) -> u64 {
+    items.min((bytes / MAX_VALUE as u64).max(1))
+}
+
 impl Store {
     pub fn commit(&mut self, module: &str, c: &Commit) -> Result<Committed> {
         let current = self.module(module)?;
@@ -94,7 +107,7 @@ impl Store {
         let taken = message.map(|t| self.find_token(module, t)).transpose()?;
         let port = c.send.as_ref().map(|(local, _)| format!("{module}.{local}"));
         if let (Some(port), Some(body)) = (&port, &body) {
-            self.check_send(port, body.len() as u64)?;
+            self.check_send(port, body.len() as u64, taken.as_ref())?;
         }
         let mut needs = self.needs(module, c)?;
 
@@ -207,6 +220,9 @@ impl Store {
             self.arrivals.remove(&(hub, input));
         }
         if let (Some(port), Some(body)) = (port, body) {
+            for hub in &self.plan.routes[&port] {
+                mirror.hubs.get_mut(hub).expect("a checked route").staged += 1;
+            }
             let output = mirror.outputs.get_mut(&port).expect("checked above");
             output.queue.push_back((c.version, body.len() as u64));
             output.bytes += body.len() as u64;
@@ -297,7 +313,61 @@ impl Store {
         reject(ErrorCode::NotHead, "the token does not name a first waiting message")
     }
 
-    fn check_send(&self, port: &str, bytes: u64) -> Result<()> {
+    // Leave one place along each paced path for a reply. Count the entire
+    // path, so moving a message from a hub to an input creates no new credit.
+    // Empty queues always take one message, even with a smaller byte limit.
+    pub(crate) fn admission(&self, port: &str) -> Admission {
+        if self.plan.loop_of_hub.is_empty() {
+            return Admission::Open;
+        }
+        let limits = self.queue_limits();
+        let queue = guaranteed_places(limits.queue_items, limits.queue_bytes);
+        let mut result = Admission::Open;
+        for name in &self.plan.routes[port] {
+            let Some(&index) = self.plan.loop_of_hub.get(name) else { continue };
+            let group = &self.plan.loops[index];
+            if !matches!(group.policy, dolly_graph::LoopPolicy::Pace(_)) {
+                continue;
+            }
+            let hub = &self.graph.hubs[name];
+            let capacity = 2 * queue + guaranteed_places(hub.capacity, limits.hub_bytes);
+            let state = &self.mirror.hubs[name];
+            let reserved = hub.to.iter().any(|input| {
+                let receiver = split_address(input).0;
+                group.members.binary_search_by(|m| m.as_str().cmp(receiver)).is_ok()
+                    && state.staged + (state.head - self.mirror.subscriptions[input][name].consumed)
+                        >= capacity - 1
+            });
+            if reserved {
+                // A single publication can lead into several loops. Room
+                // reserved by a different loop is never ours to spend.
+                if self.plan.loop_of_output.get(port) != Some(&index) {
+                    return Admission::Wait;
+                }
+                result = Admission::Reply;
+            }
+        }
+        result
+    }
+
+    // A message on a shared hub uses the same capacity regardless of its
+    // sender. Taking it frees a place even if it came from outside the loop.
+    fn is_loop_message(&self, output: &str, hub: &str) -> bool {
+        self.plan
+            .loop_of_output
+            .get(output)
+            .is_some_and(|index| self.plan.loop_of_hub.get(hub) == Some(index))
+    }
+
+    /// Check the exact head chosen for this input. A shared input may also
+    /// receive messages from outside the loop.
+    pub fn can_reply(&self, module: &str, output: &str, input: &str, token: &str) -> bool {
+        let port = format!("{module}.{input}");
+        let out = format!("{module}.{output}");
+        self.source_of(&port, token).is_some_and(|hub| self.is_loop_message(&out, hub))
+    }
+
+    fn check_send(&self, port: &str, bytes: u64, taken: Option<&(String, String)>) -> Result<()> {
         let (module, local) = split_address(port);
         if !self.graph.ports[module].outputs.iter().any(|p| p == local) {
             return reject(ErrorCode::Denied, format!("{local:?} is not an output of this module"));
@@ -315,6 +385,16 @@ impl Store {
                 && output.bytes + bytes <= self.queue_limits().queue_bytes);
         if !fits {
             return reject(ErrorCode::WouldBlock, format!("the queue of {local:?} is full"));
+        }
+        match self.admission(port) {
+            Admission::Open => {}
+            Admission::Reply if taken.is_some_and(|(hub, _)| self.is_loop_message(port, hub)) => {}
+            _ => {
+                return reject(
+                    ErrorCode::WouldBlock,
+                    "room is reserved for a reply within the loop",
+                );
+            }
         }
         if self.is_full()? {
             return reject(ErrorCode::WouldBlock, "the storage limit of the instance is reached");

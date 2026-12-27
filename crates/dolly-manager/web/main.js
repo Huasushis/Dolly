@@ -93,7 +93,7 @@ function newPage() {
     place: (p) => { places = p; save(); },
   } });
   const create = (event) => run(event, async () => {
-    if (!name.reportValidity()) return;
+    if (!name.reportValidity() || !e.reportValidity()) return;
     const args = { template: e.draft.template };
     if (deploy.value.trim()) args.deploy = parseDocument(deploy.value);
     const instance = name.value;

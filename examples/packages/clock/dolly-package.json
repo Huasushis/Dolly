@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "clock",
-  "release": "1.0.1",
+  "release": "1.0.2",
   "summary": "Sends the time at a regular interval",
   "stateFormat": 1,
   "run": {"runtime": "python", "entry": "main.py"},

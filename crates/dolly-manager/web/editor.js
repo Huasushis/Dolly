@@ -2,7 +2,7 @@
 // sees what it means, then it happens.
 import { button, change, confirm, fieldControl, h, icon, labelled, look, note, parseDocument, run, state, when } from "./page.js";
 import { t } from "./text.js";
-import { BUDGET, Draft, arrange, splitAddress } from "./draft.js";
+import { BUDGET, PACE, Draft, arrange, splitAddress } from "./draft.js";
 import { graphView } from "./graph.js";
 
 /**
@@ -14,15 +14,18 @@ export function editor({ draft, places = {}, editable, on = {} }) {
   // Has its place from the beginning. Otherwise the buttons below would move
   // when the answer comes, perhaps just when somebody clicks.
   const verdict = h("div", { class: "verdict", role: "status" }, state("busy", t("The draft is being checked.")));
+  const limits = h("form", { class: "loop-limits", "aria-label": t("Loop limits"), on: { submit: (event) => event.preventDefault() } });
   const json = h("textarea", { class: "json", rows: 24, spellcheck: "false", "aria-label": t("Template as JSON") });
   let chosen;
   let checking;
   let round = 0;
 
-  const refresh = () => {
+  const refresh = (keepFields = false) => {
     view.show(draft, places);
     undo.disabled = !draft.past.length;
+    redo.disabled = !draft.future.length;
     showSide();
+    if (!keepFields) showLimits();
     showJson();
     clearTimeout(checking);
     if (editable) {
@@ -31,15 +34,15 @@ export function editor({ draft, places = {}, editable, on = {} }) {
       checking = setTimeout(() => check(asked), 250);
     }
   };
-  const changed = () => {
-    refresh();
+  const changed = (keepFields = false) => {
+    refresh(keepFields);
     on.change?.();
   };
   const view = graphView({
     editable,
     on: {
       select: (kind, name) => { chosen = kind && { kind, name }; showSide(); },
-      change: changed,
+      change: () => changed(),
       place: (p) => { places = p; on.place?.(p); },
     },
   });
@@ -62,11 +65,72 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     const { open, stale } = answer.loops ? draft.compareLoops(answer.loops) : { open: [], stale: [] };
     verdict.replaceChildren(
       answer.valid ? state("good", t("The draft is valid.")) : state("warning", answer.problem),
-      ...open.map((members) => h("p", {},
-        t("{0} form a loop. A loop needs a budget: the number of messages it may send before somebody refills it.", members.join(", ")), " ",
-        button(t("Permit it with {0} messages", BUDGET), () => { draft.setBudget(members, BUDGET); changed(); }))),
-      ...stale.map(({ members }) => h("p", {}, t("There is a budget for {0}, but these do not form a loop.", members.join(", ")), " ",
-        button(t("Remove"), () => { draft.dropBudget(members); changed(); }))));
+      ...open.map((members) => h("div", { class: "row loop-choice" },
+        h("strong", {}, t("Loop detected · {0}", members.join(", "))),
+        button(t("Set a budget of {0}", BUDGET), () => addLimit(members, { budget: BUDGET })),
+        button(t("Run continuously"), () => addLimit(members, { pace: PACE }), { class: "positive" }))),
+      ...stale.map(({ members }) => h("p", {}, t("{0} no longer form a loop.", members.join(", ")), " ",
+        button(t("Remove limit"), () => { draft.dropLoop(members); changed(); }))));
+  };
+
+  // Limits stay visible when a hub is selected after drawing a connection.
+  const addLimit = (members, limit) => {
+    draft.setLoop(members, limit);
+    changed();
+    limits.querySelectorAll("select")[draft.template.feedback.length - 1].focus();
+  };
+  const loopFields = ({ members, budget, pace }, component) => {
+    const name = members.join(", ");
+    const mode = h("select", { name: "mode", disabled: !editable },
+      h("option", { value: "budget", selected: !pace }, t("Fixed budget")),
+      h("option", { value: "pace", selected: !!pace }, t("Continuous")));
+    mode.addEventListener("change", () => {
+      const index = [...limits.querySelectorAll("select")].indexOf(mode);
+      draft.setLoop(members, mode.value === "pace" ? { pace: PACE } : { budget: BUDGET }, component);
+      changed();
+      limits.querySelectorAll("select")[index].focus();
+    });
+    const number = (name, value, max = 1_000_000) =>
+      h("input", { name, type: "number", min: 1, max, required: true, value, disabled: !editable });
+    const burst = pace && number("burst", pace.burst);
+    const period = pace && number("period_ms", pace.period_ms, 86_400_000);
+    const total = !pace && number("budget", budget);
+    const fields = h("fieldset", { class: "loop-limit" },
+      h("legend", {}, component == null ? name : t("{0} in every copy of {1}", name, component)),
+      h("div", { class: "limit-fields" },
+        labelled(t("Mode"), mode),
+        pace ? [labelled(t("Burst limit"), burst), labelled(t("Period (ms)"), period)] : labelled(t("Messages"), total),
+        editable && button(t("Remove limit"), () => { draft.dropLoop(members, component); changed(); }, { symbol: "remove" })),
+      h("small", {}, pace
+        ? t("The loop gains one publication per period, up to the burst limit. All members share it.")
+        : t("All members share this budget. When it runs out, publication waits for a manual refill.")));
+    for (const control of pace ? [burst, period] : [total]) {
+      // Invalidate a previous preview even if a partially typed number is invalid.
+      control.addEventListener("input", () => {
+        clearTimeout(checking);
+        round += 1;
+        verdict.replaceChildren(state("quiet", t("Finish editing the loop limits.")));
+        on.change?.();
+      });
+      control.addEventListener("change", () => {
+        if (!control.reportValidity()) return;
+        if (pace && !(burst.validity.valid && period.validity.valid)) return;
+        const limit = pace ? { pace: { burst: burst.valueAsNumber, period_ms: period.valueAsNumber } }
+          : { budget: total.valueAsNumber };
+        draft.setLoop(members, limit, component);
+        changed(true);
+      });
+    }
+    return fields;
+  };
+  const showLimits = () => {
+    const fields = [
+      ...(draft.template.feedback ?? []).map((f) => loopFields(f)),
+      ...Object.entries(draft.section("components")).flatMap(([name, c]) =>
+        (c.feedback ?? []).map((f) => loopFields(f, name))),
+    ];
+    limits.hidden = !fields.length;
+    limits.replaceChildren(h("h3", {}, t("Loop limits")), ...fields);
   };
 
   // ----- properties of what was chosen -----
@@ -159,14 +223,6 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     return [
       h("h3", {}, t("Configuration")),
       labelled(t("Label"), label),
-      ...(draft.template.feedback ?? []).map((f) => {
-        const budget = h("input", { type: "number", min: 1, max: 1_000_000, required: true, value: f.budget, disabled: !editable });
-        budget.addEventListener("change", () => {
-          if (budget.reportValidity()) { draft.setBudget(f.members, budget.valueAsNumber); changed(); }
-        });
-        return h("div", {}, labelled(t("Budget of the loop {0}", f.members.join(", ")), budget),
-          editable && button(t("Remove"), () => { draft.dropBudget(f.members); changed(); }));
-      }),
       h("p", { class: "quiet" }, editable
         ? t("Choose a module or hub to change it.")
         : t("Choose a module or hub to see its settings.")),
@@ -225,10 +281,11 @@ export function editor({ draft, places = {}, editable, on = {} }) {
   const packages = () => [...new Map(draft.packages.map((p) => [p.name, `${p.name}: ${p.summary}`])).entries()];
   const components = () => Object.keys(draft.section("components")).map((c) => [c, c]);
   const undo = button(t("Undo"), () => { draft.undo(); changed(); }, { symbol: "undo" });
+  const redo = button(t("Redo"), () => { draft.redo(); changed(); }, { symbol: "redo" });
   const tools = h("div", { class: "row tools" },
     editable && adder(t("Add a module…"), packages, (p) => draft.addModule(p)),
     editable && components().length > 0 && adder(t("Add a copy of a component…"), components, (c) => draft.addCopy(c)),
-    editable && undo,
+    editable && undo, editable && redo,
     button(t("Arrange"), () => view.rearrange(), { symbol: "arrange" }),
     h("div", { class: "row zoom" },
       button("−", () => view.zoomOut(), { "aria-label": t("Smaller") }), view.scale,
@@ -239,13 +296,14 @@ export function editor({ draft, places = {}, editable, on = {} }) {
     h("span", { class: "legend in" }, t("Input")), h("span", { class: "legend out" }, t("Output")), view.hint);
   const element = h("div", { class: "editor" },
     h("div", { class: "workspace" }, tools,
-      h("div", { class: "split" }, h("div", { class: "drawing" }, view.element, guide), side)),
+      h("div", { class: "split" }, h("div", { class: "drawing" }, view.element, guide), side), limits),
     editable && verdict,
     h("details", { class: "source" }, h("summary", {}, t("Template as JSON")), json,
       editable && button(t("Use this text"), useJson)));
   refresh();
   return {
     element,
+    reportValidity: () => limits.reportValidity(),
     showStatus: view.showStatus,
     get draft() { return draft; },
     load: (next, layout = places) => { draft = next; places = layout; view.choose(); refresh(); },
@@ -284,12 +342,21 @@ function effects(proposal) {
   const wires = proposal.connections;
   if (wires) {
     const list = (sign, title, all) => (all ?? []).map(([from, to]) => h("li", {}, h("span", { class: "sr" }, title), `${sign} ${from} → ${to}`));
-    lines.push(h("li", {}, t("Connections:"), h("ul", { class: "diff" }, list("−", t("removed"), wires.removed), list("+", t("added"), wires.added))));
+    if (wires.removed.length || wires.added.length) {
+      lines.push(h("li", {}, t("Connections:"), h("ul", { class: "diff" }, list("−", t("removed"), wires.removed), list("+", t("added"), wires.added))));
+    }
     add("rerouted", "good", t("Connections that use another hub:"), wires.rerouted.map((path) => path.join(" → ")));
     add("changed", "good", t("New, removed or changed hubs:"), wires.changed_hubs);
-    const budgets = (list) => list.map((f) => t("{0}: {1} messages", f.members.join(", "), f.budget)).join("; ") || t("none");
-    const [before, after] = [budgets(wires.old_feedback), budgets(wires.new_feedback)];
-    if (before !== after) lines.push(h("li", {}, state("warning", t("Budgets of loops:")), h("strong", {}, `${before} → ${after}`)));
+    const describe = (f) => f?.pace
+      ? t("Continuous · 1 every {0} ms · burst {1}", f.pace.period_ms, f.pace.burst)
+      : f ? t("Fixed budget · {0}", f.budget) : t("none");
+    const byMembers = (list) => new Map(list.map((f) => [f.members.join(", "), f]));
+    const [before, after] = [byMembers(wires.old_feedback), byMembers(wires.new_feedback)];
+    for (const name of new Set([...before.keys(), ...after.keys()])) {
+      const old = describe(before.get(name));
+      const next = describe(after.get(name));
+      if (old !== next) lines.push(h("li", {}, state("warning", t("Loop · {0}", name)), h("strong", {}, `${old} → ${next}`)));
+    }
   }
   for (const [module, { before, after }] of Object.entries(proposal.grants ?? {})) {
     lines.push(h("li", {}, state("warning", t("May use something else outside its own directories:")), h("strong", {}, module),
@@ -303,12 +370,13 @@ function effects(proposal) {
  * `plan`. `base()` is the version that the change was made for, if any: if
  * somebody else was faster, their change would be undone unnoticed.
  */
-export function changePanel({ instance, title, args, base, done, tools }) {
+export function changePanel({ instance, title, args, base, done, tools, reportValidity }) {
   const place = h("div", { class: "plan" });
   let revision = 0;
   const clear = () => { revision += 1; place.replaceChildren(); };
   const plan = async () => {
     clear();
+    if (reportValidity && !reportValidity()) return;
     const request = revision;
     const planned = await look("plan", { instance, args: args() });
     if (request !== revision) return;
@@ -334,7 +402,7 @@ export function changePanel({ instance, title, args, base, done, tools }) {
     }), { class: "primary", disabled: planned.needsConfirmation });
     agree.addEventListener("change", () => { apply.disabled = !agree.checked; });
     place.replaceChildren(h("section", { class: "card" }, h("h3", {}, t("What this changes")), effects(proposal),
-      planned.needsConfirmation && labelled(t("Yes, modules or connections are added or removed."), agree),
+      planned.needsConfirmation && labelled(t("I have reviewed the changes to modules, connections and loop limits."), agree),
       planned.needsConfirmation && h("details", {}, h("summary", {}, t("If messages are still waiting")),
         labelled(t("Wait at most this many seconds"), within, t("If they are not consumed by then, nothing changes.")),
         labelled(t("Discard such messages"), discard)),

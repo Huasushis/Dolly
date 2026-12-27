@@ -207,8 +207,9 @@ service behaves.
 - Actions: carried out once, in order, by modules that are asleep as well, or
   expired if no process got them in time.
 
-The [fault tests](../crates/dolly-store/tests/faults.rs) cover 19 kinds of
-transactions, including the release of temporary uploads, the choice of a
+The [fault tests](../crates/dolly-store/tests/faults.rs) cover 21 kinds of
+transactions, including paced fan-out, saving credit on shutdown, the
+release of temporary uploads, the choice of a
 message for an input with several sources, the acknowledgement of a
 time-limited action and the transition from accepting a module restart to
 recording the observed generation.
@@ -219,6 +220,27 @@ reopens the database after each publication and receipt. It verifies
 A [connection test](../crates/dolly-store/tests/reconnect.rs) adds another
 source to an input, then reopens the database before looking at the
 original message again. The original head and token must remain available.
+
+## Continuous loops
+
+The original graph and storage models cover finite budgets only. The
+[pacing tests](../crates/dolly-store/tests/pace.rs) use a controlled
+clock to check the exact boundary, fractional progress across restarts,
+burst cap, shared rotation, failed transactions and configuration
+changes. A real lock test checks the publication time after a wait.
+[Reply tests](../crates/dolly-store/tests/replies.rs) compare the same
+shallow queues under both policies, including a shared hub and a shared
+input. [Writer tests](../crates/dolly-host/tests/pacing.rs) wait for
+publications without polling, change a long deadline and verify wake-up
+after a reader consumes.
+
+[Manager checks](../conformance/check_manager.py) kill the test worker
+with its allowance exhausted and exercise a live policy change. The
+[port checks](../conformance/check_ports.py) run Python, JavaScript and
+Rust in the same loop across restarts. [Browser checks](../conformance/check_web.py)
+create the return connection, switch policies and distinguish waiting
+for a token from waiting for a reader. These checks cannot establish
+progress for arbitrary module programs or long-term resource usage.
 
 ## Many instances
 

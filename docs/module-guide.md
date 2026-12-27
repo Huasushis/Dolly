@@ -231,6 +231,23 @@ producing the message is expensive.
 After a step was saved, delivery is certain, but it takes time: the message goes
 through the queue of the output, the hub, and the queue of each receiver.
 
+## Continuous two-way communication
+
+Update the client library bundled in each participating package and
+publish a new package release before enabling pacing. Declare the output
+when registering a message handler. The current clients can consume and
+reply in one step even when the last place is reserved for replies.
+A producer that only sends must wait. Keeping the input or consuming an
+operator action cannot use the reservation. Avoid binding an independent
+status output to the same atomic publication as a busy loop.
+
+The [relay example](../examples/packages/relay/main.py) saves the first
+send once, then consumes and sends in the same step. If the application
+must consume before replying, keep only bounded pending work in state,
+define what happens at capacity and use a writable handler to send later.
+A writable handler is a capacity notification, not a periodic timer.
+See [queue reservations](architecture.md#making-room-for-replies).
+
 ## State
 
 `step.state` is any JSON value of up to 256 KiB, and `None` at the very first

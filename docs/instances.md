@@ -279,6 +279,46 @@ A module you remove loses its state. Its files stay in the directory.
 Without the manager, stop the instance and use `dolly apply DIRECTORY TEMPLATE --base N`, where `N` is
 the version `cfg` shown by `inspect`.
 
+## Controlling a loop
+
+In **Connections**, draw the return path, then choose either a fixed
+budget or continuous operation in **Loop limits**. Review the affected
+members, period and burst before applying. Changing the policy resets
+the allowance. Adjusting the period of an existing paced group preserves
+its balance. These are connection changes and require review.
+
+The example sends one message back and forth. The first module starts
+it once, even if the worker later restarts.
+
+```sh
+dolly package install examples/packages/relay
+dolly plan examples/templates/two-way.json
+dolly init exchange examples/templates/two-way.json
+dolly run exchange
+```
+
+Stop with Ctrl+C. Inspect with `dolly inspect exchange`. Running the same
+directory again resumes the exchange. For a managed instance, check
+`dolly instance status NAME` or the **Overview** tab.
+
+| Observation | Action |
+|---|---|
+| A fixed budget is exhausted | Check the traffic, then set the remaining total, for example `dolly instance refill NAME 100 A B` |
+| A paced loop has no token | It resumes automatically when it has a token and all routes have room |
+| A place is reserved for replies | Allow downstream consumption. Update the module client if it waits only for ordinary writable outputs |
+| Readers wait on one another | Check full hubs, paused readers and atomic fan-out. Have a module consume first or review capacity |
+| A continuous exchange is no longer useful | Pause it and inspect the modules. A rate limit cannot decide when the work is finished |
+
+In status data, `levels.loops` contains fixed budgets and `levels.paced`
+contains members, burst, period, available tokens, time to a token in
+milliseconds (`retry_ms`) and successful publications (`published`).
+A zero wait says nothing about downstream capacity. The command
+`dolly instance metrics NAME` exposes `dolly_loop_tokens`,
+`dolly_loop_wait_seconds`, `dolly_loop_publications_total` and
+`dolly_interlocked_groups`. Alert on unexpected sustained publications
+or persistent queue growth. Memory, process, queue and storage limits
+remain independent of publication rate.
+
 ## Pausing exchanges
 
 Pause message exchanges for the whole instance with `dolly instance pause one`

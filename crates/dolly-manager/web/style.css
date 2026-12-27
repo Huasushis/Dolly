@@ -198,6 +198,16 @@ summary { cursor: pointer; color: var(--quiet); padding: 4px 0; }
 .side .field { margin: 14px 0; }
 .side label { font-weight: 500; }
 .side .danger { margin-top: 4px; }
+.loop-limits { border-top: 1px solid var(--border); padding: 14px 16px; }
+.loop-limits h3 { font-size: 14px; }
+.loop-limit { margin: 10px 0 0; padding: 0 12px 10px; }
+.loop-limit legend { padding-inline: 5px; font-weight: 600; color: var(--blue); }
+.limit-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; margin: 6px 0; }
+.limit-fields .field { flex: 0 1 146px; margin: 0; min-width: 0; }
+.limit-fields .field:first-child { flex-basis: 186px; }
+.limit-fields label { font-weight: 500; font-size: 13px; }
+.limit-fields button { margin-inline-start: auto; }
+.loop-choice { margin-top: 8px; }
 @media (max-width: 1000px) {
   main { padding: 18px 16px; }
   header.title { gap: 6px 12px; }
@@ -225,6 +235,11 @@ summary { cursor: pointer; color: var(--quiet); padding: 4px 0; }
   .tools .add { flex: 1 1 130px; }
   .tools .add select { width: 100%; min-width: 0; }
   .tools button, .top button, .top select { padding-inline: 9px; }
+  .loop-limits { padding: 10px; }
+  .limit-fields { gap: 8px; }
+  .limit-fields .field:first-child { flex-basis: 100%; }
+  .limit-fields .field { flex: 1 1 110px; }
+  .limit-fields button { margin: 0; }
   .top .icon { display: none; }
   .zoom { margin-left: auto; }
   .row.zoom { gap: 0; }

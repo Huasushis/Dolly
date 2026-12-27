@@ -447,7 +447,7 @@ dolly instance resume [OPTIONS] <NAME>
 
 ## `dolly instance refill`
 
-Allow a feedback loop to send further messages.
+Set the remaining publications of a loop with a fixed budget.
 
 ```text
 dolly instance refill [OPTIONS] <NAME> <budget> <MODULE>...

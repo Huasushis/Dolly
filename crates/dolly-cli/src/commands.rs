@@ -298,6 +298,18 @@ fn plan(c: &Context, template: &Path, deploy: Option<&Path>) -> Result<()> {
                 println!("{output} -> {hub} -> {}", plan.graph.hubs[hub].to.join(", "));
             }
         }
+        for entry in &plan.graph.feedback {
+            let members = entry.members.join(", ");
+            match entry.policy {
+                dolly_graph::LoopPolicy::Budget(n) => {
+                    println!("Loop {members} has a budget of {n} publications")
+                }
+                dolly_graph::LoopPolicy::Pace(p) => println!(
+                    "Loop {members} earns one publication every {} ms, burst up to {}",
+                    p.period_ms, p.burst
+                ),
+            }
+        }
     });
     Ok(())
 }

@@ -40,6 +40,27 @@ def ring(step):
 module.run()
 """
 
+KEEP = """
+import dolly_module
+
+module = dolly_module.Module(inputs={"i": ["json"]}, outputs={"o": ["json"]})
+
+
+@module.on_writable("o")
+def send(step):
+    if module.values["send"] and (step.state or 0) < 2:
+        step.state = (step.state or 0) + 1
+        step.send("o", {"n": step.state})
+
+
+@module.on_message("i")
+def keep(step):
+    step.keep()
+
+
+module.run()
+"""
+
 
 class WithConsole(Managed):
     def __init__(self, directory):
@@ -383,13 +404,15 @@ def use(site, b, pictures):
     page("The draft is valid.")
     # A loop is explained, and permitted with one click.
     wire("out Tally.sum", "hub v")
-    page("Tally form a loop")
-    b.click("button", "Permit it")
+    page("Loop detected · Tally")
+    b.click(".verdict button", "Set a budget")
     page("The draft is valid.")
+    assert b.run("JSON.parse(document.querySelector('.source textarea').value).feedback") == [
+        {"members": ["Tally"], "budget": 1000}]
     # Without the connection, the budget has nothing to do.
     b.until("document.querySelector('[data-key=\"wire Tally.sum → v\"]').focus() ?? true")
     b.press("\ue017")
-    page("There is a budget for Tally")
+    page("Tally no longer form a loop")
     b.click(".verdict button", "Remove")
     page("The draft is valid.")
     for _ in range(4):
@@ -503,7 +526,7 @@ def use(site, b, pictures):
     b.press("\ue007")
     b.run("document.querySelector('[data-key=\"hub v\"]').focus()")
     b.press("\ue007")
-    page("Tally form a loop")
+    page("Loop detected · Tally")
     b.click("button", "Discard the draft")
 
     # The list follows changes that are made elsewhere, without a reload.
@@ -525,10 +548,147 @@ def use(site, b, pictures):
     b.fill("header.top select", "en")
     page("Choose a module or hub to change it.")
 
+    continuous(site, b, address, picture)
+    reserved(site, b, address, picture)
     site.web("close")
     page("There is no session, or it has ended")
     assert b.complaints == [], b.complaints
-    return "an instance is drawn, started, changed, moved and stopped in a browser"
+    return "drawing, starting, changing and stopping instances, loop limits and reserved replies in a browser"
+
+
+def continuous(site, b, address, picture):
+    """Close a two-way loop by hand, set its rate and switch it back to a fixed budget."""
+    # One initial message. Both tallies consume and forward without growing the value.
+    site.create("two-way", {
+        "format": 1, "label": "Two-way exchange",
+        "modules": {
+            "Seed": {"package": "meter", "label": "Seed", "set": {"count": 1}},
+            "A": {"package": "tally", "label": "Left", "set": {"enabled": False}},
+            "B": {"package": "tally", "label": "Right", "set": {"enabled": False}},
+        },
+        "hubs": {"seed": {"from": ["Seed.v"], "to": ["A.x"], "capacity": 1}},
+    })
+    b.open(f"{address}#/instance/two-way/connections")
+    for source, target in [("A", "B"), ("B", "A")]:
+        b.click(f'[data-key="out {source}.sum"]')
+        b.click(f'[data-key="in {target}.x"]')
+    b.until("document.querySelector('.verdict').innerText.includes('Loop detected · A, B')")
+    b.click(".verdict button", "Run continuously")
+    mode = '.loop-limit select'
+    burst = '.loop-limit [name="burst"]'
+    period = '.loop-limit [name="period_ms"]'
+    values = "JSON.parse(document.querySelector('.source textarea').value).feedback"
+    b.fill(burst, "2")
+    b.fill(period, "350")
+    expected = [{"members": ["A", "B"], "pace": {"burst": 2, "period_ms": 350}}]
+    assert b.run(values) == expected
+    b.fill(mode, "budget")
+    assert b.run(values) == [{"members": ["A", "B"], "budget": 1000}]
+    b.click(".tools button", "Undo")
+    assert b.run(values) == expected
+    b.click(".tools button", "Redo")
+    assert b.run(values) == [{"members": ["A", "B"], "budget": 1000}]
+    b.click(".tools button", "Undo")
+    b.reload()
+    b.until("document.querySelector(args[0])?.value === '350'", period)
+    assert b.run(values) == expected
+    b.click("button", "Show what this changes")
+    b.until("document.querySelector('.plan').innerText.includes('Continuous · 1 every 350 ms · burst 2')")
+    for field, value in [(burst, "0"), (period, "86400001"), (period, "1.5")]:
+        b.fill(field, value)
+        assert not b.run("document.querySelector(args[0]).validity.valid", field)
+        assert not b.run("!!document.querySelector('.plan button')"), "invalid input kept a stale preview"
+        b.fill(field, "2" if field == burst else "350")
+    b.command("browsingContext.setViewport", context=b.context, viewport={"width": 360, "height": 740})
+    b.until("document.querySelector('.verdict').innerText.includes('The draft is valid.')")
+    b.click(".tools button", "Fit")
+    assert b.run("document.documentElement.scrollWidth === innerWidth")
+    b.place(period)
+    picture("loop-narrow")
+    b.command("browsingContext.setViewport", context=b.context, viewport={"width": 1280, "height": 900})
+
+    def apply(summary, version):
+        b.click("button", "Show what this changes")
+        b.until("document.querySelector('.plan').innerText.includes(args[0])", summary)
+        assert b.run("document.querySelector('.plan button').disabled")
+        b.click(".plan .check input")
+        b.click(".plan button", "Apply the change")
+        b.until("document.querySelector('.notes').innerText.includes(args[0])", f"at version {version}")
+        return site.ask("configuration", "two-way")["template"]["feedback"]
+
+    assert apply("Continuous · 1 every 350 ms · burst 2", 2) == expected
+    b.reload()
+    b.until("document.querySelector(args[0])?.value === '350'", period)
+    assert b.run(values) == expected
+    b.fill("header.top select", "zh")
+    b.until("document.querySelector('.verdict')?.innerText.includes('草稿有效')")
+    assert b.run("document.querySelector('.loop-limits').innerText.includes('补充间隔')")
+    b.click(".tools button", "适应画布")
+    b.place(burst)
+    picture("loop-zh")
+    b.fill("header.top select", "en")
+    b.click(".tabs a", "Overview")
+    b.click("header.title button", "Start")
+    b.until("document.querySelector('.paced tbody')?.innerText.includes('1 every 350 ms')")
+    b.until("Number(document.querySelector('.paced tbody td:last-child')?.textContent) > 2")
+    assert not b.run("!!document.querySelector('.paced button, .budget tbody button')")
+    assert b.run("document.querySelector('.paced tbody td:nth-child(3)').textContent.endsWith(' / 2')")
+    assert site.ask("status", "two-way")["worker"]["levels"]["paced"][0]["published"] > 2
+    b.until("document.querySelectorAll('.chart .line').length === 2", within=30)
+    b.place(".paced tbody")
+    picture("loop-running")
+    b.click(".tabs a", "Connections")
+    b.fill(mode, "budget")
+    b.fill('.loop-limit [name="budget"]', "5")
+    assert apply("Continuous · 1 every 350 ms · burst 2 → Fixed budget · 5", 3) == [
+        {"members": ["A", "B"], "budget": 5}]
+    b.click(".tabs a", "Overview")
+    b.until("document.querySelector('.budget tbody button')?.innerText.includes('Refill')")
+    assert not b.run("!!document.querySelector('.paced tbody tr')")
+    site.ask("stop", "two-way")
+
+
+def reserved(site, b, address, picture):
+    """Queue reservations, automatic rate limits and exhausted budgets are distinct."""
+    site.package("keeper", {
+        "run": {"runtime": "python", "entry": "main.py"}, "ports": {"in": ["i"], "out": ["o"]},
+        "fields": {"send": {"kind": "bool", "default": True, "description": "Send two messages"}},
+    }, {"main.py": KEEP, "dolly_module.py": (ROOT / "sdk/python/dolly_module.py").read_text()})
+    # Each path has a single slot in the output, hub and input. After two
+    # messages, the third slot is reserved for replies. D sends nothing.
+    site.create("reserved", {
+        "format": 1, "label": "Waiting for readers", "limits": {"queueItems": 1},
+        "modules": {m: {"package": "keeper", "label": m, "set": {"send": m != "D"}} for m in "ABCDEF"},
+        "hubs": {m: {"from": [f"{m}.o"], "to": [f"{peer}.i"], "capacity": 1}
+                 for m, peer in zip("ABCDEF", "BADCEF")},
+        "feedback": [
+            {"members": ["A", "B"], "pace": {"burst": 4, "period_ms": 100}},
+            {"members": ["C", "D"], "pace": {"burst": 4, "period_ms": 100}},
+            {"members": ["E"], "pace": {"burst": 1, "period_ms": 86_400_000}},
+            {"members": ["F"], "budget": 1},
+        ],
+    })
+    site.ask("start", "reserved")
+    b.open(site.web("open", "--read-only")["url"])
+    b.until("document.body.innerText.includes('This session can look')")
+    b.open(f"{address}#/instance/reserved/overview")
+    for text in ("A.o can only send while consuming from A.i", "Space on C.o is reserved for replies",
+                 "E.o cannot publish yet · rate limit", "F.o cannot publish yet · the budget"):
+        b.until("document.querySelector('main .effects')?.innerText.includes(args[0])", text)
+    for module, word in [("E", "rate limited"), ("F", "blocked")]:
+        row = f'main tbody a[href$="logs?{module}"]'
+        assert b.run("document.querySelector(args[0]).closest('tr').querySelector('.state').innerText.includes(args[1])",
+                     row, word)
+    assert not b.run("!!document.querySelector('.budget button, .paced button, .effects [data-kind=critical]')")
+    assert not site.ask("status", "reserved")["worker"]["interlocked"]
+    picture("loop-waiting")
+    b.click(".tabs a", "Connections")
+    b.until("document.querySelectorAll('.loop-limit').length === 4")
+    # Options still match :enabled in Firefox even inside a disabled select.
+    controls = ".loop-limit input, .loop-limit select"
+    assert b.run("[...document.querySelectorAll(args[0])].filter(e => e.disabled).length", controls) == 11
+    assert not b.run("!!document.querySelector('.loop-limit :is(input, select):enabled, .loop-limit button, .verdict')")
+    site.ask("stop", "reserved")
 
 
 def run(part, *arguments):

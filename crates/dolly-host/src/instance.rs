@@ -338,7 +338,7 @@ pub fn clone(source: &Path, target: &Path, label: &str, library: &Library) -> Re
 pub fn adopt(root: &Path) -> Result<Identity> {
     let (mut identity, lock) = lock(root)?;
     let instance = Instance { root: root.to_path_buf(), identity: identity.clone(), _lock: lock };
-    let mut store = Store::open(&root.join("state/local.db"))?;
+    let mut store = Store::open_offline(&root.join("state/local.db"))?;
     let mut configuration = Configuration::read(&store)?;
     for member in configuration.members.values_mut() {
         member.directory = place(&data_directory(root, &member.mid))?;
@@ -444,7 +444,7 @@ impl Instance {
 
     /// Opens the database and checks that every module directory is in place.
     pub fn store(&self) -> Result<Store> {
-        let store = Store::open(&self.root.join("state/local.db"))?;
+        let store = Store::open_offline(&self.root.join("state/local.db"))?;
         let configuration = Configuration::read(&store)?;
         for (name, member) in &configuration.members {
             let directory = data_directory(&self.root, &member.mid);

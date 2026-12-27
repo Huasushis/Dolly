@@ -27,6 +27,7 @@ use dolly_schedule::{Arbiter, Ticket};
 use dolly_store::{
     Arrival, Commit, Committed, Exchange, Limits, MessageStatus, PendingAction, Store, StoreError,
 };
+use dolly_wire::protocol::ReplyPorts;
 use dolly_wire::{ErrorCode, Rejection};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -61,6 +62,7 @@ pub struct View {
     pub state: Arc<str>,
     pub ready: Vec<String>,
     pub writable: Vec<String>,
+    pub reply: ReplyPorts,
     /// First waiting message by local input name.
     pub heads: BTreeMap<String, Arc<Arrival>>,
     /// Inputs whose first message was shown to the module.
@@ -108,6 +110,7 @@ impl Seat {
             state: s.state,
             ready: s.ready,
             writable: s.writable,
+            reply: ReplyPorts::default(),
             heads: BTreeMap::new(),
             peeked: BTreeSet::new(),
             unsaved_heads: BTreeSet::new(),
@@ -223,6 +226,8 @@ struct Held {
     steps: usize,
     since: Option<Instant>,
     changed: BTreeSet<String>,
+    /// A downstream consumption may let another module initiate a message.
+    recheck: BTreeSet<String>,
     answers: Vec<(oneshot::Sender<Answer>, Answer)>,
     events: Vec<Event>,
 }
@@ -387,6 +392,7 @@ pub fn start(
     // A previous worker may have stopped before the connection closed.
     // On-demand modules might never start another process.
     store.release_abandoned_uploads()?;
+    store.start_pacing();
     store.defer_flush();
     let names: Vec<String> = store.modules().map(String::from).collect();
     let mut seats = BTreeMap::new();
@@ -427,7 +433,7 @@ pub fn start(
     std::thread::Builder::new()
         .name("dolly-writer".into())
         .spawn(move || {
-            let outcome = engine.run(&inbox);
+            let outcome = engine.run(&inbox).and_then(|()| engine.store.settle_pacing());
             drop(inbox);
             let _ = done.send(outcome.map(|()| engine.store));
         })
@@ -460,6 +466,10 @@ impl Engine {
                     Err(TryRecvError::Empty) => break,
                 }
             }
+            // Deadlines must also be noticed under continuous unrelated load.
+            if turns == 0 {
+                self.offer_paced();
+            }
             if self.turn()? {
                 turns += 1;
                 let held = &self.held_back;
@@ -480,9 +490,17 @@ impl Engine {
             if self.tidy()? {
                 continue;
             }
-            // An idle query itself wakes this thread. Wait for the retry
-            // instead of waking the caller on every such query.
-            if !self.cleanup_pending() {
+            // Inspect future deadlines before ready senders. A token earned
+            // between these reads will be noticed by the second one. No
+            // timer survives a pause, a topology change or shutdown.
+            let pacing = (!self.held).then(|| self.store.next_paced_exchange()).flatten();
+            let ready = self.offer_paced();
+            if self.exchange.has_eligible() {
+                continue;
+            }
+            // An idle query itself wakes this thread. Avoid a notification
+            // loop while waiting for a token or a storage retry.
+            if !self.cleanup_pending() && pacing.is_none() && !ready {
                 self.progress.notify_waiters();
             }
             let now = self.now();
@@ -493,10 +511,14 @@ impl Engine {
             let retry = self
                 .tidy_after
                 .map_or(SAFETY_CHECK, |t| t.saturating_duration_since(Instant::now()));
-            match inbox.recv_timeout(pause.min(expiry).min(retry)) {
+            let timeout = pause.min(expiry).min(retry).min(pacing.unwrap_or(SAFETY_CHECK));
+            match inbox.recv_timeout(timeout) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(command) => self.accept(command)?,
-                Err(RecvTimeoutError::Timeout) if next.is_none() => self.look_for_missed_work(),
+                Err(RecvTimeoutError::Timeout) if timeout == SAFETY_CHECK && next.is_none() => {
+                    self.offer_paced();
+                    self.look_for_missed_work();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -516,6 +538,9 @@ impl Engine {
         let held = std::mem::take(&mut self.held_back);
         for module in &held.changed {
             self.refresh(module)?;
+        }
+        for module in held.recheck.difference(&held.changed) {
+            self.refresh_writable(module)?;
         }
         if held.steps > 0 {
             self.check_storage_limit()?;
@@ -555,6 +580,28 @@ impl Engine {
         if !self.held && self.store.can_exchange(module) {
             self.exchange.request(&module.to_string()).expect("known module");
             self.begin_to_wait(1, module);
+        }
+    }
+
+    fn offer_paced(&mut self) -> bool {
+        if self.held {
+            return false;
+        }
+        let ready = self.store.ready_paced_modules();
+        for module in &ready {
+            self.offer(module);
+        }
+        !ready.is_empty()
+    }
+
+    fn recheck_senders(&mut self, hub: &str) {
+        let plan = self.store.plan();
+        if let Some(&index) = plan.loop_of_hub.get(hub)
+            && matches!(plan.loops[index].policy, dolly_graph::LoopPolicy::Pace(_))
+        {
+            for port in &self.store.graph().hubs[hub].from {
+                self.held_back.recheck.insert(split_address(port).0.to_string());
+            }
         }
     }
 
@@ -672,6 +719,19 @@ impl Engine {
                 self.counters.commits += u64::from(!done.repeated);
                 self.counters.repeated += u64::from(done.repeated);
                 if !done.repeated {
+                    if let Some((hub, _, _)) = &done.consumed {
+                        self.recheck_senders(hub);
+                    }
+                    if let Some((output, _)) = &commit.send
+                        && !self.store.plan().loops.is_empty()
+                    {
+                        let port = format!("{module}.{output}");
+                        for hub in self.store.plan().routes[&port].clone() {
+                            if self.store.graph().hubs[&hub].from.len() > 1 {
+                                self.recheck_senders(&hub);
+                            }
+                        }
+                    }
                     self.held_back.changed.insert(module.to_string());
                     self.offer(module);
                 }
@@ -785,6 +845,15 @@ impl Engine {
             v.state = s.state;
             v.ready = s.ready;
             v.writable = s.writable;
+            let mut inputs = Vec::new();
+            if let Some(output) = s.reply_outputs.first() {
+                for (input, head) in &heads {
+                    if self.store.can_reply(module, output, input, &head.token) {
+                        inputs.push(input.clone());
+                    }
+                }
+            }
+            v.reply = ReplyPorts { inputs, outputs: s.reply_outputs };
             v.heads = heads;
             v.unsaved_heads = unsaved_heads;
         });
@@ -883,7 +952,10 @@ impl Engine {
     fn look_for_missed_work(&mut self) {
         let modules: Vec<String> = self.seats.keys().cloned().collect();
         for module in modules {
-            if !self.held && self.store.can_exchange(&module) {
+            if !self.held
+                && !self.waiting[1].contains_key(&module)
+                && self.store.can_exchange(&module)
+            {
                 self.counters.missed += 1;
                 self.offer(&module);
             }
@@ -998,10 +1070,19 @@ impl Engine {
     fn show_writable(&mut self) -> Result<(), StoreError> {
         let modules: Vec<String> = self.seats.keys().cloned().collect();
         for module in modules {
-            let writable = self.store.snapshot(&module)?.writable;
-            if self.seats[&module].view.borrow().writable != writable {
-                self.refresh(&module)?;
-            }
+            self.refresh_writable(&module)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_writable(&mut self, module: &str) -> Result<(), StoreError> {
+        let snapshot = self.store.snapshot(module)?;
+        let changed = {
+            let v = self.seats[module].view.borrow();
+            v.writable != snapshot.writable || v.reply.outputs != snapshot.reply_outputs
+        };
+        if changed {
+            self.refresh(module)?;
         }
         Ok(())
     }
@@ -1027,6 +1108,8 @@ impl Engine {
     pub fn is_quiet(&self) -> bool {
         self.pending.is_empty()
             && !self.cleanup_pending()
-            && (self.held || !self.seats.keys().any(|m| self.store.can_exchange(m)))
+            && (self.held
+                || (self.store.next_paced_exchange().is_none()
+                    && !self.seats.keys().any(|m| self.store.can_exchange(m))))
     }
 }

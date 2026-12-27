@@ -303,7 +303,7 @@ pub const OPERATIONS: &[Operation] = &[
     change(
         "refill",
         Subject::One,
-        "Allow a feedback loop to send further messages.",
+        "Set the remaining publications of a loop with a fixed budget.",
         &[
             required("budget", Kind::Number { min: 1, max: 1_000_000 }, ""),
             required(

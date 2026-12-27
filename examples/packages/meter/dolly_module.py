@@ -327,6 +327,14 @@ class Step:
 Handler = Callable[[Step], None]
 
 
+def _can_send(now: dict[str, Any], output: str, take_input: str | None) -> bool:
+    if output in now["writable"]:
+        return True
+    reply = now.get("reply")
+    return (take_input is not None and reply is not None
+            and take_input in reply["in"] and output in reply["out"])
+
+
 class _Source:
     """Something that can cause a step."""
 
@@ -407,8 +415,8 @@ class Module:
         """Calls the handler for the first waiting message of an input.
 
         If the handler sends to an output, name it in ``sends``. It is then
-        only called while that output has room, and other handlers continue in
-        the meantime.
+        called when the output has room, including room available only if
+        this step consumes the message. Calling `keep` gives up that option.
         """
         if port not in self.inputs:
             raise ValueError(f"{port!r} is not an input of this module")
@@ -592,7 +600,7 @@ class Module:
     def _try_source(self, source: _Source, now: dict[str, Any]) -> bool:
         clock = now["clock"]
         produces = source.port is None and source.action is None
-        blocked = source.sends and source.sends not in now["writable"] and (
+        blocked = source.sends and not _can_send(now, source.sends, source.port) and (
             produces or source.sends in self.config["connected"]["out"]
         )
         if blocked or source.tried == clock:
@@ -607,6 +615,15 @@ class Module:
             if source.port not in now["ready"]:
                 return False
             head = self.connection.request("peek", {"in": source.port})
+            if head.get("empty"):
+                return False
+            # The first message or the room available for sending may have changed.
+            if (head["clock"] != clock and source.sends is not None
+                    and source.sends in self.config["connected"]["out"]):
+                now = self.connection.request("get")
+                if not _can_send(now, source.sends, source.port):
+                    # End this round so no other handler runs on the stale view.
+                    return True
             data = {
                 key: self.attachment(value) if head["type"][key] == BYTES else value
                 for key, value in head["data"].items()
@@ -653,12 +670,14 @@ class Module:
             # Do not call again until something other than this step changed.
             source.tried = now["clock"] + int(saves)
         if saves:
-            self._save(command)
+            take_input = message.port if message is not None and "take" in command else None
+            self._save(command, take_input)
         return True
 
-    def _save(self, command: dict[str, Any]) -> None:
+    def _save(self, command: dict[str, Any], take_input: str | None) -> None:
         """Repeats the identical command until it is stored. Gives up when the
         module is told to stop: the step then never happened."""
+        last_retry = None
         pause = 0.01
         while True:
             try:
@@ -671,12 +690,22 @@ class Module:
                     return
                 full = e.code == "WOULD_BLOCK"
             if full:
-                now = self.connection.request("get")
-                if command["send"]["out"] not in now["writable"]:
+                # A change elsewhere may wake us while this send still has no room.
+                while not self._stopping:
+                    now = self.connection.request("get")
+                    if _can_send(now, command["send"]["out"], take_input):
+                        break
                     self._wait_for_change(now["clock"], None, lambda: self._stopping)
-            else:
-                time.sleep(pause)
-                pause = min(pause * 2, 1.0)
+                else:
+                    return
+                # Space can return within one batch without a clock change.
+                # Retry once immediately, then back off on the same view.
+                if now["clock"] != last_retry:
+                    last_retry = now["clock"]
+                    pause = 0.01
+                    continue
+            time.sleep(pause)
+            pause = min(pause * 2, 1.0)
 
     def _sleep(self, clock: int, limit: float | None) -> None:
         with self._changed:

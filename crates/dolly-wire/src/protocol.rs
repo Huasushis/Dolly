@@ -44,6 +44,16 @@ pub const MAX_WAIT_MS: u64 = 60_000;
 /// Longest `afterMs` of a `wake`: one day.
 pub const MAX_WAKE_MS: u64 = 86_400_000;
 
+/// Additional sends permitted by `get` only while consuming a message in
+/// the same step. Any listed input can be paired with any listed output.
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct ReplyPorts {
+    #[serde(rename = "in")]
+    pub inputs: Vec<String>,
+    #[serde(rename = "out")]
+    pub outputs: Vec<String>,
+}
+
 macro_rules! error_codes {
     ($($(#[$doc:meta])* $name:ident = $text:literal, retry $retry:literal;)*) => {
         /// Why a request was refused. Nothing was changed in any of these cases.
@@ -67,8 +77,8 @@ macro_rules! error_codes {
 }
 
 error_codes! {
-    /// The private queue of the output is full, its connections are being
-    /// changed, or there is no room for more attachments.
+    /// An output or loop has no room for this step, the connections are
+    /// changing, or there is no room for more attachments.
     WouldBlock = "WOULD_BLOCK", retry true;
     /// Too many unanswered requests, or the host cannot store data right now.
     Busy = "BUSY", retry true;

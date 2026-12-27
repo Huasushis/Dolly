@@ -8,6 +8,8 @@
 export const CAPACITY = 16;
 /** What a loop may send before somebody has to refill its budget. */
 export const BUDGET = 1000;
+/** A proposed rate only when the user explicitly chooses continuous operation. */
+export const PACE = Object.freeze({ burst: 4, period_ms: 1000 });
 
 export const splitAddress = (address) => {
   const dot = address.indexOf(".");
@@ -31,6 +33,7 @@ export class Draft {
     this.kept = kept;
     this.start = JSON.stringify(this.template);
     this.past = [];
+    this.future = [];
   }
 
   get isChanged() {
@@ -46,11 +49,22 @@ export class Draft {
       this.template = JSON.parse(before);
       throw error;
     }
-    if (JSON.stringify(this.template) !== before) this.past.push(before);
+    if (JSON.stringify(this.template) !== before) {
+      this.past.push(before);
+      this.future.length = 0;
+    }
   }
 
   undo() {
-    if (this.past.length) this.template = JSON.parse(this.past.pop());
+    if (!this.past.length) return;
+    this.future.push(JSON.stringify(this.template));
+    this.template = JSON.parse(this.past.pop());
+  }
+
+  redo() {
+    if (!this.future.length) return;
+    this.past.push(JSON.stringify(this.template));
+    this.template = JSON.parse(this.future.pop());
   }
 
   section(name) {
@@ -233,25 +247,36 @@ export class Draft {
 
   // ----- loops -----
 
-  /** Permits a loop, or changes how much it may send. */
-  setBudget(members, budget) {
-    const same = (f) => sameMembers(f.members, members);
+  /** Replacing the whole entry keeps budget and pace mutually exclusive. */
+  setLoop(members, limit, component) {
     this.change((t) => {
-      const known = (t.feedback ??= []).find(same);
-      if (known) known.budget = budget;
-      else t.feedback.push({ members: [...members].sort(), budget });
+      const owner = component == null ? t : t.components[component];
+      const entries = owner.feedback ??= [];
+      const index = entries.findIndex((f) => sameMembers(f.members, members));
+      const entry = { members: [...members].sort(), ...structuredClone(limit) };
+      if (index < 0) entries.push(entry);
+      else entries[index] = entry;
     });
   }
 
-  dropBudget(members) {
-    this.change((t) => { t.feedback = t.feedback.filter((f) => !sameMembers(f.members, members)); });
+  dropLoop(members, component) {
+    this.change((t) => {
+      const owner = component == null ? t : t.components[component];
+      owner.feedback = owner.feedback.filter((f) => !sameMembers(f.members, members));
+    });
   }
 
   /** Loops that exist but are not permitted, and permissions without a loop. */
   compareLoops(loops) {
     const permitted = this.template.feedback ?? [];
+    // The manager reports the expanded graph. Each copy already has the
+    // limits declared in its component, with the copy name on each member.
+    const inherited = Object.entries(this.section("copies")).flatMap(([name, copy]) =>
+      (this.section("components")[copy.component]?.feedback ?? []).map((f) =>
+        f.members.map((member) => `${name}-${member}`)));
+    const known = [...permitted.map((f) => f.members), ...inherited];
     return {
-      open: loops.filter((l) => !permitted.some((f) => sameMembers(f.members, l))),
+      open: loops.filter((l) => !known.some((members) => sameMembers(members, l))),
       stale: permitted.filter((f) => !loops.some((l) => sameMembers(f.members, l))),
     };
   }
@@ -365,7 +390,11 @@ export function arrange(draft, places = {}) {
 /** The modules in the status of an instance, each with whether it is paused. */
 export function modulesOf(status) {
   const paused = new Set(status?.worker?.paused);
-  return Object.fromEntries(Object.entries(status?.worker?.modules ?? {}).map(([name, m]) => [name, { ...m, paused: paused.has(name) }]));
+  return Object.fromEntries(Object.entries(status?.worker?.modules ?? {}).map(([name, m]) => {
+    const waits = status.worker.waiting?.filter((w) => w.module === name);
+    const rateLimited = !!waits?.length && waits.every((w) => w.obstacles.every((o) => o.because === "pace"));
+    return [name, { ...m, paused: paused.has(name), rateLimited }];
+  }));
 }
 
 /** The state of a box in one word, for the worst of its modules. */
@@ -375,6 +404,7 @@ export function health(modules) {
     if (m.phase === "backoff") return ["critical", "backoff"];
     if (m.paused) return ["quiet", "paused"];
     if (m.doing === "interlocked") return ["critical", "interlocked"];
+    if (m.doing === "blocked" && m.rateLimited) return ["busy", "rate limited"];
     if (["blocked", "spinning"].includes(m.doing)) return ["warning", m.doing];
     if (m.phase === "starting") return ["busy", "starting"];
     if (["asleep", "finished", "stopped"].includes(m.phase)) return ["quiet", m.phase];

@@ -5,10 +5,11 @@ import socket
 import struct
 import sys
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk/python"))
-from dolly_module import Connection, Disconnected
+from dolly_module import Connection, Disconnected, Module, Refused
 
 
 def check():
@@ -60,6 +61,67 @@ def check():
         assert cancelled.cancelled() and isinstance(valid.exception(timeout=2), Disconnected)
 
 
+def check_replies():
+    """The same host transcript is checked by all three clients."""
+    frames = json.loads(Path(__file__).with_name("reply.json").read_text())
+
+    class Host:
+        def request(self, op, p=None):
+            frame = frames.pop(0)
+            assert op == frame["op"], (op, frame)
+            if "p" in frame:
+                assert p == frame["p"], (p, frame)
+            if op == "wait":
+                assert p["seen"] == frame["seen"]
+            if "error" in frame:
+                error = frame["error"]
+                raise Refused(op, error["code"], "", error["retry"])
+            return frame["ok"]
+
+        def submit(self, op, p):
+            future = Future()
+            future.set_result(self.request(op, p))
+            return future
+
+    module = Module(
+        config={"module": "M", "values": {}, "services": {}, "actions": ["act"],
+                "connected": {"in": ["x", "y"], "out": ["o", "q", "finish"]}},
+        inputs={"x": ["json"], "y": ["json"]},
+        outputs={"o": ["json"], "q": ["json"], "finish": ["json"]},
+        connection=Host(),
+    )
+
+    @module.on_writable("o")
+    @module.on_action("act", sends="o")
+    @module.on_message("y", sends="o")
+    @module.on_message("x", sends="q")
+    def blocked(step):
+        raise AssertionError("a reply cannot enable this handler")
+
+    calls = 0
+
+    @module.on_message("x", sends="o")
+    def respond(step):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            step.keep()
+        step.send("o", {"n": calls})
+
+    @module.on_writable("q")
+    def produce(step):
+        step.send("q", {"n": 3})
+
+    @module.on_writable("finish")
+    def finish(step):
+        module.stop()
+
+    module.run()
+    assert calls == 2 and not frames
+
+
 if __name__ == "__main__":
     check()
     print("Python continued after cancellation and encoding errors")
+    check_replies()
+    print("Python waited for the matching reply ports")

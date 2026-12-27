@@ -2,11 +2,12 @@
 
 use crate::action::{Requested, wall_clock};
 use crate::attachment::Attachment;
+use crate::pace::{Balance, Bucket, Pacing};
 use crate::{
     Flush, HubState, Item, Limits, Mirror, Module, Output, RESERVE_BYTES, Result, SCHEMA, Steps,
     Store, StoreError, Subscription, exchange, hex, unhex,
 };
-use dolly_graph::{Graph, Plan, compile};
+use dolly_graph::{Graph, LoopPolicy, Plan, compile};
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -140,7 +141,18 @@ pub(crate) fn create(
         }
     }
     for l in &plan.loops {
-        tx.execute("INSERT INTO loop VALUES (?1, ?2)", (l.members.join(","), l.budget as i64))?;
+        let members = l.members.join(",");
+        match l.policy {
+            LoopPolicy::Budget(budget) => {
+                tx.execute("INSERT INTO loop VALUES (?1, ?2)", (members, budget as i64))?;
+            }
+            LoopPolicy::Pace(pace) => {
+                tx.execute(
+                    "INSERT INTO meta VALUES ('pace/' || ?1, ?2)",
+                    (members, Bucket::new(pace).encode()),
+                )?;
+            }
+        }
     }
     tx.commit()?;
     drop(db);
@@ -207,6 +219,7 @@ pub(crate) fn open(path: &Path) -> Result<Store> {
     let mirror = mirror(&db, &graph, &plan)?;
     Ok(Store {
         moves: exchange::moves(&graph),
+        pacing: Pacing::new(&plan),
         db,
         flush: Flush::Now,
         deferred: false,
@@ -334,7 +347,9 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
     }
     for hub in graph.hubs.keys() {
         let base = m.consumed_by_all(graph, hub);
-        m.hubs.get_mut(hub).expect("checked above").base = base;
+        let state = m.hubs.get_mut(hub).expect("checked above");
+        state.base = base;
+        state.staged = graph.hubs[hub].from.iter().map(|p| m.outputs[p].queue.len() as u64).sum();
     }
     let mut deliveries: Vec<(String, u64, Arc<str>, u64)> = Vec::new();
     rows(db, "SELECT hub, sequence, module, version FROM delivery ORDER BY hub, sequence", |r| {
@@ -396,9 +411,34 @@ pub(crate) fn mirror(db: &Connection, graph: &Graph, plan: &Plan) -> Result<Mirr
         budgets.insert(r.get(0)?, number(r, 1)?);
         Ok(())
     })?;
+    let mut paced: BTreeMap<String, String> = BTreeMap::new();
+    rows(
+        db,
+        "SELECT substr(key, length('pace/') + 1), value FROM meta WHERE key GLOB 'pace/*'",
+        |r| {
+            paced.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
     for l in &plan.loops {
-        let remaining = budgets.remove(&l.members.join(","));
-        m.budgets.push(remaining.ok_or_else(|| corrupt(format!("no budget for {:?}", l.members)))?);
+        let members = l.members.join(",");
+        m.balances.push(match l.policy {
+            LoopPolicy::Budget(_) => {
+                let remaining = budgets
+                    .remove(&members)
+                    .ok_or_else(|| corrupt(format!("no budget for {members}")))?;
+                Balance::Budget(remaining)
+            }
+            LoopPolicy::Pace(pace) => {
+                let state = paced
+                    .remove(&members)
+                    .ok_or_else(|| corrupt(format!("no pacing state for {members}")))?;
+                Balance::Pace(Bucket::decode(&state, pace, &l.members)?)
+            }
+        });
+    }
+    if !paced.is_empty() || !budgets.is_empty() {
+        return Err(corrupt("saved loop balances do not match the graph".into()));
     }
 
     let sql = "SELECT number, module, name, value, expires FROM action WHERE state = 'waiting'

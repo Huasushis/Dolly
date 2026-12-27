@@ -390,3 +390,28 @@ fn two_releases_cannot_hide_one_another_in_the_library() {
     }
     assert!(Library::open(&root).unwrap().find("meter", Some("1.0.0")).is_ok());
 }
+
+#[test]
+fn a_loop_inside_a_component_has_one_limit_per_copy() {
+    let mut t = document("examples/templates/two-counters.json");
+    let component = &mut t["components"]["counter"];
+    component["hubs"]["back"] = json!({"from":["Sum.sum"],"to":["Sum.x"],"capacity":1});
+    let pace = json!({"burst":4,"period_ms":10});
+    component["feedback"] = json!([{"members":["Sum"],"pace":pace}]);
+    let plan = compile(t.clone()).unwrap();
+    let policies = json!([
+        {"members":["A-Sum"],"pace":pace},
+        {"members":["B-Sum"],"pace":pace}
+    ]);
+    assert_eq!(serde_json::to_value(&plan.graph.feedback).unwrap(), policies);
+    let template: Template = serde_json::from_value(t.clone()).unwrap();
+    assert_eq!(template.loops().unwrap(), [vec!["A-Sum"], vec!["B-Sum"]]);
+    let pinned = template.pinned(&plan.modules);
+    assert_eq!(pinned.expand().unwrap().feedback, plan.graph.feedback);
+    let compiled = dolly_graph::compile(&plan.graph).unwrap();
+    assert_eq!(compiled.loop_of_output["A-Sum.sum"], 0);
+    assert_eq!(compiled.loop_of_output["B-Sum.sum"], 1);
+    assert!(!compiled.loop_of_output.contains_key("A-Meter.v"));
+    t["components"]["counter"]["feedback"][0]["pace"]["period_ms"] = json!(0);
+    assert!(compile(t).unwrap_err().contains("period_ms"));
+}

@@ -554,7 +554,11 @@ fn connect(ports: &Ports, unconnected: &BTreeSet<String>) -> Result<Graph> {
             (TESTER.into(), Ports { inputs: ports.outputs.clone(), outputs: ports.inputs.clone() }),
         ]),
         hubs,
-        feedback: if both { vec![Feedback { members, budget: 1_000_000 }] } else { Vec::new() },
+        feedback: if both {
+            vec![Feedback { members, policy: dolly_graph::LoopPolicy::Budget(1_000_000) }]
+        } else {
+            Vec::new()
+        },
     })
 }
 

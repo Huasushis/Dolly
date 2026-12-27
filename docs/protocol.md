@@ -154,11 +154,41 @@ the formats the module reads, and for each output the formats it may send.
 | `state` | The saved state, `null` at first |
 | `gen`, `rev` | As in `hello` |
 | `ready` | Inputs with a waiting message |
-| `writable` | Outputs that accept any message of permitted size right now |
+| `writable` | Outputs that accept any permitted message right now, even without consuming an input |
+| `reply` | Optional. Additional outputs available only when consuming a listed input in the same step |
 | `due` | Time of the pending alarm in milliseconds on a clock of the host, or `null` |
 | `alarm` | Number of the last alarm that rang, 0 at first |
 | `action` | With `actions/1`: the next [action](#actions), or `null` |
 | `held` | With `bytes/1`: handles of the [attachments](#attachments) the module holds |
+
+A [loop](architecture.md#loops) can reserve room for replies to keep its
+queues from filling with new work. For example, the following part of a
+`get` answer allows a step to send on `y` if it consumes the first message
+of `x` in that same step.
+
+```json
+{"ready": ["x"], "writable": [], "reply": {"in": ["x"], "out": ["y"]}}
+```
+
+Any input in `reply.in` can be paired with any output in `reply.out`.
+An absent `reply` means both lists are empty. Keeping the message,
+consuming an action or sending without taking a message requires ordinary
+output space. No new request or feature negotiation is needed.
+Older clients that rely only on `writable` can miss the chance to reply.
+Update the client in each package before enabling a paced loop.
+
+The hub that carried the first message determines whether consuming it
+frees space in the loop. A hub shared by an internal sender and an outside
+sender carries both kinds of messages on the same queue. Either can enable
+a reply. A message from a separate outside hub cannot enable a reply, even
+if it arrives on the same input port.
+
+Check the input **and** the output before running a message handler. If
+the clock changes between `get` and `peek`, read `get` again before relying
+on either `writable` or `reply` for a connected output. Another sender may
+have arrived on the same input or taken the last ordinary space on the
+output. The host checks the actual `take` token and the output together
+when saving the step.
 
 ### `peek`
 
@@ -174,8 +204,11 @@ or `{"empty": true}`.
 | `alt` | Descriptions, if the input reads `text`. May describe entries that are not in `data` |
 | `missing` | Names of entries in other formats |
 
-If an input is connected to several hubs, the one after the last consumed comes
-next. As long as nothing is consumed, the answer stays the same.
+If an input is connected to several hubs, the one after the last consumed
+normally comes next. When a paced loop reserves room for replies and no
+message has been shown yet, a waiting message that frees room in that loop
+takes priority. As long as nothing is consumed, the answer to `peek` stays
+the same, even if a new source becomes eligible for a reply.
 
 ### `apply`
 
@@ -346,7 +379,7 @@ If a request is refused, nothing was changed.
 
 | Code | Try again? | Meaning |
 |---|---|---|
-| `WOULD_BLOCK` | yes | The queue of the output is full, or its connections are being changed. Wait until it is in `writable`, then repeat the same command. For attachments: there is no room at the moment |
+| `WOULD_BLOCK` | yes | An output or loop lacks space, connections are changing or the storage limit has been reached. For a step, recheck `get` before waiting. For attachments, try again later |
 | `BUSY` | yes | Too many open requests, or the storage is not available right now. Wait a little, longer each time, then repeat the same command |
 | `VERSION` | no | `n` is not `v` + 1. Call `get` |
 | `CONFLICT` | no | `n` was already used for a different command |
@@ -358,6 +391,13 @@ If a request is refused, nothing was changed.
 | `BAD_SHAPE` | no | A field is absent, unknown or wrong |
 | `TOO_LARGE` | no | State, message or attachment exceeds its limit |
 | `UNSUPPORTED` | no | Unknown operation, or its feature was not agreed on |
+
+After a blocked step, repeat the identical command if the output is in
+`writable` or the command consumes and sends on a matching `reply` pair.
+Space can be taken and freed between two observations without changing
+`clock`. If the same view leads to repeated refusals, pause briefly between
+attempts. While the send is unavailable, use `wait` with the latest
+`clock` and check `get` again after each wake-up.
 
 ## A minimal module
 

@@ -637,7 +637,11 @@ impl Worker {
         let waiting = activity::waiting(blocked, |output| {
             let (module, port) = dolly_graph::split_address(output);
             let seat = self.supervised.get(module).map(|s| s.seat.view.borrow());
-            seat.is_none_or(|view| view.writable.iter().any(|p| p == port))
+            seat.is_none_or(|view| {
+                view.writable.iter().any(|p| p == port)
+                    || (!view.reply.inputs.is_empty()
+                        && view.reply.outputs.iter().any(|p| p == port))
+            })
         });
         let interlocked = activity::interlocked(&waiting);
         let mut modules = serde_json::Map::new();
@@ -648,6 +652,7 @@ impl Worker {
                 "phase": status.phase, "gen": view.generation, "pid": status.pid, "v": view.version,
                 "failures": status.failures, "error": status.last_error,
                 "ready": view.ready, "writable": view.writable,
+                "reply": view.reply,
                 "action": view.action.as_ref().map(|a| &a.requested.name), "held": view.held.len(),
                 "doing": activity::doing(status.phase, &s.seat, &waiting, &interlocked),
                 "usage": s.usage(),

@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "relay",
+  "release": "1.0.0",
+  "summary": "Passes each number to the next module and can start the exchange once",
+  "stateFormat": 1,
+  "run": {"runtime": "python", "entry": "main.py"},
+  "ports": {"in": ["receive"], "out": ["send"]},
+  "fields": {
+    "first": {"kind": "bool", "default": false, "description": "Send the first number once"}
+  }
+}

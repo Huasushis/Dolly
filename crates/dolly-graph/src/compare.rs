@@ -61,7 +61,7 @@ pub fn compare(old: &Graph, new: &Graph) -> Result<Difference, GraphError> {
         affected.extend(hub.from.iter().chain(&hub.to).map(|p| split_address(p).0.to_string()));
     }
     let as_feedback = |loops: &[crate::Loop]| -> Vec<Feedback> {
-        loops.iter().map(|l| Feedback { members: l.members.clone(), budget: l.budget }).collect()
+        loops.iter().map(|l| Feedback { members: l.members.clone(), policy: l.policy }).collect()
     };
     let (old_feedback, new_feedback) = (as_feedback(&old_plan.loops), as_feedback(&new_plan.loops));
     for entry in old_feedback.iter().filter(|f| !new_feedback.contains(f)) {

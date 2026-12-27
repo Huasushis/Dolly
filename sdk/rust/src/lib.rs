@@ -433,9 +433,21 @@ struct Now {
     ready: Vec<String>,
     writable: Vec<String>,
     #[serde(default)]
+    reply: Option<Connected>,
+    #[serde(default)]
     action: Option<Action>,
     #[serde(default)]
     held: BTreeSet<String>,
+}
+
+impl Now {
+    fn can_send(&self, output: &str, take_input: Option<&str>) -> bool {
+        self.writable.iter().any(|p| p == output)
+            || self.reply.as_ref().is_some_and(|ports| {
+                take_input.is_some_and(|input| ports.inputs.iter().any(|p| p == input))
+                    && ports.outputs.iter().any(|p| p == output)
+            })
+    }
 }
 
 /// Replaces a descriptor the host passed on by one that programs started later
@@ -561,7 +573,8 @@ impl Module {
 
     /// Calls the handler for the first waiting message of an input. If the
     /// handler sends to an output, name it in `sends`. It is then only called
-    /// while that output has room, and other handlers continue in the meantime.
+    /// while the output has room, including room available only if this step
+    /// consumes the message. Calling [`Step::keep`] gives up that option.
     ///
     /// # Panics
     /// If a port was not listed in [`new`](Self::new).
@@ -727,12 +740,11 @@ impl Module {
     fn try_source(&mut self, i: usize, now: &mut Option<Now>) -> Result<bool> {
         let source = &self.sources[i];
         let current = now.as_ref().expect("one step per round");
-        let clock = current.clock;
-        if source.tried == Some(clock) {
+        if source.tried == Some(current.clock) {
             return Ok(false);
         }
         if let Some(output) = &source.sends
-            && !current.writable.contains(output)
+            && !current.can_send(output, source.port.as_deref())
             && ((source.port.is_none() && source.action.is_none())
                 || self.config.connected.outputs.contains(output))
         {
@@ -747,6 +759,21 @@ impl Module {
             Some(port) if !current.ready.contains(port) => return Ok(false),
             Some(port) => {
                 let mut head = self.request("peek", json!({"in": port}))?;
+                if head["empty"] == true {
+                    return Ok(false);
+                }
+                // The first message or the room available for sending may have changed.
+                if head["clock"] != current.clock
+                    && let Some(output) = &source.sends
+                    && self.config.connected.outputs.contains(output)
+                {
+                    let latest = self.get()?;
+                    if !latest.can_send(output, Some(port)) {
+                        // End this round so no other handler runs on the stale view.
+                        return Ok(true);
+                    }
+                    *now = Some(latest);
+                }
                 let token = head["token"].take();
                 let mut message: Message = serde_json::from_value(head)?;
                 message.port.clone_from(port);
@@ -754,6 +781,7 @@ impl Module {
             }
         };
         let now = now.take().expect("one step per round");
+        let clock = now.clock;
         // Taken out for the call, so that the handler may use the module.
         let unused: Handler = Box::new(|_| Ok(()));
         let mut handler = std::mem::replace(&mut self.sources[i].handler, unused);
@@ -836,14 +864,16 @@ impl Module {
         }
         let saved = changed || moved || holds;
         if saved {
-            self.save(&command)?;
+            let take_input = step.message.as_ref().filter(|_| !step.kept).map(|m| m.port.as_str());
+            self.save(&command, take_input)?;
         }
         Ok(Effect { moved, saved })
     }
 
     /// Repeats the identical command until it is stored. Gives up when the
     /// module is told to stop: the step then never happened.
-    fn save(&mut self, command: &Value) -> Result<()> {
+    fn save(&mut self, command: &Value, take_input: Option<&str>) -> Result<()> {
+        let mut last_retry = None;
         let mut pause = Duration::from_millis(10);
         loop {
             let code = match self.request("apply", command.clone()) {
@@ -855,15 +885,29 @@ impl Module {
                 return Ok(());
             }
             if code == "WOULD_BLOCK" {
-                let changes = self.remote.connection.changes();
-                let now = self.get()?;
-                if !now.writable.iter().any(|p| command["send"]["out"] == p.as_str()) {
-                    self.wait_for_change(now.clock, changes, None)?;
+                let output = command["send"]["out"].as_str().ok_or("blocked step has no send")?;
+                // A change elsewhere may wake us while this send still has no room.
+                let clock = loop {
+                    if self.remote.connection.is_stopping() {
+                        return Ok(());
+                    }
+                    let changes = self.remote.connection.changes();
+                    let now = self.get()?;
+                    if now.can_send(output, take_input) {
+                        break now.clock;
+                    }
+                    self.wait_for_change(now.clock, changes, None, false)?;
+                };
+                // Space can return within one batch without a clock change.
+                // Retry once immediately, then back off on the same view.
+                if last_retry != Some(clock) {
+                    last_retry = Some(clock);
+                    pause = Duration::from_millis(10);
+                    continue;
                 }
-            } else {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_secs(1));
             }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
         }
     }
 
@@ -884,7 +928,7 @@ impl Module {
             self.request("wake", json!({"afterMs": after}))?;
             self.alarm_at = wanted;
         }
-        self.wait_for_change(clock, changes, limit)?;
+        self.wait_for_change(clock, changes, limit, true)?;
         if wanted.is_some_and(|t| Instant::now() >= t) {
             self.alarm_at = None;
         }
@@ -893,7 +937,13 @@ impl Module {
 
     /// Returns when the host's counter differs from `clock`, when something
     /// happened in this process since `changes`, or at `limit`.
-    fn wait_for_change(&mut self, clock: u64, changes: u64, limit: Option<Instant>) -> Result<()> {
+    fn wait_for_change(
+        &mut self,
+        clock: u64,
+        changes: u64,
+        limit: Option<Instant>,
+        allow_local: bool,
+    ) -> Result<()> {
         let mut changes = changes;
         if self.waiting.is_none() {
             let wait = json!({"seen": clock, "timeoutMs": 60_000});
@@ -910,7 +960,7 @@ impl Module {
             soon |= timers.iter().map(|t| t.at).min().is_some_and(|t| Some(t) != self.alarm_at);
             drop(timers);
             let late = limit.is_some_and(|l| Instant::now() >= l);
-            if soon || late || self.remote.connection.is_stopping() {
+            if (allow_local && soon) || late || self.remote.connection.is_stopping() {
                 return Ok(());
             }
             self.remote.connection.wait_for_change(changes, limit);

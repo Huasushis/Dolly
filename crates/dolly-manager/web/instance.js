@@ -153,17 +153,25 @@ function overview({ name, instance, act, cleanup }, content) {
     { title: t("Loop"), text: ([members]) => members.join(", ") },
     { title: t("May still send"), class: "number", text: ([, left]) => count(left) },
     ...(changeable ? [{ title: t("Controls"), class: "controls", make: ([members]) => {
-      const budget = h("input", { type: "number", min: 1, max: 1_000_000, value: 1000, "aria-label": t("New budget") });
+      const budget = h("input", { type: "number", min: 1, max: 1_000_000, required: true, value: 1000, "aria-label": t("New budget") });
       return h("div", { class: "row" }, budget, button(t("Refill"), (event) => {
         if (budget.reportValidity()) act("refill", { budget: budget.valueAsNumber, members })(event);
       }));
     } }] : []),
   ]);
-  const loopSection = h("section", { hidden: true }, h("h2", {}, t("Loops")), loops);
+  const paced = table([
+    { title: t("Loop"), class: "wrap", text: (l) => l.members.join(", ") },
+    { title: t("Rate"), text: (l) => t("1 every {0} ms", count(l.period_ms)) },
+    { title: t("Available / burst limit"), class: "number", text: (l) => `${count(l.available)} / ${count(l.burst)}` },
+    { title: t("Rate limit wait"), class: "number", text: (l) => l.retry_ms ? t("{0} ms", count(l.retry_ms)) : null },
+    { title: t("Published"), class: "number", text: (l) => count(l.published) },
+  ]);
+  const finiteSection = h("section", { class: "budget", hidden: true }, h("h2", {}, t("Loops · fixed budget")), loops);
+  const paceSection = h("section", { class: "paced", hidden: true }, h("h2", {}, t("Loops · continuous")), paced);
   content.replaceChildren(
     h("div", { class: "tiles" }, Object.values(tiles)),
     h("div", { class: "charts" }, charts),
-    h("section", {}, h("h2", {}, t("Modules")), modules), loopSection,
+    h("section", {}, h("h2", {}, t("Modules")), modules), finiteSection, paceSection,
     // These come and go. Below all buttons, they do not move any of them.
     waits,
     h("section", {}, h("h2", {}, t("Queues")), queues));
@@ -196,7 +204,7 @@ function overview({ name, instance, act, cleanup }, content) {
     if (!w) {
       queues.update([], () => "");
       waits.replaceChildren();
-      loopSection.hidden = true;
+      finiteSection.hidden = paceSection.hidden = true;
       for (const x of Object.values(tiles)) x.show("–");
       return;
     }
@@ -217,13 +225,28 @@ function overview({ name, instance, act, cleanup }, content) {
     tiles.waiting.show(short(rows.filter((r) => !r.name.startsWith(t("Input"))).reduce((sum, r) => sum + r.used, 0)));
     tiles.memory.show(bytes(all.reduce((sum, [, m]) => sum + (m.usage?.memoryBytes ?? 0), 0)));
     tiles.store.show(bytes(w.levels.file_bytes));
-    loopSection.hidden = w.levels.loops.length === 0;
+    finiteSection.hidden = !w.levels.loops.length;
+    paceSection.hidden = !w.levels.paced?.length;
     loops.update(w.levels.loops, ([members]) => members.join());
+    paced.update(w.levels.paced ?? [], (l) => l.members.join());
     const because = { paused: t("it is paused"), budget: t("the budget of its loop is used up"), hub: t("a hub is full") };
+    const reason = (o) => o.because === "pace" ? t("rate limit for another {0} ms", count(o.retry_ms)) : because[o.because] ?? o.because;
     waits.replaceChildren(
       ...w.interlocked.map((group) => h("li", {}, state("critical", t("{0} wait for each other. They go on only if one of them consumes a message without sending, or if a hub between them gets more capacity.", group.join(", "))))),
-      ...w.waiting.map((x) => h("li", {}, state("warning", t("{0} cannot send at the moment: {1}. It waits for {2}.", x.output,
-        [...new Set(x.obstacles.map((o) => because[o.because] ?? o.because))].join(", "), x.for.join(", ") || "–")))),
+      ...w.waiting.map((x) => {
+        const why = [...new Set(x.obstacles.map(reason))].join(", ");
+        const kind = x.obstacles.every((o) => o.because === "pace") ? "busy" : "warning";
+        return h("li", {}, state(kind, t("{0} cannot publish yet · {1}", x.output, why)
+          + (x.for.length ? " " + t("Waiting for {0}.", x.for.join(", ")) : "")));
+      }),
+      ...all.flatMap(([name, { reply }]) => {
+        if (!reply?.out.length) return [];
+        const ports = (names) => names.map((p) => `${name}.${p}`).join(", ");
+        const text = reply.in.length
+          ? t("{0} can only send while consuming from {1}.", ports(reply.out), ports(reply.in))
+          : t("Space on {0} is reserved for replies. Waiting for a receiver to consume a message.", ports(reply.out));
+        return [h("li", { class: "reply" }, state("quiet", text))];
+      }),
       ...all.flatMap(([m, { services }]) => Object.entries(services ?? {}).filter(([, s]) => s.lastError).map(([role, s]) =>
         h("li", {}, state("warning", t("{0} had a problem with its service {1}: {2}", m, role, s.lastError))))),
       ...(graph?.readable ?? []).filter((r) => r.formats !== "all").map((r) => h("li", {}, state(r.formats === "none" ? "critical" : "warning",
@@ -280,6 +303,7 @@ function connections({ instance, app, cleanup, refresh }, content) {
   };
   const panel = changePanel({
     instance, title: t("Show what this changes"), args: () => ({ template: e.draft.template }), base: () => version,
+    reportValidity: () => e.reportValidity(),
     done: async () => { await reload(); await refresh(); },
     tools: button(t("Discard the draft"), (event) => run(event, async () => { panel.clear(); await reload(); })),
   });

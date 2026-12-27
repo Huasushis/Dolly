@@ -1,4 +1,6 @@
-use dolly_graph::{Feedback, Graph, GraphError, compare, compile, path_count, paths};
+use dolly_graph::{
+    Feedback, Graph, GraphError, LoopPolicy, Pace, compare, compile, path_count, paths,
+};
 use serde_json::{Value, json};
 
 fn fixture() -> Value {
@@ -86,7 +88,10 @@ fn loops_must_be_acknowledged_exactly_once() {
     );
     g["feedback"] = json!([{"members": ["A"], "budget": 2}]);
     let plan = compile(&graph(g.clone())).unwrap();
-    assert_eq!((plan.loops[0].members.clone(), plan.loops[0].budget), (itself, 2));
+    assert_eq!(
+        (plan.loops[0].members.clone(), plan.loops[0].policy),
+        (itself, LoopPolicy::Budget(2))
+    );
     // A.x stays in the loop, A.y and B.x leave it.
     assert_eq!(plan.loop_of_output.keys().collect::<Vec<_>>(), ["A.x"]);
 
@@ -147,7 +152,10 @@ fn large_graphs_are_checked_without_expanding_them() {
     }
     let mut g = graph(json!({"rev": 1, "ports": ports, "hubs": hubs, "feedback": []}));
     assert!(matches!(compile(&g), Err(GraphError::UnacknowledgedLoop(m)) if m.len() == n));
-    g.feedback.push(Feedback { members: g.ports.keys().cloned().collect(), budget: 5 });
+    g.feedback.push(Feedback {
+        members: g.ports.keys().cloned().collect(),
+        policy: LoopPolicy::Budget(5),
+    });
     assert_eq!(compile(&g).unwrap().loop_of_output.len(), n);
 }
 
@@ -175,4 +183,141 @@ fn comparison_reports_added_reach_and_ignores_order() {
     let d = compare(&old, &graph(smaller)).unwrap();
     assert_eq!((d.removed.len(), d.needs_review), (1, false));
     assert_eq!(d.affected, ["A", "C"]);
+}
+
+#[test]
+fn feedback_has_exactly_one_policy_and_named_fields() {
+    assert!(serde_json::from_str::<Pace>("[1,100]").is_err());
+    for valid in [
+        json!({"members":["A"],"budget":3}),
+        json!({"members":["A"],"pace":{"burst":4,"period_ms":100}}),
+    ] {
+        let feedback: Feedback = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(feedback).unwrap(), valid);
+    }
+    for bad in [
+        r#"{"members":["A"]}"#,
+        r#"{"members":["A"],"budget":4,"pace":{"burst":1,"period_ms":1}}"#,
+        r#"{"members":["A"],"budget":null,"pace":{"burst":1,"period_ms":1}}"#,
+        r#"{"members":["A"],"budget":1,"pace":null}"#,
+        r#"{"members":["A"],"budget":1,"period_ms":1}"#,
+        r#"{"members":["A"],"budget":1,"budget":2}"#,
+        r#"{"members":["A"],"pace":{"burst":1,"period_ms":1},"pace":{"burst":1,"period_ms":1}}"#,
+        r#"{"members":["A"],"pace":{"period_ms":1}}"#,
+        r#"{"members":["A"],"pace":{"burst":1}}"#,
+        r#"{"members":["A"],"pace":{"burst":1,"period_ms":1,"extra":0}}"#,
+        r#"{"members":["A"],"pace":{"burst":1,"period_ms":1,"period_ms":2}}"#,
+        r#"{"members":["A"],"pace":{"burst":null,"period_ms":1}}"#,
+        r#"{"members":["A"],"pace":{"burst":true,"period_ms":1}}"#,
+        r#"{"members":["A"],"pace":{"burst":-1,"period_ms":1}}"#,
+        r#"{"members":["A"],"pace":{"burst":1,"period_ms":1.5}}"#,
+        r#"{"members":["A"],"pace":{"burst":1,"period_ms":"1"}}"#,
+        r#"{"members":["A"],"pace":[1,100]}"#,
+        r#"[["A"],1]"#,
+    ] {
+        assert!(serde_json::from_str::<Feedback>(bad).is_err(), "{bad}");
+        if let Ok(value) = dolly_json::parse(bad.as_bytes()) {
+            assert!(serde_json::from_value::<Feedback>(value).is_err(), "{bad}");
+        }
+    }
+}
+
+fn shared_loop() -> Graph {
+    graph(json!({
+        "rev":1,
+        "ports":{"A":{"in":["i"],"out":["o","report"]},
+                 "B":{"in":["i"],"out":["o"]},
+                 "C":{"in":["i"],"out":["o"]},
+                 "D":{"in":["i"],"out":[]}},
+        "hubs":{"H":{"from":["A.o","C.o"],"to":["B.i"],"capacity":2},
+                "J":{"from":["B.o"],"to":["A.i","C.i"],"capacity":2},
+                "K":{"from":["A.o","A.report"],"to":["D.i"],"capacity":2}},
+        "feedback":[{"members":["C","A","B"],"pace":{"burst":4,"period_ms":10}}]
+    }))
+}
+
+#[test]
+fn overlapping_cycles_share_one_limit_and_mixed_fanout_is_charged_once() {
+    let mut g = shared_loop();
+    let plan = compile(&g).unwrap();
+    assert_eq!(plan.loops.len(), 1);
+    assert_eq!(plan.loops[0].members, ["A", "B", "C"]);
+    assert_eq!(plan.loops[0].policy.capacity(), 4);
+    assert_eq!(plan.loops[0].policy, LoopPolicy::Pace(Pace { burst: 4, period_ms: 10 }));
+    assert_eq!(plan.loop_of_output, ["A.o", "B.o", "C.o"].map(|s| (s.into(), 0)).into());
+    assert_eq!(plan.routes["A.o"], ["H", "K"]);
+    assert_eq!(plan.loop_of_hub, [("H".into(), 0), ("J".into(), 0)].into());
+    g.feedback[0].members.remove(0);
+    assert!(matches!(compile(&g), Err(GraphError::UnacknowledgedLoop(_))));
+    g.feedback
+        .push(Feedback { members: vec!["B".into(), "C".into()], policy: LoopPolicy::Budget(1) });
+    assert!(matches!(compile(&g), Err(GraphError::UnacknowledgedLoop(_))));
+}
+
+#[test]
+fn a_shared_hub_is_inside_a_loop_but_its_external_sender_is_not() {
+    let mut g = shared_loop();
+    g.ports.insert(
+        "Meter".into(),
+        dolly_graph::Ports { inputs: vec![], outputs: vec!["shared".into(), "independent".into()] },
+    );
+    g.hubs.get_mut("H").unwrap().from.push("Meter.shared".into());
+    g.hubs.insert(
+        "Feed".into(),
+        dolly_graph::Hub {
+            from: vec!["Meter.independent".into()],
+            to: vec!["A.i".into()],
+            capacity: 1,
+        },
+    );
+    let plan = compile(&g).unwrap();
+    assert_eq!(plan.loop_of_hub, [("H".into(), 0), ("J".into(), 0)].into());
+    assert_eq!(plan.loop_of_output, ["A.o", "B.o", "C.o"].map(|s| (s.into(), 0)).into());
+    assert_eq!(plan.routes["Meter.shared"], ["H"]);
+    assert_eq!(plan.routes["Meter.independent"], ["Feed"]);
+    assert_eq!(plan.routes["A.report"], ["K"]);
+}
+
+#[test]
+fn loop_limits_are_bounded_and_report_the_invalid_field() {
+    let mut g = shared_loop();
+    let pace = |burst, period_ms| LoopPolicy::Pace(Pace { burst, period_ms });
+    for policy in [pace(1, 1), pace(1_000_000, 86_400_000), LoopPolicy::Budget(1_000_000)] {
+        g.feedback[0].policy = policy;
+        assert_eq!(compile(&g).unwrap().loops[0].policy, policy);
+    }
+    for (policy, expected) in [
+        (pace(0, 1), "burst"),
+        (pace(1_000_001, 1), "burst"),
+        (pace(1, 0), "period_ms"),
+        (pace(1, 86_400_001), "period_ms"),
+        (LoopPolicy::Budget(0), "budget"),
+        (LoopPolicy::Budget(1_000_001), "budget"),
+    ] {
+        g.feedback[0].policy = policy;
+        assert!(matches!(compile(&g),Err(GraphError::InvalidLimit{field,..}) if field == expected));
+    }
+}
+
+#[test]
+fn comparison_preserves_policies_and_only_reviews_meaningful_changes() {
+    let old = shared_loop();
+    let mut new = old.clone();
+    new.rev += 1;
+    new.feedback[0].members.reverse();
+    let diff = compare(&old, &new).unwrap();
+    assert!(!diff.needs_review && diff.is_empty());
+    for policy in [
+        LoopPolicy::Budget(4),
+        LoopPolicy::Pace(Pace { burst: 3, period_ms: 10 }),
+        LoopPolicy::Pace(Pace { burst: 4, period_ms: 11 }),
+    ] {
+        new.feedback[0].policy = policy;
+        let diff = compare(&old, &new).unwrap();
+        assert!(diff.needs_review && !diff.is_empty());
+        assert_eq!(diff.affected, ["A", "B", "C"]);
+        assert_eq!(diff.old_feedback[0].policy, old.feedback[0].policy);
+        assert_eq!(diff.new_feedback[0].policy, policy);
+        assert!(diff.changed_hubs.is_empty());
+    }
 }

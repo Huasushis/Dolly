@@ -37,6 +37,7 @@ mod blocked;
 mod control;
 mod exchange;
 mod load;
+mod pace;
 mod private;
 
 use dolly_graph::{Graph, GraphError, Plan};
@@ -57,6 +58,7 @@ pub use attachment::{CHUNK, FORMAT as ATTACHMENT, MAX_ATTACHMENT};
 pub use blocked::Obstacle;
 pub use control::{Change, Operation, Outcome, Past};
 pub use exchange::Exchange;
+pub use pace::PacedLoop;
 pub use private::{Commit, Committed};
 
 /// Version of the table layout.
@@ -179,6 +181,8 @@ pub struct Snapshot {
     pub ready: Vec<String>,
     /// Outputs that accept any message of permitted size right now.
     pub writable: Vec<String>,
+    /// Physically writable outputs reserved for a step consuming a loop input.
+    pub reply_outputs: Vec<String>,
 }
 
 pub use dolly_wire::protocol::MessageStatus;
@@ -200,8 +204,10 @@ pub struct Levels {
     pub positions: BTreeMap<String, u64>,
     /// By `hub/input`: received, unconsumed messages.
     pub inputs: BTreeMap<String, Level>,
-    /// Remaining publications by loop members.
+    /// Remaining publications in loops with a finite budget.
     pub loops: Vec<(Vec<String>, u64)>,
+    /// Current credit and rate in loops with automatic replenishment.
+    pub paced: Vec<PacedLoop>,
     /// Stored attachments that somebody needs.
     pub attachments: Level,
     /// Requests of operators that a module has not carried out, by module.
@@ -252,6 +258,8 @@ struct Item {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct HubState {
     head: u64,
+    /// Unpublished messages in all output queues leading to this hub.
+    staged: u64,
     /// Everything up to here was consumed by every subscription and is gone.
     base: u64,
     /// Items `base + 1 ..= head`.
@@ -285,8 +293,8 @@ struct Mirror {
     hubs: BTreeMap<String, HubState>,
     /// By input port, then hub.
     subscriptions: BTreeMap<String, BTreeMap<String, Subscription>>,
-    /// Remaining budget, in the order of `Plan::loops`.
-    budgets: Vec<u64>,
+    /// Last committed balances in the order of `Plan::loops`.
+    balances: Vec<pace::Balance>,
     /// Hub that each input with several sources consumed from last.
     last_source: BTreeMap<String, String>,
     /// Source already shown to the module by peek, until consumption.
@@ -416,6 +424,7 @@ pub struct Store {
     cfg: u64,
     configuration: Value,
     mirror: Mirror,
+    pacing: pace::Pacing,
     /// Possible moves of each module as the names used for rotation.
     moves: BTreeMap<String, Vec<exchange::Move>>,
     arrivals: HashMap<(String, String), Arc<Arrival>>,
@@ -476,9 +485,22 @@ impl Store {
         });
         ready.sort();
         let full = self.is_full()?;
-        let mut writable: Vec<String> = ports.outputs.clone();
-        writable.retain(|p| !full && self.accepts_any(&format!("{module}.{p}")));
+        let mut writable = Vec::new();
+        let mut reply_outputs = Vec::new();
+        if !full {
+            for output in &ports.outputs {
+                let port = format!("{module}.{output}");
+                if self.accepts_any(&port) {
+                    match self.admission(&port) {
+                        private::Admission::Open => writable.push(output.clone()),
+                        private::Admission::Reply => reply_outputs.push(output.clone()),
+                        private::Admission::Wait => {}
+                    }
+                }
+            }
+        }
         writable.sort();
+        reply_outputs.sort();
         Ok(Snapshot {
             generation: m.generation,
             version: m.version,
@@ -486,6 +508,7 @@ impl Store {
             paused: m.paused,
             ready,
             writable,
+            reply_outputs,
         })
     }
 
@@ -499,13 +522,17 @@ impl Store {
             }
         }
         let output = |o: &Output| Level { items: o.queue.len() as u64, bytes: o.bytes };
-        let loops = self.plan.loops.iter().zip(&m.budgets);
+        let loops = self.plan.loops.iter().zip(&m.balances).filter_map(|(l, b)| match b {
+            pace::Balance::Budget(n) => Some((l.members.clone(), *n)),
+            pace::Balance::Pace(_) => None,
+        });
         Ok(Levels {
             outputs: m.outputs.iter().map(|(p, o)| (p.clone(), output(o))).collect(),
             hubs: m.hubs.keys().map(|h| (h.clone(), m.waiting(&self.graph, h))).collect(),
             positions: m.hubs.iter().map(|(h, s)| (h.clone(), s.head)).collect(),
             inputs,
-            loops: loops.map(|(l, b)| (l.members.clone(), *b)).collect(),
+            loops: loops.collect(),
+            paced: self.paced_levels(),
             attachments: Level {
                 items: m.attachments.len() as u64,
                 bytes: m.attachments.values().map(|a| a.stored).sum(),
@@ -651,9 +678,26 @@ impl Store {
         let last = self.mirror.last_source.get(&port).map_or("", String::as_str);
         let after = sources.keys().filter(|h| h.as_str() > last && waiting(h));
         let before = sources.keys().filter(|h| h.as_str() <= last && waiting(h));
-        let Some(hub) = after.chain(before).next().cloned() else {
+        let mut candidates = after.chain(before);
+        let Some(mut hub) = candidates.next().cloned() else {
             return Ok(None);
         };
+        // Before the first peek only, avoid selecting an outside source
+        // that cannot release the reserved place. Keep the usual order
+        // among eligible sources. An already shown head always wins.
+        if sources.len() > 1
+            && !self.plan.loop_of_hub.is_empty()
+            && !self.mirror.peeked_source.contains_key(&port)
+            && let Some(index) = self.graph.ports[module].outputs.iter().find_map(|o| {
+                let out = format!("{module}.{o}");
+                (self.accepts_any(&out) && self.admission(&out) == private::Admission::Reply)
+                    .then(|| self.plan.loop_of_output[&out])
+            })
+            && self.plan.loop_of_hub.get(&hub) != Some(&index)
+            && let Some(inner) = candidates.find(|h| self.plan.loop_of_hub.get(*h) == Some(&index))
+        {
+            hub = inner.clone();
+        }
         self.arrival(&hub, &port).map(Some)
     }
 

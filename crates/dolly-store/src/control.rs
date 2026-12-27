@@ -2,8 +2,9 @@
 
 use crate::action::{Requested, wall_clock};
 use crate::attachment::Needs;
+use crate::pace::{Balance, Bucket};
 use crate::{Flush, Limits, Result, Store, StoreError, Writer, exchange, load};
-use dolly_graph::{Graph, Plan, compile, split_address};
+use dolly_graph::{Graph, LoopPolicy, Plan, compile, split_address};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -242,6 +243,9 @@ impl Store {
                 let Some(index) = self.plan.loops.iter().position(|l| l.members == sorted) else {
                     return refuse(format!("{} is not a loop", members.join(", ")));
                 };
+                if matches!(self.mirror.balances[index], Balance::Pace(_)) {
+                    return refuse("a paced loop replenishes automatically and cannot be refilled");
+                }
                 if !(1..=1_000_000).contains(budget) {
                     return refuse("a budget must be in 1..=1000000");
                 }
@@ -250,11 +254,11 @@ impl Store {
                     w.one("UPDATE loop SET remaining = ?2 WHERE members = ?1", parameters)?;
                     record(w, operation, &result)
                 })?;
-                self.mirror.budgets[index] = *budget;
+                self.mirror.balances[index] = Balance::Budget(*budget);
             }
             Change::Configure { base, configuration, limits } => {
                 self.check_base(*base, limits)?;
-                self.check_queues(&self.plan, limits)?;
+                self.check_queues(&self.graph, &self.plan, limits)?;
                 self.with_limits(limits, |store| {
                     store.transact(Flush::Now, |w, _| {
                         write_configuration(w, base + 1, configuration, limits)?;
@@ -268,7 +272,7 @@ impl Store {
             Change::Reconnect { base, configuration, limits, graph, identities, discard } => {
                 self.check_base(*base, limits)?;
                 let plan = compile(graph)?;
-                self.check_queues(&plan, limits)?;
+                self.check_queues(graph, &plan, limits)?;
                 let mut result = result;
                 if *discard {
                     let left = self.left_over(graph, &plan);
@@ -346,8 +350,9 @@ impl Store {
     }
 
     /// The new limits must fit the queues that survive the change.
-    fn check_queues(&self, plan: &Plan, limits: &Limits) -> Result<()> {
-        let reasons = self.queue_obstacles(plan, limits);
+    fn check_queues(&self, graph: &Graph, plan: &Plan, limits: &Limits) -> Result<()> {
+        let mut reasons = self.queue_obstacles(plan, limits);
+        reasons.extend(self.reply_obstacles(graph, plan, limits));
         if reasons.is_empty() { Ok(()) } else { refuse(reasons.join("; ")) }
     }
 
@@ -407,7 +412,72 @@ impl Store {
         let plan = compile(graph)?;
         let (mut reasons, _) = self.remaining(graph, &plan, false);
         reasons.extend(self.queue_obstacles(&plan, limits));
+        reasons.extend(self.reply_obstacles(graph, &plan, limits));
         Ok(reasons)
+    }
+
+    // A new limit cannot recover an already saturated cycle. Check only
+    // retained queues and report cycles, not individual busy branches.
+    fn reply_obstacles(&self, graph: &Graph, plan: &Plan, limits: &Limits) -> Vec<String> {
+        use crate::private::guaranteed_places;
+        if !plan.loops.iter().any(|l| matches!(l.policy, LoopPolicy::Pace(_))) {
+            return Vec::new();
+        }
+        let queue = guaranteed_places(limits.queue_items, limits.queue_bytes);
+        let old_queue = guaranteed_places(self.limits.queue_items, self.limits.queue_bytes);
+        // A change to a module's behaviour may itself break a prior wait.
+        // Do not prevent such a repair, or an unrelated rate edit.
+        let affected: BTreeSet<_> = plan
+            .loop_of_hub
+            .iter()
+            .filter_map(|(name, &index)| {
+                let group = &plan.loops[index];
+                if !matches!(group.policy, LoopPolicy::Pace(_)) {
+                    return None;
+                }
+                let same = self.plan.loop_of_hub.get(name).is_some_and(|&i| {
+                    let old = &self.plan.loops[i];
+                    matches!(old.policy, LoopPolicy::Pace(_)) && old.members == group.members
+                });
+                (!same
+                    || queue < old_queue
+                    || guaranteed_places(graph.hubs[name].capacity, limits.hub_bytes)
+                        < guaranteed_places(self.graph.hubs[name].capacity, self.limits.hub_bytes))
+                .then_some(index)
+            })
+            .collect();
+        if affected.is_empty() {
+            return Vec::new();
+        }
+        let mut full = graph.clone();
+        full.hubs.retain(|name, hub| {
+            let Some(&index) = plan.loop_of_hub.get(name) else { return false };
+            if !affected.contains(&index) {
+                return false;
+            }
+            let Some(state) = self.mirror.hubs.get(name) else { return false };
+            let capacity = 2 * queue + guaranteed_places(hub.capacity, limits.hub_bytes);
+            // Already accepted fan-out can fill the hub before an internal
+            // sender gets another turn. Include all surviving output queues.
+            let staged: u64 = hub
+                .from
+                .iter()
+                .filter(|p| self.keeps_outbox(plan, p))
+                .map(|p| self.mirror.outputs[p].queue.len() as u64)
+                .sum();
+            hub.to.retain(|p| {
+                self.mirror
+                    .subscriptions
+                    .get(p)
+                    .and_then(|sources| sources.get(name))
+                    .is_some_and(|r| staged + (state.head - r.consumed) >= capacity)
+            });
+            !hub.from.is_empty() && !hub.to.is_empty()
+        });
+        dolly_graph::loops(&full).into_iter().map(|members| format!(
+            "no reply space in the loop of {}. Consume a message first or increase capacity",
+            members.join(", ")
+        )).collect()
     }
 
     fn gains_reader(&self, graph: &Graph, name: &str) -> bool {
@@ -571,9 +641,30 @@ impl Store {
             })
             .map(|(port, _)| port.clone())
             .collect();
-        let old_loops: BTreeSet<_> =
-            self.plan.loops.iter().map(|l| (l.members.clone(), l.budget)).collect();
-        let updated = self.transact(Flush::Now, |w, mirror| {
+        let clock = self.pacing.clock;
+        let budgets = |plan: &Plan| {
+            plan.loops
+                .iter()
+                .filter_map(|l| match l.policy {
+                    LoopPolicy::Budget(amount) => Some((l.members.join(","), amount)),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let old_budgets = budgets(&self.plan);
+        let new_budgets = budgets(&new_plan);
+        let paced: Vec<_> = new_plan
+            .loops
+            .iter()
+            .filter_map(|l| match l.policy {
+                LoopPolicy::Pace(pace) => {
+                    Some((l.members.join(","), pace, self.prior_pace(&l.members)))
+                }
+                _ => None,
+            })
+            .collect();
+        let had_pace = self.plan.loops.len() != old_budgets.len();
+        let (updated, now) = self.transact(Flush::Now, |w, mirror| {
             for name in old_graph.ports.keys().filter(|n| !graph.ports.contains_key(*n)) {
                 w.one("DELETE FROM module WHERE name = ?1", [name])?;
                 w.run(
@@ -677,16 +768,14 @@ impl Store {
                     w.one("INSERT INTO meta VALUES ('peeked_source/' || ?1, ?2)", (port, hub))?;
                 }
             }
-            for (members, budget) in &old_loops {
-                if !new_plan.loops.iter().any(|l| (&l.members, l.budget) == (members, *budget)) {
-                    w.one("DELETE FROM loop WHERE members = ?1", [members.join(",")])?;
-                }
+            for (members, _) in old_budgets.difference(&new_budgets) {
+                w.one("DELETE FROM loop WHERE members = ?1", [members])?;
             }
-            for l in &new_plan.loops {
-                if !old_loops.contains(&(l.members.clone(), l.budget)) {
-                    let parameters = (l.members.join(","), l.budget as i64);
-                    w.one("INSERT INTO loop VALUES (?1, ?2)", parameters)?;
-                }
+            for (members, budget) in new_budgets.difference(&old_budgets) {
+                w.one("INSERT INTO loop VALUES (?1, ?2)", (members, *budget as i64))?;
+            }
+            if had_pace {
+                w.run("DELETE FROM meta WHERE key GLOB 'pace/*'", [])?;
             }
             // Removing the slowest reader can finish messages.
             for (name, hub) in &graph.hubs {
@@ -719,13 +808,25 @@ impl Store {
             let text = serde_json::to_string(graph).expect("a graph serializes");
             w.one("UPDATE meta SET value = ?1 WHERE key = 'graph'", [text])?;
             also(w)?;
+            // Time spent waiting for the write lock belongs to the old policy.
+            let now = clock.now();
+            for (members, pace, prior) in &paced {
+                let bucket = match *prior {
+                    Some((index, since)) => {
+                        mirror.balances[index].with_rate(*pace, now.saturating_sub(since))
+                    }
+                    None => Bucket::new(*pace),
+                };
+                w.one("INSERT INTO meta VALUES ('pace/' || ?1, ?2)", (members, bucket.encode()))?;
+            }
             // A failed reload must roll back the change as well. Otherwise
             // the running instance keeps the old view of a new database.
-            load::mirror(&w.transaction, graph, &new_plan)
+            Ok((load::mirror(&w.transaction, graph, &new_plan)?, now))
         })?;
         self.mirror = updated;
         self.moves = exchange::moves(graph);
         self.graph = graph.clone();
+        self.pacing.reconnect(&new_plan, now);
         self.plan = new_plan;
         self.arrivals.clear();
         self.unseal();
@@ -759,7 +860,7 @@ impl Store {
         let mut sealed = self.changed_outputs(graph)?;
         sealed.retain(|port| !busy.contains(split_address(port).0));
         if obstacles.is_empty() {
-            self.check_queues(&plan, limits)?;
+            self.check_queues(graph, &plan, limits)?;
             self.pending_queue_limits = Some(Limits {
                 queue_items: limits.queue_items.min(self.limits.queue_items),
                 queue_bytes: limits.queue_bytes.min(self.limits.queue_bytes),

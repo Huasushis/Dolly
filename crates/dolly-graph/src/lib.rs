@@ -11,7 +11,8 @@
 //! and returns lookup tables for the parts that move messages. Nothing here
 //! performs input or output.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -52,13 +53,106 @@ pub struct Hub {
     pub capacity: u64,
 }
 
-/// Acknowledges one loop. Every publication that stays inside the loop uses up
-/// one unit of the budget; at zero the loop stops until an operator refills it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// All outputs that send back into this loop share one publication limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Feedback {
     pub members: Vec<String>,
-    pub budget: u64,
+    #[serde(flatten)]
+    pub policy: LoopPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopPolicy {
+    /// The operator must explicitly replenish the remaining publications.
+    Budget(u64),
+    /// The running instance earns one publication each period.
+    Pace(Pace),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Pace {
+    /// Maximum number of publications saved up during idle time.
+    pub burst: u64,
+    /// Milliseconds per publication across the whole loop.
+    pub period_ms: u64,
+}
+
+impl LoopPolicy {
+    /// Publications available when a new loop starts.
+    pub fn capacity(self) -> u64 {
+        match self {
+            Self::Budget(n) => n,
+            Self::Pace(p) => p.burst,
+        }
+    }
+}
+
+// Serde also accepts a positional array for a struct. A loop policy must
+// name its fields, including the units of the period.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Fields<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with named fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Fields(std::marker::PhantomData))
+}
+
+impl<'de> Deserialize<'de> for Pace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            burst: u64,
+            period_ms: u64,
+        }
+
+        let Fields { burst, period_ms } = object(d)?;
+        Ok(Self { burst, period_ms })
+    }
+}
+
+impl<'de> Deserialize<'de> for Feedback {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Missing fields default to None. An explicit null must fail.
+        fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+            d: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(d).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            members: Vec<String>,
+            #[serde(default, deserialize_with = "present")]
+            budget: Option<u64>,
+            #[serde(default, deserialize_with = "present")]
+            pace: Option<Pace>,
+        }
+
+        let Fields { members, budget, pace } = object(d)?;
+        let policy = match (budget, pace) {
+            (Some(n), None) => LoopPolicy::Budget(n),
+            (None, Some(p)) => LoopPolicy::Pace(p),
+            _ => {
+                return Err(D::Error::custom(
+                    "each feedback entry needs exactly one of budget and pace",
+                ));
+            }
+        };
+        Ok(Self { members, policy })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +179,11 @@ pub enum GraphError {
         hubs: [String; 2],
     },
     InvalidFeedback(Vec<String>),
+    InvalidLimit {
+        members: Vec<String>,
+        field: &'static str,
+        maximum: u64,
+    },
     /// These instances form a loop that `feedback` does not list exactly.
     UnacknowledgedLoop(Vec<String>),
     /// `feedback` lists instances that do not form exactly one loop.
@@ -108,13 +207,13 @@ impl fmt::Display for GraphError {
                 write!(f, "{from} reaches {to} through both {a} and {b}")
             }
             InvalidFeedback(m) => {
-                write!(
-                    f,
-                    "feedback for {m:?} needs distinct members, a positive budget and one entry per loop"
-                )
+                write!(f, "feedback for {m:?} needs distinct members and one entry per loop")
+            }
+            InvalidLimit { members, field, maximum } => {
+                write!(f, "{field} for the loop {} must be in 1..={maximum}", members.join(", "))
             }
             UnacknowledgedLoop(m) => {
-                write!(f, "{} form a loop: add them to feedback with a budget", m.join(", "))
+                write!(f, "{} form a loop and need a budget or pace in feedback", m.join(", "))
             }
             NoSuchLoop(m) => {
                 write!(f, "feedback lists {}, which is not exactly one loop", m.join(", "))
@@ -142,7 +241,7 @@ pub fn split_address(address: &str) -> (&str, &str) {
 pub struct Loop {
     /// Instances of the loop, sorted.
     pub members: Vec<String>,
-    pub budget: u64,
+    pub policy: LoopPolicy,
 }
 
 /// A checked graph with lookup tables.
@@ -155,6 +254,9 @@ pub struct Plan {
     pub loops: Vec<Loop>,
     /// Outputs whose publications are charged to a loop, as an index into `loops`.
     pub loop_of_output: BTreeMap<PortAddress, usize>,
+    /// Hubs with both a sender and a receiver in the same loop. A sender
+    /// outside that loop can share its queue without spending its budget.
+    pub loop_of_hub: BTreeMap<String, usize>,
 }
 
 /// Checks a graph. The first problem in a fixed order is reported.
@@ -207,19 +309,33 @@ pub fn compile(graph: &Graph) -> Result<Plan, GraphError> {
     single_path(graph, &routes)?;
 
     let loops = acknowledged_loops(graph)?;
-    let mut loop_of_output = BTreeMap::new();
-    for (output, hubs) in &routes {
-        let instance = split_address(output).0;
-        let stays_inside = |l: &Loop| {
-            let member = |i: &str| l.members.binary_search_by(|m| m.as_str().cmp(i)).is_ok();
-            member(instance)
-                && hubs.iter().flat_map(|h| &graph.hubs[h].to).any(|p| member(split_address(p).0))
-        };
-        if let Some(index) = loops.iter().position(stays_inside) {
-            loop_of_output.insert(output.clone(), index);
+    // Index membership once. Scanning all loops per output or all readers
+    // per writer would make even a sparse collection of loops expensive.
+    let mut loop_of = BTreeMap::new();
+    for (index, group) in loops.iter().enumerate() {
+        for name in &group.members {
+            loop_of.insert(name.as_str(), index);
         }
     }
-    Ok(Plan { routes, sources, loops, loop_of_output })
+    let mut loop_of_output = BTreeMap::new();
+    let mut loop_of_hub = BTreeMap::new();
+    for (name, hub) in &graph.hubs {
+        let group = |p: &PortAddress| loop_of.get(split_address(p).0).copied();
+        let readers: BTreeSet<usize> = hub.to.iter().filter_map(group).collect();
+        let mut inside = None;
+        for port in &hub.from {
+            if let Some(index) = group(port).filter(|i| readers.contains(i)) {
+                loop_of_output.insert(port.clone(), index);
+                // Two such loops would reach each other through this hub,
+                // so the graph compiler would already have joined them.
+                inside = Some(index);
+            }
+        }
+        if let Some(index) = inside {
+            loop_of_hub.insert(name.clone(), index);
+        }
+    }
+    Ok(Plan { routes, sources, loops, loop_of_output, loop_of_hub })
 }
 
 /// Members of every loop, whether it is acknowledged or not. Ports that the
@@ -277,24 +393,38 @@ fn single_path(
 }
 
 fn acknowledged_loops(graph: &Graph) -> Result<Vec<Loop>, GraphError> {
-    let mut budgets = BTreeMap::new();
+    let mut policies = BTreeMap::new();
     for entry in &graph.feedback {
         let mut members = entry.members.clone();
         members.sort();
         members.dedup();
-        let valid = !members.is_empty() && members.len() == entry.members.len() && entry.budget > 0;
-        if !valid || budgets.insert(members, entry.budget).is_some() {
+        let check = |field, value, maximum| {
+            if (1..=maximum).contains(&value) {
+                Ok(())
+            } else {
+                Err(GraphError::InvalidLimit { members: members.clone(), field, maximum })
+            }
+        };
+        match entry.policy {
+            LoopPolicy::Budget(n) => check("budget", n, 1_000_000)?,
+            LoopPolicy::Pace(p) => {
+                check("burst", p.burst, 1_000_000)?;
+                check("period_ms", p.period_ms, 86_400_000)?;
+            }
+        }
+        let valid = !members.is_empty() && members.len() == entry.members.len();
+        if !valid || policies.insert(members, entry.policy).is_some() {
             return Err(GraphError::InvalidFeedback(entry.members.clone()));
         }
     }
     let mut loops = Vec::new();
     for members in cycles::loops(graph) {
-        match budgets.remove(&members) {
-            Some(budget) => loops.push(Loop { members, budget }),
+        match policies.remove(&members) {
+            Some(policy) => loops.push(Loop { members, policy }),
             None => return Err(GraphError::UnacknowledgedLoop(members)),
         }
     }
-    match budgets.into_keys().next() {
+    match policies.into_keys().next() {
         Some(members) => Err(GraphError::NoSuchLoop(members)),
         None => Ok(loops),
     }

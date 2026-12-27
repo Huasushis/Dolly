@@ -521,6 +521,9 @@ impl Session {
             "due": view.due.map(|(_, ms)| ms), "alarm": view.alarm,
             "ready": view.ready, "writable": view.writable,
         }));
+        if !view.reply.outputs.is_empty() {
+            fields.insert("reply".into(), json!(view.reply));
+        }
         let agreed = self.agreed.as_ref().expect("checked by the caller");
         if agreed.actions {
             let action = view.action.as_ref().map(|a| {

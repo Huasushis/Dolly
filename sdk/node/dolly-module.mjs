@@ -372,7 +372,8 @@ export class Module {
   /**
    * Calls the handler for the first waiting message of an input. If the
    * handler sends to an output, name it in `sends`. It is then only called
-   * while that output has room, and other handlers continue in the meantime.
+   * while the output has room, including room available only if this step
+   * consumes the message. Calling `keep` gives up that option.
    */
   onMessage(port, options, handler) {
     if (typeof options === "function") [options, handler] = [{}, options];
@@ -563,7 +564,7 @@ export class Module {
   async #trySource(source, now) {
     const { port, sends, action, handler } = source;
     if (source.tried === now.clock) return false;
-    if (sends !== undefined && !now.writable.includes(sends)) {
+    if (sends !== undefined && !canSend(now, sends, port)) {
       const produces = port === undefined && action === undefined;
       if (produces || this.config.connected.out.includes(sends)) return false;
     }
@@ -575,6 +576,13 @@ export class Module {
     if (port === undefined) return this.#step(now, handler, null, undefined, source);
     if (!now.ready.includes(port)) return false;
     const head = await this.connection.request("peek", { in: port });
+    if (head.empty) return false;
+    // The first message or the room available for sending may have changed.
+    if (head.clock !== now.clock && sends !== undefined && this.config.connected.out.includes(sends)) {
+      now = await this.connection.request("get");
+      // End this round so no other handler runs on the stale view.
+      if (!canSend(now, sends, port)) return true;
+    }
     const { token, ref, data, type, alt, missing } = head;
     for (const [key, value] of Object.entries(data)) {
       if (type[key] === BYTES) data[key] = this.attachment(value);
@@ -608,13 +616,14 @@ export class Module {
     const saves = moves || "hold" in command || JSON.stringify(step.state) !== before;
     // Do not call again until something other than this step changed.
     if (source && !moves) source.tried = now.clock + Number(saves);
-    if (saves) await this.#save(command);
+    if (saves) await this.#save(command, "take" in command ? source?.port : undefined);
     return true;
   }
 
   /** Repeats the identical command until it is stored. Gives up when the
    * module is told to stop: the step then never happened. */
-  async #save(command) {
+  async #save(command, takeInput) {
+    let lastRetry;
     for (let pause = 10; ; ) {
       try {
         await this.connection.request("apply", command);
@@ -623,14 +632,24 @@ export class Module {
         if (!(error instanceof Refused) || !error.retry) throw error;
         if (this.#stopping) return;
         if (error.code === "WOULD_BLOCK") {
-          const now = await this.connection.request("get");
-          if (!now.writable.includes(command.send.out)) {
+          // A change elsewhere may wake us while this send still has no room.
+          let now;
+          for (;;) {
+            if (this.#stopping) return;
+            now = await this.connection.request("get");
+            if (canSend(now, command.send.out, takeInput)) break;
             await this.#waitForChange(now.clock, null, () => this.#stopping);
           }
-        } else {
-          await new Promise((resolve) => setTimeout(resolve, pause));
-          pause = Math.min(pause * 2, 1000);
+          // Space can return within one batch without a clock change.
+          // Retry once immediately, then back off on the same view.
+          if (now.clock !== lastRetry) {
+            lastRetry = now.clock;
+            pause = 10;
+            continue;
+          }
         }
+        await new Promise((resolve) => setTimeout(resolve, pause));
+        pause = Math.min(pause * 2, 1000);
       }
     }
   }
@@ -679,4 +698,9 @@ export class Module {
       await waiting.answer;
     }
   }
+}
+
+function canSend(now, output, takeInput) {
+  return now.writable.includes(output) || (takeInput !== undefined &&
+    now.reply?.in.includes(takeInput) && now.reply.out.includes(output));
 }

@@ -93,33 +93,40 @@ def upgrade_examples(root):
     # Model an existing library without requiring Git history in the checkout.
     names = ("clock", "meter", "tally", "wordcount")
     current = [ROOT / "examples/packages" / name for name in names]
-    previous = []
-    for package in current:
-        copy = shutil.copytree(package, root / "old" / package.name)
-        file = copy / "dolly-package.json"
-        manifest = json.loads(file.read_text())
-        manifest.update(release="1.0.0", summary="Earlier example")
-        file.write_text(json.dumps(manifest))
-        previous.append(copy)
-    old = ask("package", "install", *previous)
     template = ROOT / "examples/templates/two-meters.json"
-    existing, fresh = root / "existing", root / "fresh"
-    ask("init", existing, template)
-    ask("run", existing, "--until-idle", "--deadline", "20", "--quiet")
+    installed = []
+    instances = {}
+    for release in ("1.0.0", "1.0.1"):
+        previous = []
+        for package in current:
+            copy = shutil.copytree(package, root / release / package.name)
+            file = copy / "dolly-package.json"
+            manifest = json.loads(file.read_text())
+            manifest.update(release=release, summary="Earlier example")
+            file.write_text(json.dumps(manifest))
+            previous.append(copy)
+        installed.extend(ask("package", "install", *previous))
+        instance = root / f"existing-{release}"
+        ask("init", instance, template)
+        ask("run", instance, "--until-idle", "--deadline", "20", "--quiet")
+        instances[instance] = release
+
     new = ask("package", "install", *current)
-    versions = {(p["package"], p["release"]): p["digest"] for p in old + new}
-    assert len(versions) == 2 * len(current)
+    versions = {(p["package"], p["release"]): p["digest"] for p in installed + new}
+    assert len(versions) == 3 * len(current)
     assert {(p["package"], p["release"]): p["digest"] for p in ask("package", "list")} == versions
+    fresh = root / "fresh"
     ask("init", fresh, template)
     latest = {p["package"]: p["release"] for p in new}
-    for instance, totals in [(existing, (30, 75)), (fresh, (10, 25))]:
+    for instance in [*instances, fresh]:
         ask("run", instance, "--until-idle", "--deadline", "20", "--quiet")
         modules = ask("inspect", instance)["modules"]
         for m in modules.values():
-            expected = "1.0.0" if instance == existing else latest[m["package"]]
+            expected = instances.get(instance, latest[m["package"]])
             assert m["release"] == expected, m
+        totals = (10, 25) if instance == fresh else (30, 75)
         assert (modules["U"]["state"], modules["V"]["state"]) == totals, modules
-    print("examples: upgrading preserves the old releases and the existing instance's state")
+    print("examples: upgrading preserves both old releases and the existing instances' states")
 
 
 if __name__ == "__main__":

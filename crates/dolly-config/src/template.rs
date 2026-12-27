@@ -160,9 +160,6 @@ impl Template {
         for (name, hub) in &self.hubs {
             ensure(hub.capacity <= 65_536, || format!("hub {name}: capacity exceeds 65536"))?;
         }
-        for f in &self.feedback {
-            ensure(f.budget <= 1_000_000, || "a feedback budget exceeds 1000000".into())?;
-        }
         self.limits.validate().map_err(crate::ConfigError)?;
         let graph = Graph { rev, ports, hubs: self.hubs.clone(), feedback: self.feedback.clone() };
         dolly_graph::compile(&graph).map_err(|e| crate::ConfigError(e.to_string()))?;

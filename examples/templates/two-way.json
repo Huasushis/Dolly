@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "label": "Two-way exchange",
+  "modules": {
+    "A": {"package": "relay", "label": "Left", "set": {"first": true}},
+    "B": {"package": "relay", "label": "Right"}
+  },
+  "hubs": {
+    "H": {"from": ["A.send"], "to": ["B.receive"], "capacity": 1},
+    "G": {"from": ["B.send"], "to": ["A.receive"], "capacity": 1}
+  },
+  "limits": {"queueItems": 1},
+  "feedback": [{"members": ["A", "B"], "pace": {"burst": 2, "period_ms": 500}}]
+}

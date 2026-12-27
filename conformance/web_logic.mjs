@@ -33,8 +33,23 @@ draft.setValue(meter, "step", undefined);
 assert.equal(draft.template.modules.Meter.set, undefined, "a default is not written down");
 
 draft.connect({ side: "out", address: "Tally.sum" }, input(tally));
-draft.setBudget(["Tally"], 100);
+draft.setLoop(["Tally"], { budget: 100 });
 assert.deepEqual(draft.compareLoops([["Tally"], ["B", "A"]]), { open: [["B", "A"]], stale: [] });
+const pace = { burst: 4, period_ms: 75 };
+draft.setLoop(["Tally"], { pace });
+assert.deepEqual(draft.template.feedback, [{ members: ["Tally"], pace }]);
+assert.deepEqual(draft.compareLoops([]).stale, draft.template.feedback);
+draft.setLoop(["Tally"], { budget: 13 });
+assert.deepEqual(draft.template.feedback, [{ members: ["Tally"], budget: 13 }]);
+draft.undo();
+assert.deepEqual(draft.template.feedback, [{ members: ["Tally"], pace }]);
+draft.redo();
+assert.deepEqual(draft.template.feedback, [{ members: ["Tally"], budget: 13 }]);
+draft.undo();
+draft.undo();
+draft.dropLoop(["Tally"]);
+assert.equal(draft.future.length, 0, "a new change invalidates redo");
+draft.undo();
 const size = draft.past.length;
 draft.remove(tally);
 assert.deepEqual(draft.template.feedback, []);
@@ -81,6 +96,17 @@ assert.equal(copies.template.copies.A.set.Meter.step, 7);
 copies.setValue("A", "step", undefined, "Meter");
 assert.equal(copies.template.copies.A.set, undefined);
 
+// A component's limit applies once per copy. An unrelated validation error
+// must not offer to add a second, top-level limit for these same loops.
+const local = new Draft(given.template, given.packages);
+local.setLoop(["Sum", "Meter"], { pace }, "counter");
+assert.deepEqual(local.compareLoops([["A-Sum", "A-Meter"], ["B-Meter", "B-Sum"], ["All"]]),
+  { open: [["All"]], stale: [] });
+local.setLoop(["Meter", "Sum"], { budget: 17 }, "counter");
+assert.deepEqual(local.template.components.counter.feedback, [{ members: ["Meter", "Sum"], budget: 17 }]);
+local.undo();
+assert.deepEqual(local.template.components.counter.feedback, [{ members: ["Meter", "Sum"], pace }]);
+
 const places = arrange(copies);
 assert.deepEqual(Object.keys(places).sort(), ["A", "All", "B", "hub:all"]);
 assert.ok(places.A[0] < places["hub:all"][0] && places["hub:all"][0] < places.All[0], "from left to right");
@@ -101,6 +127,11 @@ assert.deepEqual(health([{ phase: "ready", doing: "blocked" }, { phase: "asleep"
 assert.deepEqual(health([]), ["quiet", "stopped"]);
 const { A: held } = modulesOf({ worker: { paused: ["A"], modules: { A: { phase: "ready", doing: "idle" } } } });
 assert.deepEqual(health([held]), ["quiet", "paused"]);
+const worker = { modules: { M: { phase: "ready", doing: "blocked" } },
+  waiting: [{ module: "M", obstacles: [{ because: "pace" }] }] };
+assert.deepEqual(health([modulesOf({ worker }).M]), ["busy", "rate limited"]);
+worker.waiting[0].obstacles.push({ because: "hub" });
+assert.deepEqual(health([modulesOf({ worker }).M]), ["warning", "blocked"]);
 const running = { state: "running", ready: true, attention: [] };
 assert.deepEqual(instanceHealth({ wanted: "running", observed: running }), ["good", "running"]);
 assert.deepEqual(instanceHealth({ wanted: "running", observed: { ...running, attention: ["A"] } }), ["warning", "attention"]);

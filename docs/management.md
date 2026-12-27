@@ -195,7 +195,7 @@ Exchange messages again. About one `instance`. Right: `operate`.
 
 ### `refill`
 
-Allow a feedback loop to send further messages. About one `instance`. Right: `operate`.
+Set the remaining publications of a loop with a fixed budget. About one `instance`. Right: `operate`.
 
 - `budget`: number from 1 to 1000000, required
 - `members`: list of modules, required. The modules of the loop, exactly as in the template.

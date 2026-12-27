@@ -20,9 +20,13 @@ const MEASURES: &[(&str, &str, &str)] = &[
     ("dolly_queue_bytes", "gauge", "Their size"),
     ("dolly_hub_messages_total", "counter", "Messages published on the hub since it exists"),
     ("dolly_loop_budget_remaining", "gauge", "Messages that the loop may still send"),
+    ("dolly_loop_tokens", "gauge", "Publications currently available to the paced loop"),
+    ("dolly_loop_wait_seconds", "gauge", "Seconds until the loop has a token"),
+    ("dolly_loop_publications_total", "counter", "Publications since this loop began pacing"),
+    ("dolly_interlocked_groups", "gauge", "Groups with a cycle of blocked outputs"),
     ("dolly_attachments", "gauge", "Stored attachments"),
     ("dolly_attachment_bytes", "gauge", "Their size"),
-    ("dolly_store_bytes", "gauge", "Size of the database"),
+    ("dolly_store_bytes", "gauge", "Bytes of occupied database pages"),
     ("dolly_flushes_total", "counter", "Times that data was flushed to the device in this run"),
     ("dolly_flush_seconds_total", "counter", "Time that took"),
     ("dolly_failed_steps_total", "counter", "Steps undone because the storage failed, in this run"),
@@ -96,6 +100,19 @@ pub fn samples(status: &Value) -> Vec<Sample> {
         let members = members.collect::<Vec<_>>().join(",");
         s.add("dolly_loop_budget_remaining", &[("members", &members)], number(&l[1]));
     }
+    for l in levels["paced"].as_array().into_iter().flatten() {
+        let members = l["members"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let members = members.collect::<Vec<_>>().join(",");
+        let labels = [("members", members.as_str())];
+        s.add("dolly_loop_tokens", &labels, number(&l["available"]));
+        s.add("dolly_loop_wait_seconds", &labels, number(&l["retry_ms"]) / 1000.0);
+        s.add("dolly_loop_publications_total", &labels, number(&l["published"]));
+    }
+    s.add(
+        "dolly_interlocked_groups",
+        &[],
+        worker["interlocked"].as_array().map_or(0, Vec::len) as f64,
+    );
     s.add("dolly_attachments", &[], number(&levels["attachments"]["items"]));
     s.add("dolly_attachment_bytes", &[], number(&levels["attachments"]["bytes"]));
     s.add("dolly_store_bytes", &[], number(&levels["file_bytes"]));
@@ -138,7 +155,10 @@ mod tests {
             "modules": {"A": {"phase": "ready", "v": 7, "gen": 2, "usage": {"cpuMs": 1500},
                 "metrics": {"sum": {"summary": "Sum", "value": -2.5},
                     "none": {"summary": "Not there yet", "value": null}}}},
-            "levels": {"outputs": {"A.x": level}, "loops": [[["A", "B"], 5]], "file_bytes": 4096}});
+            "interlocked": [["S"]],
+            "levels": {"outputs": {"A.x": level}, "loops": [[["A", "B"], 5]],
+                "paced":[{"members":["C","D"],"available":0,"retry_ms":125,"published":23}],
+                "file_bytes": 4096}});
         let status = json!({"name": "one", "wanted": "running", "observed": {"ready": true},
             "worker": worker});
         let text = as_text(&samples(&status));
@@ -149,6 +169,10 @@ mod tests {
             "dolly_module_metric{instance=\"one\",metric=\"sum\",module=\"A\"} -2.5",
             "dolly_queue_messages{instance=\"one\",name=\"A.x\",queue=\"output\"} 2",
             "dolly_loop_budget_remaining{instance=\"one\",members=\"A,B\"} 5",
+            "dolly_loop_tokens{instance=\"one\",members=\"C,D\"} 0",
+            "dolly_loop_wait_seconds{instance=\"one\",members=\"C,D\"} 0.125",
+            "dolly_loop_publications_total{instance=\"one\",members=\"C,D\"} 23",
+            "dolly_interlocked_groups{instance=\"one\"} 1",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }

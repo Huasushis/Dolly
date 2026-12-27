@@ -1,7 +1,7 @@
 //! Reads one graph per line and prints what `compile` found, or an error
 //! object. Used by `conformance/check_graph.py`.
 
-use dolly_graph::{Graph, compile, paths};
+use dolly_graph::{Graph, LoopPolicy, compile, paths};
 use serde_json::json;
 use std::io::{BufRead, BufWriter, Write};
 
@@ -17,7 +17,10 @@ fn main() {
             Ok((graph, plan)) => json!({
                 "routes": plan.routes,
                 "paths": paths(&graph).into_iter().map(|((a, b), h)| [a, b, h]).collect::<Vec<_>>(),
-                "loops": plan.loops.iter().map(|l| json!([l.members, l.budget])).collect::<Vec<_>>(),
+                "loops": plan.loops.iter().map(|l| match l.policy {
+                    LoopPolicy::Budget(n) => json!([l.members, n]),
+                    LoopPolicy::Pace(p) => json!([l.members, {"pace": p}]),
+                }).collect::<Vec<_>>(),
                 "charged": plan.loop_of_output,
             }),
             Err(error) => json!({ "error": error }),

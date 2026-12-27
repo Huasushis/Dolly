@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "summary": "A restart does not start another exchange",
+  "set": {"first": true},
+  "steps": [
+    {"expect": {"out": "send", "data": {"number": 0}}},
+    {"restart": {"kill": true}},
+    {"expectNothing": {"out": "send"}},
+    {"send": {"in": "receive", "data": {"number": 999999}}},
+    {"expect": {"out": "send", "data": {"number": 0}}},
+    {"expectState": {"is": 0}}
+  ]
+}

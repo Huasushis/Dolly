@@ -140,21 +140,92 @@ read anew at the next start.
 
 ## Loops
 
-Modules that send to each other could wait for each other forever, or produce
-messages without end. The template therefore has to name every loop, as a
-strongly connected component of the graph, and give it a budget. Each message
-published within the loop uses one unit, in the same transaction.
+A loop is a strongly connected component in which messages can return to
+their sender. It includes a single module connected to itself. Two paths
+that share a member and both return to it form one loop. A template
+[selects one limit](files.md#loops) for each exact set of members.
 
-A budget limits the number of messages. It does not prove that a loop cannot
-come to a standstill because all its queues are full. That depends on the
-modules. The state is visible, and nothing is lost.
+### Counting publications
 
-For this, the worker looks for full outputs and for the modules that have to receive
-something first. If this leads in a circle, and none of the modules in it is doing
-anything else, they are called **interlocked**. (The usual word deadlock would say too
-much: a module may still decide to consume a message without sending anything.) More
-capacity in one of the hubs lets them continue, and a module that consumes before it
-sends does not get there.
+A publication costs one unit if its output reaches any input of the same
+loop. All destinations receive that publication together, including those
+outside the loop. A full hub on any branch blocks the publication on every
+branch. Use a separate output for independent progress. Queuing a message,
+receiving it, retrying a saved step or sending on an output that only leaves
+the loop costs no units. Dolly never examines a message to decide whether it
+should continue circulating.
+
+A fixed budget runs down to zero. For continuous use, the loop can share
+a token bucket. Each token permits one publication. The bucket starts full,
+earns one token per configured period and discards excess time at capacity.
+With a burst of B and period P, at most B + floor(T / P) publications can
+be charged in an interval of length T under an unchanged policy. This is an
+upper bound. Queues, scheduling and storage can all reduce throughput.
+
+The writer uses elapsed monotonic time and integer fractions of a period.
+It rotates among eligible output ports, skipping paused senders, sealed
+outputs and routes without room. Receiving and sending on independent
+routes can continue. Only a queued publication blocked solely by pacing
+needs a timed wake-up. The writer checks the earliest such time before
+sleeping and revisits ready senders between batches under load. It checks
+the current routes again on waking. A future publication keeps
+`--until-idle` from reporting completion.
+
+The transaction that publishes to every destination also removes the
+queued item and saves the balance, fractional time, publication count and
+last output. An inspection projects the balance without writing. The
+worker saves outstanding credit on orderly exit. A crash can lose time
+since the last settlement. A restart never counts downtime as elapsed
+time. A paused loop can earn up to its burst while the worker runs.
+
+The existing database stores one versioned record in its metadata per
+paced loop, keyed by sorted members. Fixed budgets keep their original
+rows. A missing or invalid record fails the open. Unrelated connection
+changes preserve the balance. Changing only the rate preserves the
+fraction of the period already earned and clamps tokens to the new burst.
+A different membership or an explicit change of policy starts a new
+limit. Changing a fixed budget still sets the new amount.
+
+### Making room for replies
+
+If two senders keep filling their output, hub and input queues, both may
+eventually need to send before either can consume. Time alone cannot
+release a full queue. Paced paths reserve room for an atomic reply before
+this happens.
+
+For a queue with count limit N and byte limit L, the guaranteed number of
+places is the smaller of N and max(1, floor(L / maximum message size)).
+An empty queue accepts one permitted message. For each internal path,
+add those guarantees for the output, hub and input. Count all messages
+staged for the hub across its senders, plus publications still unconsumed
+by that internal input. Moving an item between stages preserves the count.
+When the count reaches the sum minus one, new independent sends onto
+that path wait. This can apply before a queue of small messages is full.
+
+A step can still use a reserved output if it consumes an input from a hub
+of that same loop and the output has physical room. The store checks the
+actual message token and every route in the transaction. The normal queue,
+byte and storage limits still apply. On a shared hub this also covers
+outside publishers and the messages they inject. An independent outside
+hub cannot release that space. When choosing among unseen input messages,
+the worker prefers a source that can enable the reply. Under continuous
+pressure a separate outside source on that input can wait indefinitely.
+Use separate inputs when they need independent service. The worker never
+replaces a message already shown by `peek`. See the [protocol](protocol.md#get).
+
+Before enabling pacing or reducing capacity, the worker checks for a
+cycle where the retained queues already use all guaranteed places. The
+preview identifies those members. Consume messages or enlarge a queue
+before retrying. Changing the rate alone cannot free a queue.
+
+The reservation protects the common one-for-one exchange. It cannot make
+an arbitrary program consume, undo an already saturated configuration or
+guarantee progress across amplifying fan-out, paused readers, or storage
+failure. A cycle of full outputs waiting for other readers is reported as
+**interlocked**. It describes the queue dependencies at observation time.
+An independent consumer, a bounded consume-first step or a capacity
+change may break the cycle. A rate limit alone cannot stop a low-rate
+echo. Use a fixed budget when a hard total is required.
 
 ## Changing connections while modules work
 

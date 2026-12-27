@@ -22,7 +22,7 @@ contains no addresses, and a package no assumptions about its neighbours.
 {
   "format": 1,
   "name": "tally",
-  "release": "1.0.1",
+  "release": "1.0.2",
   "summary": "Adds up received numbers, multiplied by a factor",
   "stateFormat": 1,
   "run": {"runtime": "node", "entry": "main.mjs"},
@@ -189,17 +189,37 @@ must not connect the same output to the same input.
 
 ### Loops
 
-If messages can return to their origin through other modules, they might circle
-forever. Dolly refuses such a template until you confirm the loop:
+Declare each group whose members can reach one another in both directions
+exactly once in `feedback`. A self-connection counts. If A and B can each
+reach C and return, declare A, B and C together. Choose one policy per
+group. All numbers below must be positive integers.
+
+| Goal | Field | Allowed values |
+|---|---|---|
+| Stop after a fixed number of publications | `budget` | 1 to 1,000,000 |
+| Share an automatic publication rate | `pace.period_ms` | 1 to 86,400,000 milliseconds per token |
+| Cap the initial burst and saved tokens | `pace.burst` | 1 to 1,000,000 |
+
+Existing fixed budgets keep their meaning. At zero, queued messages wait
+for an operator to set a new balance with `dolly instance refill`.
 
 ```json
-{"feedback": [{"members": ["Planner", "Worker"], "budget": 1000}]}
+{"feedback": [{"members": ["A", "B"], "budget": 1000}]}
 ```
 
-`members` are all modules of the loop. Every message sent between them uses up
-one unit of the budget. At zero, sending inside the loop stops, and nothing is
-lost, until someone runs `dolly instance refill`. Choose a number that normal
-work does not reach within the time in which somebody would notice an error.
+For continuing two-way communication, use both fields inside `pace`.
+This example allows two initial publications and then one every half
+second, shared by A and B. A round trip normally costs two publications.
+
+```json
+{"feedback": [{"members": ["A", "B"], "pace": {"burst": 2, "period_ms": 500}}]}
+```
+
+The policies are mutually exclusive. A paced loop rejects manual refills.
+Update [module clients](protocol.md#get) before opting in. See the
+[runnable example](../examples/templates/two-way.json), [operator
+instructions](instances.md#controlling-a-loop) and [scheduling and
+recovery rules](architecture.md#loops).
 
 ### Limits
 

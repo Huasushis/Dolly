@@ -619,6 +619,74 @@ def lost_manager(site):
     return "a killed manager leaves instances alone, also in the middle of a start"
 
 
+def paced(site):
+    """Restart a rate-limited loop, then change its policy without losing a message."""
+    template = json.loads((ROOT / "examples/templates/two-way.json").read_text())
+    policy = template["feedback"][0]
+    policy["pace"] = {"burst": 2, "period_ms": 86_400_000}
+    root = Path(site.create("loop", template)["result"]["root"])
+    site.ask("start", "loop")
+
+    def limited(status):
+        worker = status.get("worker")
+        return worker and worker["levels"]["paced"][0]["published"] == 2 and any(
+            out["items"] == 1 for out in worker["levels"]["outputs"].values())
+
+    first = site.until("loop", limited)
+    worker = first["worker"]
+    assert not worker["interlocked"] and not worker["levels"]["loops"]
+    assert any(o["because"] == "pace" and o["retry_ms"] > 0
+               for w in worker["waiting"] for o in w["obstacles"]), worker
+    assert "next token in" in site.shown("status", "loop")
+    assert "cannot be refilled" in site.refused("refill", "loop", "50", "A", "B")
+    metrics = site.shown("metrics", "loop")
+    assert 'dolly_loop_publications_total{instance="loop",members="A,B"} 2' in metrics
+    # The manager reports the process that it started in this fresh home.
+    old = first["observed"]
+    os.kill(old["pid"], signal.SIGKILL)
+    again = site.until("loop", lambda s: s["observed"].get("epoch") not in (None, old["epoch"])
+                       and s["observed"].get("ready") and limited(s))
+    current = again["worker"]["levels"]
+    assert current["positions"] == {"H": 1, "G": 1} and current["paced"][0]["available"] == 0
+
+    def change():
+        file = site.root / "next.json"
+        file.write_text(json.dumps(template))
+        plan = site.ask("plan", "loop", file)
+        assert plan["proposal"]["connections"]["needs_review"]
+        site.ask("apply", "loop", plan["plan"], "--connections")
+
+    policy["pace"] = {"burst": 3, "period_ms": 30}
+    change()
+    live = site.until("loop", lambda s: s["worker"]["levels"]["paced"][0]["published"] >= 20)
+    assert all(m["v"] >= 9 for m in live["worker"]["modules"].values())
+    site.ask("pause", "loop")
+    stopped = site.ask("status", "loop")["worker"]["levels"]["paced"][0]
+    time.sleep(0.18)
+    after = site.ask("status", "loop")["worker"]["levels"]["paced"][0]
+    assert stopped["published"] == after["published"] and after["available"] == 3
+    site.ask("resume", "loop")
+    site.until("loop", lambda s: s["worker"]["levels"]["paced"][0]["published"] > after["published"])
+    del policy["pace"]
+    policy["budget"] = 3
+    change()
+    before = site.until("loop", lambda s: s["worker"]["levels"]["loops"] == [[["A", "B"], 0]])
+    assert not before["worker"]["levels"]["paced"]
+    assert before["observed"]["epoch"] == again["observed"]["epoch"]
+    count = sum(before["worker"]["levels"]["positions"].values())
+    site.ask("refill", "loop", "2", "B", "A")
+    end = site.until("loop", lambda s: sum(s["worker"]["levels"]["positions"].values()) == count + 2)
+    assert end["worker"]["levels"]["loops"] == [[["A", "B"], 0]]
+    site.ask("stop", "loop")
+    final = json.loads(site.dolly("inspect", root).stdout)
+    levels = final["levels"]
+    assert levels["loops"] == [[["A", "B"], 0]]
+    waiting = sum(q["items"] for part in ("outputs", "hubs", "inputs") for q in levels[part].values())
+    assert waiting == 1, final
+    assert levels["positions"]["H"] - levels["positions"]["G"] in (0, 1)
+    return "paced publication, worker crash, live rate change, pause, finite budget and refill"
+
+
 def failing_worker(site):
     """A worker that dies is replaced, but not forever."""
     site.create("one", ENDLESS)
@@ -798,7 +866,7 @@ def run(part, start_with):
 if __name__ == "__main__":
     DOLLY = check_run.DOLLY = build_binary("dolly-cli", "dolly")
     parts = [life, looking, rewiring, lost_manager, failing_worker, foreground, retries, refused_changes,
-             plans, intent, receipts, module_receipts]
+             plans, intent, receipts, module_receipts, paced]
     runs = [(part, "processes") for part in parts]
     if systemctl("show", "--value", "-p", "ControlGroup"):
         runs += [(part, "systemd") for part in (*parts, in_service)]

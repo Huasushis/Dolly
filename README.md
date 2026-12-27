@@ -49,6 +49,13 @@ R (adds 3) ──┘         └──> V (factor 5)
 `dolly inspect demo` shows the result: 10 for `U` and 25 for `V`. Run it again, and
 the meters continue with 4 and 6, so the sums become 30 and 75.
 
+## Keep a two-way exchange running
+
+Draw the return connection and choose **Continuous** in **Loop limits**.
+The [two-way example](examples/templates/two-way.json) shares two initial
+publications and earns one more every 500 milliseconds. A fixed budget
+still stops at zero. [Run the example and inspect a live loop](docs/instances.md#controlling-a-loop).
+
 ## Write your own module
 
 ```sh

@@ -46,7 +46,7 @@ fn world_with_hubs(mut hubs: BTreeMap<String, Hub>) -> World {
         hubs,
         feedback: vec![dolly_graph::Feedback {
             members: vec!["A".into(), "B".into()],
-            budget: 1000,
+            policy: dolly_graph::LoopPolicy::Budget(1000),
         }],
     };
     let limits = Limits { queue_items: 2, ..Limits::default() };

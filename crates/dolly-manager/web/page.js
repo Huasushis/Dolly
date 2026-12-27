@@ -37,6 +37,7 @@ const icons = {
   stop: "M5 5h14v14H5z",
   exit: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
   undo: "M9 4 3 10l6 6M3 10h11a6 6 0 0 1 6 6v3",
+  redo: "M15 4 21 10l-6 6M21 10H10a6 6 0 0 0-6 6v3",
   arrange: "M3 8h6v8H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3m3-6h-3v12h3",
   fit: "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
   remove: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",

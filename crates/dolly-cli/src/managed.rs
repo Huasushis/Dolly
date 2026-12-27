@@ -421,7 +421,10 @@ fn print_proposal(p: &Value) {
             println!("New, removed or changed hubs: {}", hubs.join(", "));
         }
         if c["old_feedback"] != c["new_feedback"] {
-            println!("Budgets of loops: {} before, {} after", c["old_feedback"], c["new_feedback"]);
+            println!(
+                "Loop limits before {}\nLoop limits after  {}",
+                c["old_feedback"], c["new_feedback"]
+            );
         }
         is_empty = false;
     }
@@ -549,6 +552,29 @@ fn print_status(s: &Value) {
         if let Some(error) = module["error"].as_str() {
             println!("    last failure: {error}");
         }
+        let reserved: Vec<_> =
+            module["reply"]["out"].as_array().into_iter().flatten().map(text).collect();
+        if !reserved.is_empty() {
+            println!("    reserved for replies on {}", reserved.join(", "));
+        }
+    }
+    let members =
+        |v: &Value| v.as_array().into_iter().flatten().map(text).collect::<Vec<_>>().join(", ");
+    for entry in w["levels"]["loops"].as_array().into_iter().flatten() {
+        println!("  Loop {} has {} publications left", members(&entry[0]), entry[1]);
+    }
+    for entry in w["levels"]["paced"].as_array().into_iter().flatten() {
+        println!(
+            "  Loop {} earns one publication every {} ms, {} of {} available, {} published",
+            members(&entry["members"]),
+            entry["period_ms"],
+            entry["available"],
+            entry["burst"],
+            entry["published"]
+        );
+        if entry["retry_ms"].as_u64().is_some_and(|n| n > 0) {
+            println!("    next token in {} ms", entry["retry_ms"]);
+        }
     }
     for w in w["waiting"].as_array().into_iter().flatten() {
         let others: Vec<&str> = w["for"].as_array().into_iter().flatten().map(text).collect();
@@ -559,7 +585,9 @@ fn print_status(s: &Value) {
             .map(|o| match text(&o["because"]) {
                 "paused" => "it is paused",
                 "budget" => "the budget of its loop is used up",
-                _ => "a hub is full",
+                "pace" => "waiting for the next loop token",
+                "hub" => "a hub is full",
+                _ => "publication is blocked",
             })
             .collect();
         let whom =

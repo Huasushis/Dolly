@@ -11,9 +11,11 @@ use std::process::Command;
 
 /// One transaction of each kind. Returns the module data that must be equal
 /// before and after a failure.
-const ACTIONS: [&str; 19] = [
+const ACTIONS: [&str; 21] = [
     "commit",
     "publish",
+    "paced publish",
+    "settle pacing",
     "receive",
     "peek",
     "consume",
@@ -35,6 +37,20 @@ const ACTIONS: [&str; 19] = [
 
 /// Brings a new store to the moment before `action`.
 fn prepare(dir: &Scratch, action: &str) -> Store {
+    if matches!(action, "paced publish" | "settle pacing") {
+        let mut g = serde_json::to_value(branching()).unwrap();
+        g["ports"]["A"]["in"] = json!(["i"]);
+        g["ports"]["C"]["out"] = json!(["o"]);
+        g["hubs"]["R"] = json!({"from":["C.o"], "to":["A.i"], "capacity": 2});
+        g["feedback"] = json!([{"members":["A","C"],"pace":{"burst":1,"period_ms":10}}]);
+        let mut s = create(dir, &graph(g), &small());
+        s.set_pacing_time(std::time::Duration::ZERO);
+        offer(&mut s, "A", "x", 1).unwrap();
+        if action == "settle pacing" {
+            assert_eq!(step(&mut s, "A"), "T/A.x");
+        }
+        return s;
+    }
     let mut s = create(dir, &branching(), &small());
     match action {
         "confirm restart" => {
@@ -145,7 +161,11 @@ fn perform(s: &mut Store, action: &str) -> Result<(), StoreError> {
         }
         "delete chunks" => s.collect_garbage().map(drop),
         "generation" => s.start_generation("A").map(drop),
-        "publish" => s.exchange("A", 1).map(drop),
+        "publish" | "paced publish" => s.exchange("A", 1).map(drop),
+        "settle pacing" => {
+            s.set_pacing_time(std::time::Duration::from_millis(9));
+            s.settle_pacing()
+        }
         "receive" => s.exchange("C", 1).map(drop),
         "peek" => {
             let head = s.head("C", "q")?.unwrap();

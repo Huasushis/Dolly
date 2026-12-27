@@ -44,6 +44,18 @@ R（每次加 3）──┘         └──> V（系数 5）
 3. 按 `Esc` 取消连线，双击已有连线可移除，用“撤销”恢复上一次编辑。点“适应画布”查看全图。
 4. 新实例点“创建”。已有实例先点“查看变更”，核对影响后再点“应用变更”。拖动模块只改变布局。
 
+## 让两个模块持续交流
+
+在“连接”页中把第二个模块的输出连回第一个模块，选“持续限速”。[双向示例](examples/templates/two-way.json)让 A 和 B 共享额度，最多积攒 2 条，每 500 毫秒补充 1 条。一次往返通常消耗 2 条。已有固定预算的模板仍在预算用完时停止发布。
+
+```sh
+dolly package install examples/packages/relay
+dolly init exchange examples/templates/two-way.json
+dolly run exchange
+```
+
+按 Ctrl+C 停止，再运行同一实例可继续。主动发送接近队列上限时，系统会为“消费并回复”预留空间。请先[更新模块内的开发库](docs/module-guide.zh-CN.md#持续双向交流)。限速无法判断交流是否仍有价值。需要总量上限时，选固定预算。
+
 ## 编写自己的模块
 
 ```sh

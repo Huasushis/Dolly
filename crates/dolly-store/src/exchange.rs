@@ -1,11 +1,13 @@
 //! Publish and receive: the two moves between a module's private queues and
 //! the hubs.
 
+use crate::pace::Balance;
 use crate::{Flush, Item, Mirror, Result, Store, StoreError, Writer};
 use dolly_graph::Graph;
 use dolly_wire::{ErrorCode, Rejection};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -87,20 +89,31 @@ impl Mirror {
 }
 
 impl Store {
-    fn is_possible(&self, kind: &Kind) -> bool {
+    pub(crate) fn can_publish_to_hubs(&self, port: &str) -> bool {
+        if self.pending_queue_limits.is_some() && self.sealed.contains(port) {
+            return false;
+        }
+        let Some((_, bytes)) = self.mirror.outputs[port].queue.front() else {
+            return false;
+        };
+        self.plan.routes[port].iter().all(|hub| self.has_room(hub, *bytes))
+    }
+
+    fn is_possible(&self, kind: &Kind, now: Duration) -> bool {
         match kind {
             Kind::Publish { port } => {
-                if self.pending_queue_limits.is_some() && self.sealed.contains(port) {
-                    return false;
+                if let Some(&index) = self.plan.loop_of_output.get(port) {
+                    match self.mirror.balances[index] {
+                        Balance::Budget(0) => return false,
+                        Balance::Pace(_) => {
+                            return !self.mirror.outputs[port].queue.is_empty()
+                                && self.pace_wait(index, now).is_zero()
+                                && self.next_output(index) == Some(port);
+                        }
+                        _ => {}
+                    }
                 }
-                let Some((_, bytes)) = self.mirror.outputs[port].queue.front() else {
-                    return false;
-                };
-                let charged = self.plan.loop_of_output.get(port);
-                if charged.is_some_and(|l| self.mirror.budgets[*l] == 0) {
-                    return false;
-                }
-                self.plan.routes[port].iter().all(|hub| self.has_room(hub, *bytes))
+                self.can_publish_to_hubs(port)
             }
             Kind::Receive { hub, port } => {
                 let s = &self.mirror.subscriptions[port][hub];
@@ -123,8 +136,9 @@ impl Store {
 
     /// Whether an exchange for this module would do something.
     pub fn can_exchange(&self, module: &str) -> bool {
+        let now = self.pacing.now();
         self.mirror.modules.get(module).is_some_and(|m| !m.paused)
-            && self.moves[module].iter().any(|m| self.is_possible(&m.kind))
+            && self.moves[module].iter().any(|m| self.is_possible(&m.kind, now))
     }
 
     /// Performs at most one publish or receive, continuing after the last
@@ -138,15 +152,16 @@ impl Store {
         if current.paused {
             return Ok(Exchange::Paused);
         }
+        let now = self.pacing.now();
         let last = self.mirror.last_move.get(module).map_or("", String::as_str);
-        let possible = || self.moves[module].iter().filter(|m| self.is_possible(&m.kind));
+        let possible = || self.moves[module].iter().filter(|m| self.is_possible(&m.kind, now));
         let Some(next) = possible().find(|m| m.name.as_str() > last).or_else(|| possible().next())
         else {
             return Ok(Exchange::Idle);
         };
         let Move { name, kind } = next.clone();
         let done = match kind {
-            Kind::Publish { port } => self.publish(module, port, &name)?,
+            Kind::Publish { port } => self.publish(module, port, &name, now)?,
             Kind::Receive { hub, port } => self.receive(module, hub, port, &name)?,
         };
         self.mirror.last_move.insert(module.to_string(), name);
@@ -154,12 +169,21 @@ impl Store {
         Ok(done)
     }
 
-    fn publish(&mut self, module: &str, port: String, name: &str) -> Result<Exchange> {
+    fn publish(
+        &mut self,
+        module: &str,
+        port: String,
+        name: &str,
+        now: Duration,
+    ) -> Result<Exchange> {
         let (version, bytes) = *self.mirror.outputs[&port].queue.front().expect("is_possible");
         let hubs = self.plan.routes[&port].clone();
-        let charged = self.plan.loop_of_output.get(&port).copied();
-        let members = charged.map(|l| self.plan.loops[l].members.join(","));
-        self.transact(Flush::Later, |w, mirror| {
+        let clock = self.pacing.clock;
+        let group = self.plan.loop_of_output.get(&port).map(|&index| {
+            let members = self.plan.loops[index].members.join(",");
+            (index, members, self.pacing.since(index))
+        });
+        let charged = self.transact(Flush::Later, |w, mirror| {
             for hub in &hubs {
                 let sequence = mirror.hubs[hub].head as i64 + 1;
                 w.one("UPDATE hub SET head = ?2 WHERE name = ?1", (hub, sequence))?;
@@ -168,14 +192,20 @@ impl Store {
                     (hub, sequence, module, version as i64),
                 )?;
             }
-            if let Some(members) = &members {
-                w.one(
-                    "UPDATE loop SET remaining = remaining - 1 WHERE members = ?1 AND remaining > 0",
-                    [members],
-                )?;
-            }
+            // The lock can take longer than a whole period to acquire.
+            // Start refilling from the publication, not the earlier attempt.
+            let charged = if let Some((index, members, since)) = group {
+                let stamp = if since.is_some() { clock.now().max(now) } else { now };
+                let elapsed = stamp.saturating_sub(since.unwrap_or(stamp));
+                let next = mirror.balances[index].charge(&port, elapsed);
+                next.save_charge(w, &members)?;
+                Some((index, stamp, next))
+            } else {
+                None
+            };
             w.one("DELETE FROM outbox WHERE port = ?1 AND version = ?2", (&port, version as i64))?;
-            mirror.save_turn(w, module, name)
+            mirror.save_turn(w, module, name)?;
+            Ok(charged)
         })?;
         let mirror = &mut self.mirror;
         let output = mirror.outputs.get_mut(&port).expect("is_possible");
@@ -184,12 +214,14 @@ impl Store {
         let sender: Arc<str> = Arc::from(module);
         for hub in &hubs {
             let state = mirror.hubs.get_mut(hub).expect("a checked graph");
+            state.staged -= 1;
             state.head += 1;
             state.items.push_back(Item { module: sender.clone(), version, bytes });
         }
         mirror.references.insert((sender, version), hubs.len());
-        if let Some(l) = charged {
-            mirror.budgets[l] -= 1;
+        if let Some((index, stamp, balance)) = charged {
+            mirror.balances[index] = balance;
+            self.pacing.settled(index, stamp);
         }
         let positions = hubs.into_iter().map(|h| {
             let head = mirror.hubs[&h].head;

@@ -1,6 +1,9 @@
 //! Why messages do not move. For people who look for the cause.
 
-use crate::Store;
+use crate::{
+    Store,
+    pace::{Balance, milliseconds},
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -12,6 +15,8 @@ pub enum Obstacle {
     Paused,
     /// The budget of a loop is used up.
     Budget { members: Vec<String> },
+    /// The earliest time a token can be available for this loop.
+    Pace { members: Vec<String>, retry_ms: u64 },
     /// A hub is full, because these inputs have not taken its oldest message.
     Hub { hub: String, inputs: Vec<String> },
 }
@@ -20,16 +25,25 @@ impl Store {
     /// The outputs with messages that cannot be published at the moment.
     pub fn blocked(&self) -> BTreeMap<String, Vec<Obstacle>> {
         let mut blocked = BTreeMap::new();
+        let now = self.pacing.now();
         for (port, output) in &self.mirror.outputs {
             let Some((_, bytes)) = output.queue.front() else { continue };
             let mut obstacles = Vec::new();
             if self.mirror.modules[dolly_graph::split_address(port).0].paused {
                 obstacles.push(Obstacle::Paused);
             }
-            if let Some(l) = self.plan.loop_of_output.get(port)
-                && self.mirror.budgets[*l] == 0
-            {
-                obstacles.push(Obstacle::Budget { members: self.plan.loops[*l].members.clone() });
+            if let Some(&index) = self.plan.loop_of_output.get(port) {
+                let members = || self.plan.loops[index].members.clone();
+                match self.mirror.balances[index] {
+                    Balance::Budget(0) => obstacles.push(Obstacle::Budget { members: members() }),
+                    Balance::Pace(_) => {
+                        let retry_ms = milliseconds(self.pace_wait(index, now));
+                        if retry_ms > 0 {
+                            obstacles.push(Obstacle::Pace { members: members(), retry_ms });
+                        }
+                    }
+                    _ => {}
+                }
             }
             for hub in self.plan.routes.get(port).into_iter().flatten() {
                 if self.has_room(hub, *bytes) {
